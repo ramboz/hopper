@@ -44,3 +44,31 @@ named host in a local worktree, then exits.
     sets or changes `PEGBOARD_RUN_ID`; it reads the run id from that prefix.
 13. The pass record (AC 5) includes that run id, the one servo's spend ledger records
     for the launch, so passes, servo runs and host transcripts can be joined on it.
+
+## Proposed pass record (for the owner to settle)
+
+Proposed by gauge, which reads the record, and adjusted to hopper's outcomes. One JSON
+object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
+
+```json
+{"v": 1, "at": "<UTC ISO 8601>", "slice": "NNN-MM" | null, "host": "claude|copilot|codex",
+ "outcome": "launched|not-ready|launch-refused|claimed-elsewhere|claim-failed|nothing-ready",
+ "verdict": "ready|needs_tightening|unsafe_for_autonomy" | null, "reasons": ["…"],
+ "branch": "hopper/NNN-MM" | null, "run_id": "<PEGBOARD_RUN_ID>" | null,
+ "command": "…" | null, "exit": 0 | null}
+```
+
+- `outcome` is what the pass did: `launched` (AC 4), `not-ready` (servo's verdict was
+  not an approved `ready`, AC 2), `launch-refused` (`servo ready launch` refused,
+  including the Codex refusal, AC 2 and AC 9), `claimed-elsewhere` (AC 3),
+  `claim-failed` (the claim push failed for another reason) and `nothing-ready` (no
+  slice to take; `slice` is null).
+- `verdict` is only servo's `ready check` verdict, or null when servo was not asked.
+- `reasons` holds servo's reasons, or servo's refusal, or the claim error.
+- `exit` is the launched command's exit code when known (AC 5), otherwise null.
+
+Changed from gauge's proposal: gauge's single `verdict` field mixed servo's verdict with
+hopper's own results (`refused`, `claimed-elsewhere`). They are split into `verdict`
+(servo's only) and a new `outcome` (hopper's), and `outcome` adds `launched`,
+`claim-failed` and `nothing-ready`, which gauge's list did not name. `slice` may be null
+for a `nothing-ready` pass. The other fields are unchanged.
