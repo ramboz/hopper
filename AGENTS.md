@@ -45,16 +45,19 @@ CI (`.github/workflows/jig-check.yml`) runs `jig lint` and `jig check --pr` with
 checker fetched from ramboz/jig at a pinned commit. When upgrading jig, bump `JIG_REF`
 there and the marketplace `ref` in `.claude/settings.json` together.
 
-## Hosts and release (spec 002, draft)
+## Hosts and release (spec 002)
 
 - hopper itself installs on three hosts: Claude Code, Codex and GitHub Copilot CLI (see
   the README's Install section). A pass never launches a Codex worker in v0: servo
   refuses `ready launch --host codex` without `--allow-codex`, and hopper never passes
   it.
-- Planned, matching servo v1: host packages under `hosts/` generated from `hopper/`
-  and `skills/` by `scripts/build_host_packages.py` (never edit `hosts/` by hand;
-  `--check` guards drift), CI in `.github/workflows/ci.yml`, and releases by
-  release-please.
+- As in servo v1: host packages under `hosts/` are generated from `hopper/`,
+  `skills/hopper/` (one SKILL.md plus a wake recipe per host), LICENSE and the root
+  manifests by `python3 scripts/build_host_packages.py`. Never edit `hosts/` by hand;
+  rerun the build and commit, and `--check` (in CI) guards drift.
+  `scripts/validate_manifests.py` checks every manifest and marketplace, CI
+  (`.github/workflows/ci.yml`) runs tests on 3.9 and 3.12 plus ruff, and
+  `scripts/build_release_zip.py` builds and smoke-tests the per-host zips.
 - **Release flow:** every commit on `main` is a conventional commit with a scope
   (`feat(claim): …`, `docs(specs): …`), because release-please reads them; pull request
   titles are gated the same way. release-please keeps a release PR open; the owner

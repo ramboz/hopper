@@ -22,27 +22,27 @@ branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-bran
 Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
 exit 2 means a bad id or a git or remote failure, and no claim.
 
-## Install (planned, spec 002)
+## Install
 
-Not available yet: these packages arrive with
-[spec 002](docs/specs/002-packaging-release/spec.md), and the first release will be
-v0.1.0. Until then, run it from a clone with `python -m hopper`. The plan, matching
-servo v1:
+Each host installs from this repository's marketplace files, or from a release zip
+(`hopper-<host>-vX.Y.Z.zip`; the first release will be v0.1.0):
 
 - **Claude Code:** `/plugin marketplace add ramboz/hopper`, then
-  `/plugin install hopper@hopper`; or extract `hopper-claude-vX.Y.Z.zip` and load it
-  with `claude --plugin-dir <dir>`.
+  `/plugin install hopper@hopper`. From a zip: extract `hopper-claude-vX.Y.Z.zip` and
+  run `claude --plugin-dir <extracted-dir>`.
 - **Codex:** `codex plugin marketplace add ramboz/hopper`, then
-  `codex plugin add hopper@hopper`; or extract `hopper-codex-vX.Y.Z.zip` and add that
-  directory as a marketplace.
+  `codex plugin add hopper@hopper`. From a zip: extract `hopper-codex-vX.Y.Z.zip`, run
+  `codex plugin marketplace add <absolute-extracted-dir>`, then
+  `codex plugin add hopper@hopper`.
 - **GitHub Copilot CLI:** `copilot plugin marketplace add ramboz/hopper`, then
   `copilot plugin install hopper@hopper`; or straight from the repo with
   `copilot plugin install ramboz/hopper:hosts/copilot`.
 
-Each package carries the `hopper` CLI and one skill: how to run a pass, and how to
-wake hopper on that host's schedule (Claude Code Routines or `/loop`, Copilot CLI
-`/every`, Codex automations). A Codex automation can wake hopper, but in v0 a pass
-never launches a Codex worker: servo reserves Codex launches for attended runs.
+Each package carries the `hopper` CLI (`bin/hopper`) and one skill: how to run a pass,
+and how to wake hopper on that host's schedule (Claude Code Routines or `/loop`,
+Copilot CLI `/every`, Codex automations). A Codex automation can wake hopper, but in v0
+a pass never launches a Codex worker: servo reserves Codex launches for attended runs.
+From a clone, `python -m hopper` works too.
 
 ## Where it sits
 
