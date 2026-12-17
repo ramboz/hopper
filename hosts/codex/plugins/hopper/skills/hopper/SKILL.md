@@ -26,8 +26,8 @@ Until then, a pass is chosen and launched by hand, and only the claim is hopper'
 
 ## Waking hopper on a schedule
 
-On Codex, use an **automation** (a scheduled Codex task) whose prompt asks for one
-hopper pass and its exit code.
+On Codex, use an **automation** (a scheduled Codex task). Once `hopper run --once`
+ships (slice 001-03), its prompt asks for one pass and its exit code.
 
 A Codex automation may wake hopper, but in v0 a pass cannot launch a Codex worker: servo
 refuses `ready launch --host codex` unless `--allow-codex`, which it keeps for attended

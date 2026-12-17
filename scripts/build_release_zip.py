@@ -29,7 +29,11 @@ MTIME = (2026, 1, 1, 0, 0, 0)
 
 def build(host, version, out):
     package = ROOT / "hosts" / host
-    manifest = json.loads((package / HOSTS[host][0]).read_text())
+    try:
+        manifest = json.loads((package / HOSTS[host][0]).read_text())
+    except (OSError, ValueError) as e:
+        print(f"hopper: cannot read {host}'s plugin.json: {e}", file=sys.stderr)
+        return 2
     if manifest.get("version") != version:
         print(f"hopper: --version {version} does not match {host}'s plugin.json "
               f"version {manifest.get('version')!r}", file=sys.stderr)

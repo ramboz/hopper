@@ -26,8 +26,8 @@ Until then, a pass is chosen and launched by hand, and only the claim is hopper'
 
 ## Waking hopper on a schedule
 
-On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session. The prompt asks
-for one pass, for example: `/every 30m run one hopper pass with --host copilot and
-report its exit code`.
+On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session. Once
+`hopper run --once` ships (slice 001-03), the prompt asks for one pass, for example:
+`/every 30m run hopper run --once --host copilot and report its exit code`.
 
 Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.

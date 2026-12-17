@@ -55,20 +55,21 @@ def test_release_please_config():
 # AC 2: the first release release-please proposes is v0.1.0. With no earlier release
 # (a manifest version of 0.0.0 counts as none), release-please proposes
 # `initial-version`, which defaults to 1.0.0; a Release-As footer or `release-as`
-# would override it.
+# would override it. After the first release the manifest moves on, and the
+# plugin.json versions must move with it.
 def test_first_release_is_0_1_0():
-    manifest = json.loads((GITHUB / ".release-please-manifest.json").read_text())
-    assert manifest == {".": "0.0.0"}
     config = json.loads((GITHUB / "release-please-config.json").read_text())
     package = config["packages"]["."]
     assert package.get("initial-version", config.get("initial-version")) == "0.1.0"
     assert "release-as" not in config and "release-as" not in package
+    current = json.loads((GITHUB / ".release-please-manifest.json").read_text())["."]
     for rel in committed_plugin_jsons():
-        assert json.loads((ROOT / rel).read_text())["version"] == "0.0.0", rel
-    log = subprocess.run(["git", "log", "--format=%B"], cwd=ROOT, capture_output=True,
-                         text=True, check=True).stdout
-    # release-please acts only on a `Release-As:` footer line (case-insensitive).
-    assert not re.search(r"^release-as:\s*\S", log, re.M | re.I)
+        assert json.loads((ROOT / rel).read_text())["version"] == current, rel
+    if current == "0.0.0":  # before the first release, nothing may override it
+        log = subprocess.run(["git", "log", "--format=%B"], cwd=ROOT, capture_output=True,
+                             text=True, check=True).stdout
+        # release-please acts only on a `Release-As:` footer line (case-insensitive).
+        assert not re.search(r"^release-as:\s*\S", log, re.M | re.I)
 
 
 # AC 3: one zip per host holding exactly that host's committed package.
@@ -105,6 +106,21 @@ def test_unknown_host_exits_2(tmp_path):
     r = run("--host", "vscode", "--version", version(), "--out", tmp_path)
     assert r.returncode == 2, r
     assert not list(tmp_path.iterdir())
+
+
+def test_missing_package_manifest_exits_2(tmp_path):
+    import shutil
+    fake = tmp_path / "repo"
+    shutil.copytree(ROOT / "scripts", fake / "scripts")
+    shutil.copytree(ROOT / "hosts" / "claude", fake / "hosts" / "claude")
+    (fake / "hosts" / "claude" / ".claude-plugin" / "plugin.json").unlink()
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    r = subprocess.run([sys.executable, str(fake / "scripts" / "build_release_zip.py"),
+                        "--host", "claude", "--version", "0.0.0", "--out", tmp_path / "d"],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr and "plugin.json" in r.stderr
+    assert not (tmp_path / "d").exists()
 
 
 def test_version_mismatch_exits_2(tmp_path):

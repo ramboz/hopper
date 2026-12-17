@@ -76,8 +76,6 @@ def test_jig_check_is_unchanged():
 def test_actions_match_servo_versions():
     for name in ("ci.yml", "pr-title.yml", "release.yml"):
         path = WORKFLOWS / name
-        if not path.exists():  # release.yml arrives with slice 002-03
-            continue
         uses = re.findall(r"uses: ([\w./-]+)@(\S+)", path.read_text())
         assert uses, name
         for action, version in uses:

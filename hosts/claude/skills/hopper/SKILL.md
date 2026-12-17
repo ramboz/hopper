@@ -27,7 +27,8 @@ Until then, a pass is chosen and launched by hand, and only the claim is hopper'
 ## Waking hopper on a schedule
 
 On Claude Code, use a **Routine** (a scheduled cloud session) or, inside an open
-session, `/loop <interval> <prompt>`. The prompt asks for one pass, for example:
-`/loop 30m run one hopper pass with --host claude and report its exit code`.
+session, `/loop <interval> <prompt>`. Once `hopper run --once` ships (slice 001-03), the
+prompt asks for one pass, for example:
+`/loop 30m run hopper run --once --host claude and report its exit code`.
 
 Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.

@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 002-01: Host packages from one source
