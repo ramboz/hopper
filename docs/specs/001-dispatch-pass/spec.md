@@ -15,7 +15,8 @@ does each step by hand.
 
 One dispatch pass, started by a person or a host schedule: choose the next ready slice,
 check it with servo, claim it, launch the command servo prints, record the outcome, and
-exit. One slice per pass, Claude Code as the host, a local git worktree as the sandbox.
+exit. One slice per pass, on one of three hosts (Claude Code, Codex, GitHub Copilot CLI;
+no Codex worker in v0, see the release plan), a local git worktree as the sandbox.
 
 ## Not in scope
 

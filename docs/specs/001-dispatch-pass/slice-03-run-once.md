@@ -4,8 +4,8 @@ status: draft
 
 # 001-03: Check, claim, launch and record one pass
 
-`hopper run --once` runs a full pass for one slice, with Claude Code in a local
-worktree, then exits.
+`hopper run --once --host claude|copilot|codex` runs a full pass for one slice, on the
+named host in a local worktree, then exits.
 
 ## Acceptance Criteria
 
@@ -27,3 +27,11 @@ worktree, then exits.
    request, and never changes a slice's `status:`. A test with a local bare remote shows
    the default branch unchanged after a pass.
 7. It handles at most one slice per invocation, then exits.
+8. `--host` (`claude`, `copilot` or `codex`) is passed through unchanged to
+   `servo ready launch --host`; any other value exits 2 before servo is called. hopper
+   never passes `--allow-codex`.
+9. When servo refuses `--host codex` (servo v1 refuses it without `--allow-codex`),
+   hopper prints servo's refusal as-is, records it, pushes no claim, launches nothing
+   and exits 2. Unlike the refusals in AC 2, which exit 0, this one recurs on every pass
+   until the configuration changes. (A known v0 limit: no Codex worker.)
+10. Tests use fake `servo` and host commands on `PATH`; no real host CLI runs in CI.
