@@ -90,7 +90,8 @@ def build(src, out):
 
 def tree(root):
     return {p.relative_to(root).as_posix(): (p.read_bytes(), p.stat().st_mode & 0o111 != 0)
-            for p in sorted(root.rglob("*")) if p.is_file()} if root.is_dir() else {}
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts} if root.is_dir() else {}
 
 
 def check(src, hosts):

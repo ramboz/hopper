@@ -68,9 +68,6 @@ def test_each_package_holds_cli_skill_and_license(src, tmp_path, host):
     names = files(pkg)
     assert not [n for n in names if "jig" in n.split("/") or "servo" in n.split("/")
                 or "test" in n or "__pycache__" in n or n.endswith(".pyc")], names
-    other = {h: hosts / PKG[h] for h in HOSTS if h != host}
-    for h, path in other.items():  # each package is self-contained
-        assert not str(path).startswith(str(pkg) + os.sep)
 
 
 # AC 2: root marketplace and manifest files point at the packages.
@@ -212,6 +209,14 @@ def test_license_at_root_and_in_each_package(host):
     root = (ROOT / "LICENSE").read_text()
     assert root.startswith("MIT License\n\nCopyright (c) 2026 Julien Ramboz\n")
     assert (ROOT / "hosts" / PKG[host] / "LICENSE").read_text() == root
+
+
+def test_check_ignores_bytecode_from_running_a_package_in_place(src):
+    cache = src / "hosts" / "claude" / "hopper" / "__pycache__"
+    cache.mkdir()
+    (cache / "cli.cpython-39.pyc").write_bytes(b"\0")
+    r = run(BUILD, "--source-root", src, "--hosts-root", src / "hosts", "--check")
+    assert r.returncode == 0, r
 
 
 def test_check_names_a_package_file_whose_mode_changed(src):

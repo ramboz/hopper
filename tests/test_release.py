@@ -52,22 +52,22 @@ def test_release_please_config():
         ("test", "Tests", True), ("ci", "CI", True), ("build", "Build", True)]
 
 
-# AC 2: the first release release-please proposes is v0.1.0: it starts from 0.0.0, a
-# feat (or a breaking change, with bump-minor-pre-major) on 0.x bumps the minor, and
-# nothing pins another version.
+# AC 2: the first release release-please proposes is v0.1.0. With no earlier release
+# (a manifest version of 0.0.0 counts as none), release-please proposes
+# `initial-version`, which defaults to 1.0.0; a Release-As footer or `release-as`
+# would override it.
 def test_first_release_is_0_1_0():
     manifest = json.loads((GITHUB / ".release-please-manifest.json").read_text())
     assert manifest == {".": "0.0.0"}
     config = json.loads((GITHUB / "release-please-config.json").read_text())
     package = config["packages"]["."]
-    assert config.get("bump-minor-pre-major") is True
+    assert package.get("initial-version", config.get("initial-version")) == "0.1.0"
     assert "release-as" not in config and "release-as" not in package
-    assert "bump-patch-for-minor-pre-major" not in config
     for rel in committed_plugin_jsons():
         assert json.loads((ROOT / rel).read_text())["version"] == "0.0.0", rel
-    log = subprocess.run(["git", "log", "--format=%s"], cwd=ROOT, capture_output=True,
+    log = subprocess.run(["git", "log", "--format=%B"], cwd=ROOT, capture_output=True,
                          text=True, check=True).stdout
-    assert re.search(r"^feat\(\w[\w-]*\): ", log, re.M)
+    assert "Release-As:" not in log and "RELEASE AS" not in log.upper().replace("-", " ")
 
 
 # AC 3: one zip per host holding exactly that host's committed package.
