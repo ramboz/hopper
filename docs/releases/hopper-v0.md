@@ -23,19 +23,35 @@ decision.
 
 ## Appetite
 
-- Time or attention this release is worth: proposed, for the owner to set: about one
-  week of attention, and at most about 1K non-test lines (stop and re-shape at 1.5K).
-- Fixed constraints: one pass per invocation, then exit; Claude Code as the only host;
-  a local git worktree as the only sandbox; Python 3 standard library; jig v3 used as
-  an installed plugin.
+- Time or attention this release is worth (**proposed, for the owner to set**; the
+  earlier numbers were also a proposal, not the owner's):
+  - about one and a half weeks of attention (one week for spec 001, half a week for
+    packaging and release);
+  - product code under `hopper/`: at most about 1K non-test lines, stop and re-shape
+    at 1.5K;
+  - release tooling under `scripts/`, counted separately: at most about 600 non-test
+    lines, stop and re-shape at 900 (servo's equivalent scripts are about 1.1K; hopper
+    needs fewer surfaces);
+  - not counted: tests, generated host packages under `hosts/`, workflow and manifest
+    files, and skill text.
+- Fixed constraints: one pass per invocation, then exit; three hosts, Claude Code,
+  Codex and GitHub Copilot CLI, each able to install hopper and to wake it on a
+  schedule; a local git worktree as the only sandbox; Python 3 standard library
+  (3.9 floor, as servo); jig v3 used as an installed plugin; CI and release the same
+  way as servo v1 (release-please, per-host packages and zips).
+- Known v0 limit: a pass never launches a Codex worker. servo v1 refuses
+  `ready launch --host codex` unless `--allow-codex`, which it reserves for attended
+  runs; hopper runs unattended, so it never passes that flag and reports the refusal.
+  Codex can still be the host that wakes hopper.
 - Variable scope: the wake-up recipe, reclaiming stale claims, budget allocation.
 
 ## Solution Outline
 
 - Proposed shape: a small CLI. `hopper next` reports the slice a pass would take,
   `hopper claim` takes it with a create-only branch push (ADR-0002), and
-  `hopper run --once` chains choose, servo check, servo launch, claim and launch, and
-  appends one record per pass.
+  `hopper run --once --host claude|copilot|codex` chains choose, servo check, servo
+  launch, claim and launch, and appends one record per pass. It installs as a plugin on
+  each of the three hosts, released like servo.
 - Main user-facing path: the owner marks slices `ready`; a host schedule (or the owner
   by hand) runs `hopper run --once`; a capped agent run starts on the claim branch;
   jig's and servo's checks decide whether the work is proven; the owner reviews and
@@ -53,8 +69,12 @@ demoable value on its own (not "just the data model" / "just the parser").
    exactly one wins (spec 001-02).
 3. One unattended pass: `hopper run --once` takes a ready slice from choice to a capped
    run on its claim branch, with the pass recorded (spec 001-03).
-4. Waking on a schedule: a documented Claude Code recipe that calls
-   `hopper run --once`, plus a rule for reclaiming stale claims (new spec).
+4. Waking on a schedule: a documented recipe per host that calls `hopper run --once`
+   (Claude Code Routines or `/loop`, Copilot CLI `/every`, Codex automations), plus a
+   rule for reclaiming stale claims (new spec).
+5. Installable and released: host packages for Claude Code, Codex and Copilot CLI
+   generated from one source, CI like servo's, and release-please with one zip per host
+   (spec 002).
 
 ## Risks / Rabbit Holes
 
@@ -85,7 +105,8 @@ demoable value on its own (not "just the data model" / "just the parser").
   - run as a daemon, keep a database, or keep any state outside git and its own
     append-only pass record;
   - require a particular sandbox (isolated sandbox services stay opt-in, later);
-  - support more than one host, more than one worker, or more than one repository.
+  - support more than one worker or more than one repository;
+  - launch a Codex worker (servo reserves Codex launches for attended runs).
 
 ## Cutline
 
@@ -94,6 +115,8 @@ demoable value on its own (not "just the data model" / "just the parser").
 | Item | Evidence | Rationale |
 |---|---|---|
 | Scopes 1-3 (spec 001) | Field steps from the attended pilot | The smallest pass that runs unattended end to end |
+| Scope 5: packaging, CI and release (spec 002) | servo v1 and shaper already ship this way | Owner decision (2026-12-17): consistent with the siblings in the first release |
+| Three hosts (Claude Code, Codex, Copilot CLI) | servo v1 supports the same three | Owner decision (2026-12-17); Codex as a worker stays out (see Appetite) |
 
 ### Defer
 
@@ -101,7 +124,8 @@ demoable value on its own (not "just the data model" / "just the parser").
 |---|---|---|
 | Scope 4: scheduled wake-up recipe and stale-claim reclaim | None yet | Needs scope 3 working first; a person can run the pass until then |
 | Budget allocation across items within servo's ceiling | servo v1 is adding the ceiling itself | Owner decision: servo records spend and enforces the ceiling, at least in part |
-| Several workers, other hosts, opt-in sandbox backends, several repositories | None yet | Each multiplies the failure modes; wait for v0 evidence |
+| Several workers, opt-in sandbox backends, several repositories | None yet | Each multiplies the failure modes; wait for v0 evidence |
+| A Codex worker | servo refuses unattended Codex launches | Needs a native Codex spend cap in servo first |
 
 ### Split
 
@@ -118,10 +142,12 @@ demoable value on its own (not "just the data model" / "just the parser").
 ## JIG Handoff
 
 - Candidate JIG specs or slices: [spec 001](../specs/001-dispatch-pass/spec.md),
-  slices 001-01 to 001-03 (all `draft`).
+  slices 001-01 to 001-03 (001-02 `done`, the others `draft`);
+  [spec 002](../specs/002-packaging-release/spec.md), slices 002-01 to 002-03 (`draft`).
 - New JIG work to draft: scope 4 (wake-up recipe and stale-claim reclaim).
 - Patch-ready instructions, if any: none.
-- Non-mutating notes: build 001-02 first; it depends on no sibling contract.
+- Non-mutating notes: build 001-02 first; it depends on no sibling contract. Spec 002
+  depends on no sibling contract either.
 
 ### Architecture appetite
 
@@ -132,7 +158,8 @@ leanness/YAGNI review lens is the retrospective complement, enforced at jig
 review — not here.
 
 - Investment posture (upper bound — "at most", never "at least"): at most one small
-  CLI with plain functions and tests; no plugin system, no framework, no service.
+  CLI with plain functions and tests, plus lean release tooling adapted from servo; no
+  plugin system of its own, no framework, no service.
 - Over-investment no-gos (over-builds to refuse): a backend abstraction for sandboxes or
   hosts before a second one exists; a queue or state store; any UI.
 - Spike (architectural risk to retire early): how a pass learns that its launched run
@@ -143,6 +170,8 @@ review — not here.
 - Before this release can ship: `hopper run --once` ran unattended for at least three
   different slices of one repo, with no slice claimed twice, no push to the default
   branch, servo recording each run's spend, and every outcome in the pass record.
+  hopper installs from its release zip or marketplace on Claude Code, Codex and Copilot
+  CLI, and each host's wake recipe has started at least one pass.
 - Evidence to inspect: the repo's `hopper/*` branches, `.hopper/passes.jsonl`, servo's
   spend ledger, and the `jig-check` results on the resulting pull requests.
 - Known missing signals: whether launched runs finished, until the spike is answered.

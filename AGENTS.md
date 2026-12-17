@@ -45,10 +45,29 @@ CI (`.github/workflows/jig-check.yml`) runs `jig lint` and `jig check --pr` with
 checker fetched from ramboz/jig at a pinned commit. When upgrading jig, bump `JIG_REF`
 there and the marketplace `ref` in `.claude/settings.json` together.
 
+## Hosts and release (spec 002, draft)
+
+- hopper itself installs on three hosts: Claude Code, Codex and GitHub Copilot CLI (see
+  the README's Install section). A pass never launches a Codex worker in v0: servo
+  refuses `ready launch --host codex` without `--allow-codex`, and hopper never passes
+  it.
+- Planned, matching servo v1: host packages under `hosts/` generated from `hopper/`
+  and `skills/` by `scripts/build_host_packages.py` (never edit `hosts/` by hand;
+  `--check` guards drift), CI in `.github/workflows/ci.yml`, and releases by
+  release-please.
+- **Release flow:** every commit on `main` is a conventional commit with a scope
+  (`feat(claim): …`, `docs(specs): …`), because release-please reads them; pull request
+  titles are gated the same way. release-please keeps a release PR open; the owner
+  merges it to tag `vX.Y.Z`, and the release workflow builds, smoke-tests and uploads
+  `hopper-claude|codex|copilot-vX.Y.Z.zip`. Never tag or release by hand.
+- Release tooling under `scripts/` is counted separately from product code under
+  `hopper/` in the release plan's appetite.
+
 ## Stack
 
-Python 3, standard library only; tests with pytest. This is the working default until a
-build slice says otherwise.
+Python 3, standard library only; tests with pytest. The code targets Python 3.10+
+today; spec 002 proposes servo's 3.9 floor. This is the working default until a build
+slice says otherwise.
 
 ## Boundaries (ADR-0001)
 

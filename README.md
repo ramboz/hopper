@@ -22,6 +22,28 @@ branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-bran
 Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
 exit 2 means a bad id or a git or remote failure, and no claim.
 
+## Install (planned, spec 002)
+
+Not available yet: these packages arrive with
+[spec 002](docs/specs/002-packaging-release/spec.md), and the first release will be
+v0.1.0. Until then, run it from a clone with `python -m hopper`. The plan, matching
+servo v1:
+
+- **Claude Code:** `/plugin marketplace add ramboz/hopper`, then
+  `/plugin install hopper@hopper`; or extract `hopper-claude-vX.Y.Z.zip` and load it
+  with `claude --plugin-dir <dir>`.
+- **Codex:** `codex plugin marketplace add ramboz/hopper`, then
+  `codex plugin add hopper@hopper`; or extract `hopper-codex-vX.Y.Z.zip` and add that
+  directory as a marketplace.
+- **GitHub Copilot CLI:** `copilot plugin marketplace add ramboz/hopper`, then
+  `copilot plugin install hopper@hopper`; or straight from the repo with
+  `copilot plugin install ramboz/hopper:hosts/copilot`.
+
+Each package carries the `hopper` CLI and one skill: how to run a pass, and how to
+wake hopper on that host's schedule (Claude Code Routines or `/loop`, Copilot CLI
+`/every`, Codex automations). A Codex automation can wake hopper, but in v0 a pass
+never launches a Codex worker: servo reserves Codex launches for attended runs.
+
 ## Where it sits
 
 ```text
@@ -53,4 +75,4 @@ See [ADR-0001](docs/decisions/adr-0001-hopper-boundaries.md) for the full bounda
 
 hopper is built with [jig v3](https://github.com/ramboz/jig) used as an installed
 plugin: none of jig's code is copied into this repository. See [AGENTS.md](AGENTS.md)
-for setup and workflow.
+for setup, workflow and the release flow.
