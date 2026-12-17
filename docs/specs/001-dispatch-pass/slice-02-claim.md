@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 001-02: Claim a slice with a branch push
