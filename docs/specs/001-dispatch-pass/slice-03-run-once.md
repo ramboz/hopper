@@ -35,3 +35,11 @@ named host in a local worktree, then exits.
    and exits 2. Unlike the refusals in AC 2, which exit 0, this one recurs on every pass
    until the configuration changes. (A known v0 limit: no Codex worker.)
 10. Tests use fake `servo` and host commands on `PATH`; no real host CLI runs in CI.
+11. When servo has printed a launch command but the pass does not run it (for example,
+    the claim is held elsewhere or the claim push fails), hopper releases the spend
+    servo reserved for that run with `ready.py spend record --run <run id> --usd 0`, and
+    `ready.py spend status` then no longer counts the run at its full cap.
+12. The worker's environment has both `PEGBOARD_UNATTENDED=1` and
+    `PEGBOARD_RUN_ID=<run id>`, whatever servo's command already sets.
+13. The pass record (AC 5) includes the run id, the same one given to servo's spend
+    ledger, so passes, servo runs and host transcripts can be joined on it.
