@@ -65,9 +65,9 @@ there and the marketplace `ref` in `.claude/settings.json` together.
 
 ## Stack
 
-Python 3, standard library only; tests with pytest. The code targets Python 3.10+
-today; spec 002 proposes servo's 3.9 floor. This is the working default until a build
-slice says otherwise.
+Python 3.9+ (servo's floor; CI runs 3.9 and 3.12), standard library only; tests with
+pytest; ruff pinned in CI. This is the working default until a build slice says
+otherwise.
 
 ## Boundaries (ADR-0001)
 
