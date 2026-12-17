@@ -1,0 +1,93 @@
+"""hopper claim: take a slice for one worker with a create-only branch push (ADR-0002)."""
+
+import re
+import subprocess
+import sys
+
+SLICE_ID = re.compile(r"[0-9]{3}-[0-9]{2}")
+
+
+class GitError(Exception):
+    pass
+
+
+def run(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+def last_line(r):
+    lines = r.stderr.strip().splitlines()
+    return lines[-1] if lines else f"git {r.args[1]} exited {r.returncode}"
+
+
+def git(*args):
+    """Run git in the current directory; return stdout, raise GitError on failure."""
+    r = run(*args)
+    if r.returncode != 0:
+        raise GitError(last_line(r))
+    return r.stdout
+
+
+def fail(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 2
+
+
+def default_tip(remote):
+    """The SHA at the tip of the remote's default branch."""
+    head = None
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and not value.startswith("ref: "):
+            head = value
+    if not head:
+        raise GitError(f"{remote} advertises no default branch (HEAD)")
+    return head
+
+
+def remote_has(remote, ref):
+    return any(line.split("\t")[-1] == ref
+               for line in git("ls-remote", remote, ref).splitlines())
+
+
+def claimed(branch):
+    print(f"CLAIMED {branch}")
+    return 1
+
+
+def push_result(r, ref):
+    """The porcelain flag and summary git push printed for ref, or None."""
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[1].endswith(":" + ref):
+            return parts[0], parts[2]
+    return None
+
+
+def main(slice_id, remote):
+    if not SLICE_ID.fullmatch(slice_id):
+        return fail(f"slice id must look like NNN-MM, got {slice_id!r}")
+    branch = f"hopper/{slice_id}"
+    ref = f"refs/heads/{branch}"
+    try:
+        tip = default_tip(remote)
+        # The worker may not have the tip; fetch it by SHA without touching local refs.
+        git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+        # Create-only: the empty expected value means the ref must not exist yet.
+        r = run("push", "--porcelain", f"--force-with-lease={ref}:", remote, f"{tip}:{ref}")
+        result = push_result(r, ref)
+        if result is None:
+            raise GitError(last_line(r))
+        flag, summary = result
+        if flag == "*" and r.returncode == 0:
+            print(branch)
+            return 0
+        if flag == "=":
+            # git skips the lease when the ref already holds this SHA, and reports
+            # "up to date". That is someone's claim (perhaps our own, reply lost).
+            return claimed(branch)
+        if flag == "!" and remote_has(remote, ref):
+            return claimed(branch)
+        raise GitError(f"push {flag!r} {summary}")
+    except GitError as e:
+        return fail(f"no claim: {e}")

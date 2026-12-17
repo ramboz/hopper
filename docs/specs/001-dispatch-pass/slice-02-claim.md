@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 001-02: Claim a slice with a branch push

@@ -50,6 +50,10 @@ The worker's commits go on that branch. Deleting the branch releases the claim.
 - Harder: claims left behind by crashed or abandoned runs block their slices until
   removed, so a staleness rule is needed (deferred in the release plan).
 - The branch name ties claims to jig slice ids (`NNN-MM`).
+- git skips the lease check when the ref already holds the pushed SHA and reports the
+  push as up to date (`=`, exit 0), so a second claim at the same default-branch tip
+  would look like a win; hopper treats `=` as `CLAIMED`, and on a rejection (`!`)
+  re-reads the ref with `ls-remote` to tell a claim from any other refusal.
 
 ## Assumptions
 
