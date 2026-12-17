@@ -39,7 +39,8 @@ named host in a local worktree, then exits.
     the claim is held elsewhere or the claim push fails), hopper releases the spend
     servo reserved for that run with `ready.py spend record --run <run id> --usd 0`, and
     `ready.py spend status` then no longer counts the run at its full cap.
-12. The worker's environment has both `PEGBOARD_UNATTENDED=1` and
-    `PEGBOARD_RUN_ID=<run id>`, whatever servo's command already sets.
-13. The pass record (AC 5) includes the run id, the same one given to servo's spend
-    ledger, so passes, servo runs and host transcripts can be joined on it.
+12. hopper runs servo's printed command with its
+    `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id>` prefix intact. It never makes up,
+    sets or changes `PEGBOARD_RUN_ID`; it reads the run id from that prefix.
+13. The pass record (AC 5) includes that run id, the one servo's spend ledger records
+    for the launch, so passes, servo runs and host transcripts can be joined on it.

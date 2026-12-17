@@ -41,9 +41,11 @@ no Codex worker in v0, see the release plan), a local git worktree as the sandbo
   (The release plan's spike.)
 - Should `hopper run --once` wait for the launched command to exit, or start it
   detached and record only that it started?
-- Where does a pass's run id come from: does servo's `ready launch` print it, or does
-  hopper make one and pass it to servo? (Slice 001-03, ACs 11-13; servo branch
-  `claude/v1-factory-gaps`, not yet merged into `v1-poc`.)
+- Settled: a pass's run id comes from servo. `ready launch` makes it and prints
+  `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id> <command>`, and its ledger's
+  `launch` entry records `run_id` and `goal` (`ready check --slice` defaults `goal` to
+  the slice id). hopper keeps the prefix and reads the id from it (slice 001-03, ACs
+  12-13; servo branch `claude/v1-factory-gaps`, not yet merged into `v1-poc`).
 
 ## Slices
 
