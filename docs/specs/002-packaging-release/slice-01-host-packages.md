@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 002-01: Host packages from one source

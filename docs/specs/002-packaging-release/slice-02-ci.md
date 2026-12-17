@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 002-02: CI and commit-title gate

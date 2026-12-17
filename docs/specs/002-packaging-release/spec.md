@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 002: Packaging, CI and release
@@ -44,12 +44,13 @@ release. want to make sure we are consistent across the board".
 - Nothing from jig or servo at run time. The layout follows servo `v1-poc` (ADR-0028,
   committed host packages; ADR-0038, Copilot as a third host).
 
-## Open questions
+## Settled questions
 
-- Python floor: servo tests 3.9 and 3.12 and keeps the code 3.9-compatible; hopper's
-  `pyproject.toml` says 3.10+. This spec takes servo's 3.9 floor. Owner to confirm.
-- Package names: `hopper` for all three hosts, unlike servo's `servo-v1` while it trials
-  beside v0. Owner to confirm.
+The owner settled these on 2026-12-17, when approving this spec:
+
+- Python floor: 3.9, like jig and servo (CI on 3.9 and 3.12).
+- Package names: `hopper` on all three hosts (`hopper@hopper`); hopper has no earlier
+  version to sit beside.
 
 ## Slices
 

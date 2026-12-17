@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 002-03: Release with release-please and per-host zips
