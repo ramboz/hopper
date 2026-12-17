@@ -67,7 +67,8 @@ def test_first_release_is_0_1_0():
         assert json.loads((ROOT / rel).read_text())["version"] == "0.0.0", rel
     log = subprocess.run(["git", "log", "--format=%B"], cwd=ROOT, capture_output=True,
                          text=True, check=True).stdout
-    assert "Release-As:" not in log and "RELEASE AS" not in log.upper().replace("-", " ")
+    # release-please acts only on a `Release-As:` footer line (case-insensitive).
+    assert not re.search(r"^release-as:\s*\S", log, re.M | re.I)
 
 
 # AC 3: one zip per host holding exactly that host's committed package.
@@ -154,6 +155,16 @@ def test_smoke_test_fails_a_zip_whose_manifest_is_not_hoppers(tmp_path):
     r = run("--host", "copilot", "--smoke-test", bad)
     assert r.returncode != 0, r
     assert "manifest" in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("content", [None, b"not a zip"])
+def test_smoke_test_fails_a_missing_or_corrupt_zip(tmp_path, content):
+    path = tmp_path / "hopper-claude-v0.0.0.zip"
+    if content is not None:
+        path.write_bytes(content)
+    r = run("--host", "claude", "--smoke-test", path)
+    assert r.returncode == 1, r
+    assert r.stdout.startswith("FAIL:") and "Traceback" not in r.stderr
 
 
 def test_smoke_test_fails_a_zip_whose_cli_is_broken(tmp_path):

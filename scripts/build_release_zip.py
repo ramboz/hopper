@@ -53,11 +53,14 @@ def smoke_test(host, zip_path):
     manifest_rel, entry_rel = HOSTS[host]
     with tempfile.TemporaryDirectory(prefix="hopper-smoke-") as tmp:
         tmp = Path(tmp)
-        with zipfile.ZipFile(zip_path) as z:
-            for info in z.infolist():
-                if info.filename.startswith("/") or ".." in Path(info.filename).parts:
-                    return fail(f"unsafe path in zip: {info.filename}")
-            z.extractall(tmp)
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                for info in z.infolist():
+                    if info.filename.startswith("/") or ".." in Path(info.filename).parts:
+                        return fail(f"unsafe path in zip: {info.filename}")
+                z.extractall(tmp)
+        except (OSError, zipfile.BadZipFile) as e:
+            return fail(f"cannot read {zip_path}: {e}")
         try:
             manifest = json.loads((tmp / manifest_rel).read_text())
         except (OSError, ValueError) as e:
