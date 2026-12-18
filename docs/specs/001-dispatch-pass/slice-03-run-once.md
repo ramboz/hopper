@@ -17,9 +17,9 @@ named host in a local worktree, then exits.
 3. Only after servo gives a launch command does it claim the slice (001-02). If the
    claim fails because another pass holds it, nothing is launched and the pass is
    recorded as `claimed-elsewhere`.
-4. It runs exactly the command servo printed, in a new git worktree on the claim branch,
-   with `PEGBOARD_UNATTENDED=1` in its environment (whether or not servo's command
-   already sets it).
+4. It runs exactly the command servo printed, as-is, in a new git worktree on the claim
+   branch. hopper adds, removes and changes nothing in it, including the
+   `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id>` prefix servo prints (AC 12).
 5. Each pass appends one JSON line to `.hopper/passes.jsonl` with the time, slice id,
    servo verdict, claim branch (or none), the command launched (or none), and its exit
    code when known.
