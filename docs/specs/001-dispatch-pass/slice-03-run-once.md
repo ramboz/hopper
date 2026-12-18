@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 001-03: Check, claim, launch and record one pass
