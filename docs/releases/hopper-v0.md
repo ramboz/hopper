@@ -124,7 +124,9 @@ demoable value on its own (not "just the data model" / "just the parser").
 |---|---|---|
 | Scope 4: scheduled wake-up recipe and stale-claim reclaim | None yet | Needs scope 3 working first; a person can run the pass until then |
 | Budget allocation across items within servo's ceiling | servo v1 is adding the ceiling itself | Owner decision: servo records spend and enforces the ceiling, at least in part |
-| Several workers, opt-in sandbox backends, several repositories | None yet | Each multiplies the failure modes; wait for v0 evidence |
+| Several workers, opt-in sandbox backends | None yet | Each multiplies the failure modes; wait for v0 evidence |
+| Multi-repo projects: a central workspace repo holds the docs (specs, ADRs, bugs) and slices change one or more code repos | Owner has such projects (2026-12-18) | **Fast follow after v0** (owner). Open design points: which repo holds the claim (likely the workspace, where the slice lives), how a slice names its target repos, one worktree per target repo, and cross-repo `Jig-Spec` trailers and done flips, which need jig support |
+| One scheduler choosing across several projects | Owner question (2026-12-18) | v0 runs one schedule per project, each capped by its own servo ledger; a cross-project picker (shared priority, a total spend cap, a concurrency limit) needs its own decision once v0 shows the per-project setup hurts |
 | A Codex worker | servo refuses unattended Codex launches | Needs a native Codex spend cap in servo first |
 
 ### Split
