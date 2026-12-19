@@ -1,46 +1,11 @@
 """Slice 001-01: hopper next."""
 
-import json
-import sys
 from pathlib import Path
 
 import pytest
 
 from conftest import git, hopper, remote_refs
-
-
-def status(*slices):
-    """`jig status --json` output (the v3.0.0-beta.12 shape) for (id, status) pairs."""
-    return {"version": 1, "specs": [{
-        "id": "001-x", "path": "docs/specs/001-x/spec.md", "status": "ready",
-        "release": None,
-        "slices": [{"id": i, "path": f"docs/specs/001-x/slice-{i}.md", "status": s,
-                    "repos": None, "spec_trailer": False, "review": None}
-                   for i, s in slices]}]}
-
-
-@pytest.fixture
-def jig(tmp_path):
-    """A fake jig: `status --json` prints what set() wrote; anything else exits 9."""
-    out = tmp_path / "jig-out"
-    script = tmp_path / "fakejig.py"
-    script.write_text(
-        "import sys\n"
-        f"OUT = {str(out)!r}\n"
-        "if sys.argv[1:] != ['status', '--json']:\n"
-        "    sys.exit(9)\n"
-        "data = open(OUT).read()\n"
-        "if data.startswith('EXIT:'):\n"
-        "    sys.stderr.write('jig: broken\\n'); sys.exit(int(data[5:]))\n"
-        "sys.stdout.write(data)\n")
-
-    class Jig:
-        cmd = f"{sys.executable} {script}"
-
-        def set(self, data):
-            out.write_text(data if isinstance(data, str) else json.dumps(data))
-
-    return Jig()
+from conftest import jig_status as status
 
 
 def run_next(repo, jig, *args):

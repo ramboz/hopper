@@ -148,7 +148,7 @@ demoable value on its own (not "just the data model" / "just the parser").
 ## JIG Handoff
 
 - Candidate JIG specs or slices: [spec 001](../specs/001-dispatch-pass/spec.md),
-  slices 001-01 to 001-04 (001-01 and 001-02 `done`, 001-03 `ready`, 001-04 `draft`);
+  slices 001-01 to 001-04 (001-01 to 001-03 `done`, 001-04 `draft`);
   [spec 002](../specs/002-packaging-release/spec.md), slices 002-01 to 002-03 (`draft`).
 - New JIG work to draft: scope 4 (wake-up recipe and stale-claim reclaim).
 - Patch-ready instructions, if any: none.

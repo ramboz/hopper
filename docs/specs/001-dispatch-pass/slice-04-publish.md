@@ -8,8 +8,12 @@ After a good run, `hopper run --once` pushes the claim branch and opens a draft 
 request, so finished work reaches the owner without a manual step
 ([ADR-0003](../../decisions/adr-0003-publish-passed-runs-as-drafts.md)).
 
-Builds on 001-03. It replaces one clause of 001-03 AC 6, "never opens [...] a pull
-request"; the rest of that criterion still holds (AC 9 below).
+Builds on 001-03, which is done, and changes two things in it:
+
+- It replaces one clause of AC 6, "never opens [...] a pull request"; the rest of that
+  criterion still holds (AC 9 below).
+- AC 5 gives each pass one record line. A pass that launches now also writes a `started`
+  line first (AC 13 below; owner, 2026-12-19).
 
 ## Acceptance Criteria
 
@@ -41,23 +45,29 @@ request"; the rest of that criterion still holds (AC 9 below).
    on auto-merge, approves, merges, or changes a slice's `status:`. A test with a local
    bare remote shows that a published pass changed only `hopper/<NNN-MM>`.
 10. The pass record gains two fields. `publish` is null when nothing was launched and on
-    the `started` line (001-03 AC 5). On the `launched` line it is one of `draft-opened`,
+    the `started` line (AC 13). On the `launched` line it is one of `draft-opened`,
     `draft-exists`, `draft-failed`, `push-failed`, `not-passed` (AC 2), `unclean` (AC 3),
-    `no-commits` (AC 3) or `claim-moved` (AC 4).
+    `no-commits` (AC 3) or `claim-moved` (AC 4). On a `launch-failed` line it is null.
     `pr` is the pull request's URL or null. `reasons` carries the detail, and the fields
     from 001-03 keep their meaning.
 11. hopper uses the login `git` and `gh` already have. It asks for no token, and writes
     none to the pass record or its output.
 12. Tests use fake `servo`, host and `gh` commands on `PATH`; nothing contacts GitHub.
+13. After the claim and just before the launched command runs, hopper appends a record line
+    with `outcome` `started`, the run id, branch and command, and `exit` null. The line
+    written when the pass ends (`launched` or `launch-failed`) has the same run id, and the
+    two count as one pass. A test kills a pass while its command runs and finds its
+    `started` line and no later line for that run id. A pass that never gets that far still
+    writes one line.
 
 ## Depends on
 
 - gauge reads the pass record. It must accept `publish` and `pr`, and count a `started`
-  and a `launched` line with one run id as one pass (owner, 2026-12-19: do it).
+  line and the later line with its run id as one pass (owner, 2026-12-19: do it).
 - AC 3 counts untracked files, so git must ignore everything servo writes in the worktree,
   or no run would ever publish (owner, 2026-12-19: do it). servo issue 99 covers one such
   folder, `.servo/ready/`; the Stop hook and gate also write `.servo/runs/` and
   `.servo/gate-runs/`.
 
-Settled: a pass killed while it waits leaves its `started` line (001-03 AC 5; owner,
+Settled: a pass killed while it waits leaves its `started` line (AC 13; owner,
 2026-12-19). Its run is not published.

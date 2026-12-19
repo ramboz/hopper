@@ -10,24 +10,32 @@ unattended, claims it with a branch push, launches the command servo prints, rec
 outcome, and exits. It never runs the agent loop, judges outcomes, changes a slice's
 `status:`, approves or merges anything, or runs as a daemon.
 
-Run the CLI from inside a clone of the target repository:
+Run the CLI from inside a clone of the target repository. It finds jig with
+`$HOPPER_JIG` (default `jig`) and servo's `ready.py` with `$HOPPER_SERVO` (default
+`ready.py` on `PATH`).
 
 ```sh
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" claim <NNN-MM>
+python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" next --verbose                                  # which slice a pass would take
+python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
+python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" claim <NNN-MM>                                  # claim one slice by hand
 ```
 
-- Exit 0 prints the claim branch (`hopper/<NNN-MM>`, created on the remote at the tip of
-  the default branch).
-- Exit 1 prints `CLAIMED hopper/<NNN-MM>`: another pass holds the slice. Do not retry.
-- Exit 2 means a bad id or a git or remote failure; nothing was claimed.
-
-`hopper next` and `hopper run --once --host <host>` arrive with slices 001-01 and 001-03.
-Until then, a pass is chosen and launched by hand, and only the claim is hopper's.
+- `run --once` takes ready, unclaimed slices in jig's order and asks
+  `ready.py launch` for each until one gives a command. A person must already have run
+  `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
+  unapproved slice is refused and the pass moves on.
+- It then claims the slice, runs servo's command as-is in a new worktree under
+  `.hopper/worktrees/`, waits for it, and appends one line to `.hopper/passes.jsonl`.
+- Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
+  ready); exit 2 for a bad host, servo's Codex refusal, a failed claim or launch, or a
+  jig, git or servo error.
+- `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
+  or 2 with nothing claimed.
 
 ## Waking hopper on a schedule
 
-On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session. Once
-`hopper run --once` ships (slice 001-03), the prompt asks for one pass, for example:
-`/every 30m run hopper run --once --host copilot and report its exit code`.
+On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session. The prompt asks
+for one pass, for example:
+`/every 30m run hopper run --once --host copilot --credits 40 and report its exit code`.
 
 Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.

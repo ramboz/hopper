@@ -1,0 +1,148 @@
+"""hopper run --once: one dispatch pass, then exit.
+
+Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
+until one gives a launch command; claim that slice, run the command as-is in a new
+worktree on the claim branch, and append one record to `.hopper/passes.jsonl`. A person
+runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from hopper import claim
+from hopper.next import NextError, eligible
+
+HOSTS = ("claude", "copilot", "codex")
+DEFAULT_SERVO = "ready.py"
+RUN_ID = "PEGBOARD_RUN_ID="
+
+
+def servo(*args):
+    cmd = shlex.split(os.environ.get("HOPPER_SERVO") or DEFAULT_SERVO)
+    try:
+        return subprocess.run([*cmd, *args], capture_output=True, text=True)
+    except OSError as e:
+        raise NextError(f"servo not found ({cmd[0]}): {e.strerror or e}") from None
+
+
+def refusal(r):
+    lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
+    return lines[-1] if lines else f"ready.py launch exited {r.returncode} with no command"
+
+
+def run_id(argv):
+    """The run id in servo's `env ... PEGBOARD_RUN_ID=<id>` prefix, or None."""
+    if not argv or argv[0] != "env":
+        return None
+    for word in argv[1:]:
+        if word.startswith(RUN_ID):
+            return word[len(RUN_ID):]
+        if "=" not in word:
+            break
+    return None
+
+
+def release(root, host, rid, record):
+    """Return servo's reservation for a run that will not start (AC 11)."""
+    if rid is None:
+        return
+    unit = "--credits" if host == "copilot" else "--usd"
+    r = servo("spend", "record", "--target", root, "--run", rid, unit, "0")
+    if r.returncode != 0:
+        record["reasons"].append(f"spend release failed: {refusal(r)}")
+
+
+def write(root, record):
+    path = Path(root) / ".hopper" / "passes.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def say(message, err=False):
+    print(f"hopper: {message}", file=sys.stderr if err else sys.stdout)
+
+
+def main(host, caps, remote):
+    if host not in HOSTS:
+        say(f"--host must be one of {', '.join(HOSTS)}", err=True)
+        return 2
+    try:
+        root = claim.git("rev-parse", "--show-toplevel").strip()
+        slices = eligible(remote)
+    except (claim.GitError, NextError) as e:
+        say(str(e), err=True)
+        return 2
+    record = {"v": 1, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
+              "branch": None, "run_id": None, "command": None, "exit": None}
+    code, command = 0, None
+    try:
+        for slice_id, _ in slices:
+            r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
+            lines = r.stdout.strip().splitlines()
+            if r.returncode == 0 and lines:
+                command = lines[-1]
+                break
+            why = refusal(r)
+            record["outcome"] = "launch-refused"
+            record["reasons"].append(f"{slice_id}: {why}")
+            if "(codex_refused)" in why:  # recurs for every slice: stop (AC 9)
+                print(why, file=sys.stderr)
+                record["slice"] = slice_id
+                code = 2
+                break
+    except NextError as e:
+        say(str(e), err=True)
+        record["reasons"].append(str(e))
+        code = 2
+    if command is None:
+        write(root, record)
+        for reason in record["reasons"]:
+            say(reason, err=True)
+        say(record["outcome"])
+        return code
+    argv = shlex.split(command)
+    rid = run_id(argv)
+    branch = f"hopper/{slice_id}"
+    record.update(slice=slice_id, run_id=rid)
+    won, detail = claim.take(slice_id, remote)
+    if won != claim.WON:
+        release(root, host, rid, record)
+        if won == claim.CLAIMED:
+            record["outcome"] = "claimed-elsewhere"
+        else:
+            record.update(outcome="claim-failed", reasons=[detail, *record["reasons"]])
+            code = 2
+        write(root, record)
+        say(f"{record['outcome']}: {slice_id}", err=code != 0)
+        return code
+    worktree = Path(root) / ".hopper" / "worktrees" / slice_id
+    try:
+        claim.git("worktree", "add", "--quiet", "-b", branch, str(worktree), detail)
+    except claim.GitError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", branch=branch,
+                      reasons=[f"worktree: {e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e}", err=True)
+        return 2
+    record.update(branch=branch, command=command)
+    try:
+        record["exit"] = subprocess.run(argv, cwd=worktree).returncode
+        record["outcome"] = "launched"
+    except OSError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", command=None,
+                      reasons=[f"{argv[0]}: {e.strerror or e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
+        return 2
+    write(root, record)
+    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}")
+    return 0
