@@ -42,8 +42,9 @@ plan), a local git worktree as the sandbox.
 ## Open questions
 
 - Settled (owner, 2026-12-19, ADR-0003): `hopper run --once` waits for the launched
-  command to exit. It learns how the run ended from that exit code and from servo's
-  `ready.py spend status`, which reports each run's `end` by run id.
+  command to exit, the form slice 001-03 builds. It learns how the run ended from that
+  exit code and from servo's `ready.py spend status`, which reports each run's `end` by
+  run id.
 - Settled: a pass's run id comes from servo. `ready launch` makes it and prints
   `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id> <command>`, and its ledger's
   `launch` entry records `run_id` and `goal` (`ready check --slice` defaults `goal` to
