@@ -13,6 +13,9 @@ gauge, which stays a read-only reporting dashboard. Isolated sandboxes are optio
 opt-in hardening. servo v1 records spend and enforces a ceiling across runs, at least
 in part. The boundary list in the Decision is proposed.
 
+Changed on 2026-12-19 by [ADR-0003](adr-0003-publish-passed-runs-as-drafts.md): hopper
+also publishes a run servo passed, as a draft pull request. The list below includes it.
+
 ## Context
 
 jig v3 and servo v1 both hand loops, sessions, worktrees and scheduling to the host:
@@ -61,15 +64,17 @@ We will build hopper as a separate project. Each pass chooses one ready slice, a
 servo whether it may run unattended, claims it (ADR-0002), launches the command servo
 prints, records the outcome, and exits.
 
-hopper owns choosing, claiming, launching and recording passes; later, splitting budget
-across items within servo's ceiling, and reclaiming stale claims.
+hopper owns choosing, claiming, launching and recording passes, and publishing a passed
+run as a draft pull request (ADR-0003); later, splitting budget across items within
+servo's ceiling, and reclaiming stale claims.
 
 hopper never:
 
 - runs, supervises or resumes the agent loop (the host does);
 - judges outcomes (servo does);
 - changes a slice's `status:` (jig does, through trailers and CI);
-- approves specs, criteria or readiness, or opens, approves or merges pull requests;
+- approves specs, criteria or readiness, or approves or merges pull requests; the only
+  one it opens is the draft for a run servo passed (ADR-0003);
 - runs as a daemon or keeps a database;
 - requires a particular sandbox (a local worktree is the default; isolated sandbox
   services are opt-in).

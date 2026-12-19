@@ -50,12 +50,14 @@ decision.
 - Proposed shape: a small CLI. `hopper next` reports the slice a pass would take,
   `hopper claim` takes it with a create-only branch push (ADR-0002), and
   `hopper run --once --host claude|copilot|codex` chains choose, servo check, servo
-  launch, claim and launch, and appends one record per pass. It installs as a plugin on
-  each of the three hosts, released like servo.
+  launch, claim and launch, publishes a run servo passed as a draft pull request
+  ([ADR-0003](../decisions/adr-0003-publish-passed-runs-as-drafts.md)), and
+  records each pass. It installs as a plugin on each of the three hosts, released like
+  servo.
 - Main user-facing path: the owner marks slices `ready`; a host schedule (or the owner
   by hand) runs `hopper run --once`; a capped agent run starts on the claim branch;
-  jig's and servo's checks decide whether the work is proven; the owner reviews and
-  merges.
+  jig's and servo's checks decide whether the work is proven; a passed run ends as a
+  draft pull request; the owner reviews and merges.
 - Important non-goals: see No-Gos and [ADR-0001](../decisions/adr-0001-hopper-boundaries.md).
 
 ### Vertical Scopes (delivery order)
@@ -68,7 +70,8 @@ demoable value on its own (not "just the data model" / "just the parser").
 2. Safe claim: two `hopper claim` calls for the same slice against one remote, and
    exactly one wins (spec 001-02).
 3. One unattended pass: `hopper run --once` takes a ready slice from choice to a capped
-   run on its claim branch, with the pass recorded (spec 001-03).
+   run on its claim branch, with the pass recorded (spec 001-03), and a run servo passed
+   ends as a draft pull request (spec 001-04).
 4. Waking on a schedule: a documented recipe per host that calls `hopper run --once`
    (Claude Code Routines or `/loop`, Copilot CLI `/every`, Codex automations), plus a
    rule for reclaiming stale claims (new spec).
@@ -101,7 +104,8 @@ demoable value on its own (not "just the data model" / "just the parser").
 - This release will not:
   - run, supervise or resume the agent loop;
   - judge outcomes, change a slice's `status:`, or approve specs, criteria or readiness;
-  - open, approve or merge pull requests, or push to the default branch;
+  - approve or merge pull requests, open any but the draft for a run servo passed
+    (owner, 2026-12-19, ADR-0003), or push to the default branch;
   - run as a daemon, keep a database, or keep any state outside git and its own
     append-only pass record;
   - require a particular sandbox (isolated sandbox services stay opt-in, later);
@@ -144,7 +148,7 @@ demoable value on its own (not "just the data model" / "just the parser").
 ## JIG Handoff
 
 - Candidate JIG specs or slices: [spec 001](../specs/001-dispatch-pass/spec.md),
-  slices 001-01 to 001-03 (001-02 `done`, the others `draft`);
+  slices 001-01 to 001-04 (001-01 to 001-03 `done`, 001-04 `draft`);
   [spec 002](../specs/002-packaging-release/spec.md), slices 002-01 to 002-03 (`draft`).
 - New JIG work to draft: scope 4 (wake-up recipe and stale-claim reclaim).
 - Patch-ready instructions, if any: none.
@@ -165,7 +169,7 @@ review — not here.
 - Over-investment no-gos (over-builds to refuse): a backend abstraction for sandboxes or
   hosts before a second one exists; a queue or state store; any UI.
 - Spike (architectural risk to retire early): how a pass learns that its launched run
-  ended, and how, without supervising it.
+  ended, and how, without supervising it. Answered by ADR-0003 (2026-12-19).
 
 ## Release-Check Criteria
 
@@ -176,4 +180,5 @@ review — not here.
   CLI, and each host's wake recipe has started at least one pass.
 - Evidence to inspect: the repo's `hopper/*` branches, `.hopper/passes.jsonl`, servo's
   spend ledger, and the `jig-check` results on the resulting pull requests.
-- Known missing signals: whether launched runs finished, until the spike is answered.
+- Known missing signals: none for whether a run finished (ADR-0003 answers the spike:
+  the pass waits for the command and reads servo's result for the run).
