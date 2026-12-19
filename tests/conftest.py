@@ -32,9 +32,13 @@ def git(*args, cwd):
     return out.stdout.strip()
 
 
-def hopper(*args, cwd, path_prefix=None):
+def hopper(*args, cwd, path_prefix=None, env_extra=None, keep_hopper_jig=True):
+    e = env(path_prefix)
+    if not keep_hopper_jig:
+        e.pop("HOPPER_JIG", None)
+    e.update(env_extra or {})
     return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=cwd,
-                          env=env(path_prefix), capture_output=True, text=True, timeout=60)
+                          env=e, capture_output=True, text=True, timeout=60)
 
 
 def start_hopper(*args, cwd):
