@@ -66,10 +66,15 @@ def test_pr_title_gate():
     assert "subjectPattern: ^[a-z].*[^.]$" in gate
 
 
-# AC 4: jig-check.yml is unchanged (content as of the scaffold commit, fb21d40).
+# AC 4: jig-check.yml is unchanged from the scaffold (fb21d40), except for the pinned
+# jig commit, which AGENTS.md says to bump on every jig upgrade.
 def test_jig_check_is_unchanged():
-    digest = hashlib.sha256((WORKFLOWS / "jig-check.yml").read_bytes()).hexdigest()
-    assert digest == "11245342382e3dc6f1e083ab4fcc030380e20c9407a4f02e8642662e3259bbe1"
+    text = (WORKFLOWS / "jig-check.yml").read_text()
+    masked, pins = re.subn(r"(?m)^  JIG_REF: [0-9a-f]{40}  # tag v\S+$",
+                           "  JIG_REF: <pinned>", text)
+    assert pins == 1
+    digest = hashlib.sha256(masked.encode()).hexdigest()
+    assert digest == "6223d9c69b033fa253ec320fa9a1d48b1fb67dab629e7477b0c479c1fee404a4"
 
 
 # AC 5: the new workflows use servo's action versions.
