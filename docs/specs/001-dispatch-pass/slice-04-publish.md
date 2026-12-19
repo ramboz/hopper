@@ -40,22 +40,24 @@ request"; the rest of that criterion still holds (AC 9 below).
 9. It never pushes to the default branch, marks a pull request ready for review, turns
    on auto-merge, approves, merges, or changes a slice's `status:`. A test with a local
    bare remote shows that a published pass changed only `hopper/<NNN-MM>`.
-10. The pass record gains two fields. `publish` is null when nothing was launched, and
-    otherwise one of `draft-opened`, `draft-exists`, `draft-failed`, `push-failed`,
-    `not-passed` (AC 2), `unclean` (AC 3), `no-commits` (AC 3) or `claim-moved` (AC 4).
+10. The pass record gains two fields. `publish` is null when nothing was launched and on
+    the `started` line (001-03 AC 5). On the `launched` line it is one of `draft-opened`,
+    `draft-exists`, `draft-failed`, `push-failed`, `not-passed` (AC 2), `unclean` (AC 3),
+    `no-commits` (AC 3) or `claim-moved` (AC 4).
     `pr` is the pull request's URL or null. `reasons` carries the detail, and the fields
     from 001-03 keep their meaning.
 11. hopper uses the login `git` and `gh` already have. It asks for no token, and writes
     none to the pass record or its output.
 12. Tests use fake `servo`, host and `gh` commands on `PATH`; nothing contacts GitHub.
 
-## Open questions (before `ready`)
+## Depends on
 
-- If hopper is killed while it waits, a passed run is never published and 001-03's single
-  record per pass is never written, although the slice is claimed and money was spent. Is
-  servo's ledger enough to find such a run, or should hopper also record the launch when
-  it starts?
-- gauge reads the pass record, so it needs to accept the two new fields.
-- AC 3 counts untracked files, so anything servo writes in the worktree must be ignored by
-  git, or no run would ever publish. servo issue 99 reports one such folder
-  (`.servo/ready/`).
+- gauge reads the pass record. It must accept `publish` and `pr`, and count a `started`
+  and a `launched` line with one run id as one pass (owner, 2026-12-19: do it).
+- AC 3 counts untracked files, so git must ignore everything servo writes in the worktree,
+  or no run would ever publish (owner, 2026-12-19: do it). servo issue 99 covers one such
+  folder, `.servo/ready/`; the Stop hook and gate also write `.servo/runs/` and
+  `.servo/gate-runs/`.
+
+Settled: a pass killed while it waits leaves its `started` line (001-03 AC 5; owner,
+2026-12-19). Its run is not published.

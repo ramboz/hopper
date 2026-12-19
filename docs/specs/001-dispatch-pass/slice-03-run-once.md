@@ -27,9 +27,12 @@ runs either (owner, 2026-12-19: launch only).
 4. It runs exactly the command servo printed, as-is, in a new git worktree on the claim
    branch. hopper adds, removes and changes nothing in it, including the
    `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id>` prefix servo prints (AC 12).
-5. Each pass appends one JSON line to `.hopper/passes.jsonl` with the time, slice id,
-   outcome and reasons, claim branch (or none), the command launched (or none), and its
-   exit code when known.
+5. Each pass ends by appending one JSON line to `.hopper/passes.jsonl` with the time,
+   slice id, outcome and reasons, claim branch (or none), the command launched (or none),
+   and its exit code when known. A pass that launches also appends a `started` line first,
+   after the claim and before the command runs, so a pass killed while it waits leaves a
+   trace (owner, 2026-12-19). A test kills a pass while its command runs and finds the
+   `started` line, with its run id and branch, and no later line for that run id.
 6. It never pushes to the default branch, never opens, approves or merges a pull
    request, and never changes a slice's `status:`. A test with a local bare remote shows
    the default branch unchanged after a pass.
@@ -62,15 +65,19 @@ object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
 
 ```json
 {"v": 1, "at": "<UTC ISO 8601>", "slice": "NNN-MM" | null, "host": "claude|copilot|codex",
- "outcome": "launched|launch-refused|claimed-elsewhere|claim-failed|nothing-ready",
+ "outcome": "started|launched|launch-refused|claimed-elsewhere|claim-failed|nothing-ready",
  "reasons": ["…"], "branch": "hopper/NNN-MM" | null,
  "run_id": "<PEGBOARD_RUN_ID>" | null, "command": "…" | null, "exit": 0 | null}
 ```
 
-- `outcome` is what the pass did: `launched` (AC 4), `launch-refused` (servo refused
-  every ready slice, or refused Codex, AC 2 and AC 9), `claimed-elsewhere` (AC 3),
-  `claim-failed` (the claim push failed for another reason) and `nothing-ready` (no
-  ready, unclaimed slice).
+- `outcome` is what the pass did: `started` (the line written just before the launch,
+  AC 5, with `exit` null), `launched` (the command ran and exited, AC 4),
+  `launch-refused` (servo refused every ready slice, or refused Codex, AC 2 and AC 9),
+  `claimed-elsewhere` (AC 3), `claim-failed` (the claim push failed for another reason)
+  and `nothing-ready` (no ready, unclaimed slice).
+- A launched pass writes two lines with the same `run_id`, `started` then `launched`, and
+  readers count them as one pass. A `started` line with no later line for its `run_id` is a
+  pass still running or killed. Every other pass writes one line.
 - `slice` is the slice launched or claimed, or the one Codex was refused for; null
   when servo refused every slice (each refusal is in `reasons`) or nothing was ready.
 - `reasons` holds servo's refusals as `<NNN-MM>: <refusal>`, or the claim error.
@@ -79,5 +86,5 @@ object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
 Changed from gauge's proposal: gauge's single `verdict` field mixed servo's verdict with
 hopper's own results. hopper no longer runs `ready check` (owner, 2026-12-19), so there
 is no servo verdict to record: `verdict` is dropped and `outcome` holds hopper's result,
-adding `launched`, `claim-failed` and `nothing-ready`. `slice` may be null. The other
-fields are unchanged.
+adding `started`, `launched`, `claim-failed` and `nothing-ready`. `slice` may be null.
+The other fields are unchanged.

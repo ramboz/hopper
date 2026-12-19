@@ -51,8 +51,8 @@ decision.
   `hopper claim` takes it with a create-only branch push (ADR-0002), and
   `hopper run --once --host claude|copilot|codex` chains choose, servo check, servo
   launch, claim and launch, publishes a run servo passed as a draft pull request
-  ([ADR-0003](../decisions/adr-0003-publish-passed-runs-as-drafts.md)), and appends one
-  record per pass. It installs as a plugin on each of the three hosts, released like
+  ([ADR-0003](../decisions/adr-0003-publish-passed-runs-as-drafts.md)), and
+  records each pass. It installs as a plugin on each of the three hosts, released like
   servo.
 - Main user-facing path: the owner marks slices `ready`; a host schedule (or the owner
   by hand) runs `hopper run --once`; a capped agent run starts on the claim branch;
