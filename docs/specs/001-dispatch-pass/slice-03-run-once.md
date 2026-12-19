@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 001-03: Check, claim, launch and record one pass
