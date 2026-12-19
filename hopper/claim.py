@@ -50,11 +50,6 @@ def remote_has(remote, ref):
                for line in git("ls-remote", remote, ref).splitlines())
 
 
-def claimed(branch):
-    print(f"CLAIMED {branch}")
-    return 1
-
-
 def push_result(r, ref):
     """The porcelain flag and summary git push printed for ref, or None."""
     for line in r.stdout.splitlines():
@@ -64,11 +59,16 @@ def push_result(r, ref):
     return None
 
 
-def main(slice_id, remote):
+WON, CLAIMED, FAILED = 0, 1, 2
+
+
+def take(slice_id, remote):
+    """Claim hopper/<slice_id> at the remote default branch's tip.
+
+    Returns (WON, tip), (CLAIMED, None) or (FAILED, reason)."""
     if not SLICE_ID.fullmatch(slice_id):
-        return fail(f"slice id must look like NNN-MM, got {slice_id!r}")
-    branch = f"hopper/{slice_id}"
-    ref = f"refs/heads/{branch}"
+        return FAILED, f"slice id must look like NNN-MM, got {slice_id!r}"
+    ref = f"refs/heads/hopper/{slice_id}"
     try:
         tip = default_tip(remote)
         # The worker may not have the tip; fetch it by SHA without touching local refs.
@@ -80,14 +80,25 @@ def main(slice_id, remote):
             raise GitError(last_line(r))
         flag, summary = result
         if flag == "*" and r.returncode == 0:
-            print(branch)
-            return 0
+            return WON, tip
         if flag == "=":
             # git skips the lease when the ref already holds this SHA, and reports
             # "up to date". That is someone's claim (perhaps our own, reply lost).
-            return claimed(branch)
+            return CLAIMED, None
         if flag == "!" and remote_has(remote, ref):
-            return claimed(branch)
+            return CLAIMED, None
         raise GitError(f"push {flag!r} {summary}")
     except GitError as e:
-        return fail(f"no claim: {e}")
+        return FAILED, f"no claim: {e}"
+
+
+def main(slice_id, remote):
+    code, detail = take(slice_id, remote)
+    branch = f"hopper/{slice_id}"
+    if code == WON:
+        print(branch)
+    elif code == CLAIMED:
+        print(f"CLAIMED {branch}")
+    else:
+        return fail(detail)
+    return code

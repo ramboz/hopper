@@ -62,15 +62,16 @@ object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
 
 ```json
 {"v": 1, "at": "<UTC ISO 8601>", "slice": "NNN-MM" | null, "host": "claude|copilot|codex",
- "outcome": "launched|launch-refused|claimed-elsewhere|claim-failed|nothing-ready",
+ "outcome": "launched|launch-refused|claimed-elsewhere|claim-failed|launch-failed|nothing-ready",
  "reasons": ["…"], "branch": "hopper/NNN-MM" | null,
  "run_id": "<PEGBOARD_RUN_ID>" | null, "command": "…" | null, "exit": 0 | null}
 ```
 
 - `outcome` is what the pass did: `launched` (AC 4), `launch-refused` (servo refused
   every ready slice, or refused Codex, AC 2 and AC 9), `claimed-elsewhere` (AC 3),
-  `claim-failed` (the claim push failed for another reason) and `nothing-ready` (no
-  ready, unclaimed slice).
+  `claim-failed` (the claim push failed for another reason), `launch-failed` (the
+  claim was made but the worktree or the command could not start; the claim branch
+  stays) and `nothing-ready` (no ready, unclaimed slice).
 - `slice` is the slice launched or claimed, or the one Codex was refused for; null
   when servo refused every slice (each refusal is in `reasons`) or nothing was ready.
 - `reasons` holds servo's refusals as `<NNN-MM>: <refusal>`, or the claim error.
@@ -79,5 +80,5 @@ object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
 Changed from gauge's proposal: gauge's single `verdict` field mixed servo's verdict with
 hopper's own results. hopper no longer runs `ready check` (owner, 2026-12-19), so there
 is no servo verdict to record: `verdict` is dropped and `outcome` holds hopper's result,
-adding `launched`, `claim-failed` and `nothing-ready`. `slice` may be null. The other
+adding `launched`, `claim-failed`, `launch-failed` and `nothing-ready`. `slice` may be null. The other
 fields are unchanged.

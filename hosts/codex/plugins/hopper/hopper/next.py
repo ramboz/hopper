@@ -45,20 +45,28 @@ def claimed(remote):
             if name.startswith(prefix)}
 
 
-def choose(remote, log=None):
-    """The first ready, unclaimed slice in jig's order as (id, path), or None."""
+def eligible(remote, log=None):
+    """Every ready, unclaimed slice in jig's order, as (id, path) pairs."""
     slices = jig_status()
     taken = claimed(remote)
+    found = []
     for slice_id, path, status in slices:
         if status != "ready":
             reason = status
         elif slice_id in taken:
             reason = f"claimed (hopper/{slice_id})"
         else:
-            return slice_id, path
+            found.append((slice_id, path))
+            continue
         if log:
             log(f"skipped {slice_id} {reason}")
-    return None
+    return found
+
+
+def choose(remote, log=None):
+    """The first ready, unclaimed slice in jig's order as (id, path), or None."""
+    found = eligible(remote, log)
+    return found[0] if found else None
 
 
 def main(remote, verbose):
