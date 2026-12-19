@@ -64,7 +64,9 @@ coaster   shaper    vellum    jig      servo    hopper    gauge
 - Run or supervise the agent loop. The host does that.
 - Judge outcomes. servo does that.
 - Change a slice's status. jig does that, through commit trailers and CI.
-- Approve specs, criteria or readiness, or open, approve or merge pull requests.
+- Approve specs, criteria or readiness, or approve or merge pull requests. The only one
+  it will open is a draft, for a run servo passed
+  ([ADR-0003](docs/decisions/adr-0003-publish-passed-runs-as-drafts.md); not built yet).
 - Run as a daemon or keep a database.
 - Require a particular sandbox. A local git worktree is the default; isolated sandbox
   services are opt-in hardening, never a dependency.

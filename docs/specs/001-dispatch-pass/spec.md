@@ -14,15 +14,17 @@ does each step by hand.
 ## In scope
 
 One dispatch pass, started by a person or a host schedule: choose the next ready slice,
-check it with servo, claim it, launch the command servo prints, record the outcome, and
-exit. One slice per pass, on one of three hosts (Claude Code, Codex, GitHub Copilot CLI;
-no Codex worker in v0, see the release plan), a local git worktree as the sandbox.
+check it with servo, claim it, launch the command servo prints, publish a passed run as a
+draft pull request, record the outcome, and exit. One slice per pass, on one of three
+hosts (Claude Code, Codex, GitHub Copilot CLI; no Codex worker in v0, see the release
+plan), a local git worktree as the sandbox.
 
 ## Not in scope
 
 - Running or supervising the agent loop, judging outcomes, changing a slice's `status:`,
-  approving anything, opening or merging pull requests
-  ([ADR-0001](../../decisions/adr-0001-hopper-boundaries.md)).
+  approving anything, merging pull requests, or opening any but the draft for a passed run
+  ([ADR-0001](../../decisions/adr-0001-hopper-boundaries.md),
+  [ADR-0003](../../decisions/adr-0003-publish-passed-runs-as-drafts.md)).
 - Scheduling: a host schedule calls hopper (a recipe comes in a later spec).
 - Reclaiming stale claims, budget allocation, several workers, other hosts, sandbox
   backends (see the [release plan](../../releases/hopper-v0.md) cutline).
@@ -34,13 +36,14 @@ no Codex worker in v0, see the release plan), a local git worktree as the sandbo
   `servo ready launch`, a refusal to relaunch a goal that stalled with nothing changed,
   and `PEGBOARD_UNATTENDED=1` in the launch command (in progress). Needed by 001-03.
 - 001-02 depends on neither; build it first.
+- 001-04 needs 001-03, servo's `ready.py spend status` reporting each run's `end`, and
+  `gh` logged in to an account that can open pull requests on the target repo.
 
 ## Open questions
 
-- How does a pass learn that its launched run ended, and how, without supervising it?
-  (The release plan's spike.)
-- Should `hopper run --once` wait for the launched command to exit, or start it
-  detached and record only that it started?
+- Settled (owner, 2026-12-19, ADR-0003): `hopper run --once` waits for the launched
+  command to exit. It learns how the run ended from that exit code and from servo's
+  `ready.py spend status`, which reports each run's `end` by run id.
 - Settled: a pass's run id comes from servo. `ready launch` makes it and prints
   `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id> <command>`, and its ledger's
   `launch` entry records `run_id` and `goal` (`ready check --slice` defaults `goal` to
@@ -52,3 +55,4 @@ no Codex worker in v0, see the release plan), a local git worktree as the sandbo
 - [001-01: Choose the next slice](slice-01-next.md)
 - [001-02: Claim a slice with a branch push](slice-02-claim.md)
 - [001-03: Check, claim, launch and record one pass](slice-03-run-once.md)
+- [001-04: Publish a passed run as a draft pull request](slice-04-publish.md)
