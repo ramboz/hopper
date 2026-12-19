@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 001-01: Choose the next slice
