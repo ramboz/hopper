@@ -66,12 +66,30 @@ def test_pr_title_gate():
     assert "subjectPattern: ^[a-z].*[^.]$" in gate
 
 
-# AC 4: jig-check.yml is unchanged from the scaffold (fb21d40), except for the pinned
-# jig commit, which AGENTS.md says to bump on every jig upgrade.
+# AC 4: jig-check.yml is unchanged from the scaffold (fb21d40), apart from the pinned
+# jig commit (bumped on every jig upgrade, AGENTS.md) and the owner's `--strict`
+# (2026-12-19), which this test requires.
+STRICT_STEP = """\
+      # --strict: since jig beta.12 (spec 152) a missing review or TEETH_ENV is only a
+      # warning without it. Owner decision, 2026-12-19: "Strict in hopper too".
+      - name: jig check --pr --strict
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: python3 "$JIG" check --pr --strict
+"""
+SCAFFOLD_STEP = """\
+      - name: jig check --pr
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: python3 "$JIG" check --pr
+"""
+
+
 def test_jig_check_is_unchanged():
     text = (WORKFLOWS / "jig-check.yml").read_text()
+    assert text.count(STRICT_STEP) == 1
     masked, pins = re.subn(r"(?m)^  JIG_REF: [0-9a-f]{40}  # tag v\S+$",
-                           "  JIG_REF: <pinned>", text)
+                           "  JIG_REF: <pinned>", text.replace(STRICT_STEP, SCAFFOLD_STEP))
     assert pins == 1
     digest = hashlib.sha256(masked.encode()).hexdigest()
     assert digest == "6223d9c69b033fa253ec320fa9a1d48b1fb67dab629e7477b0c479c1fee404a4"

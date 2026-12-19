@@ -41,8 +41,10 @@ The workflow (the plugin's index and skills give the details):
    say a turn is done.
 5. Only the owner moves a spec or slice from `draft` to `ready`.
 
-CI (`.github/workflows/jig-check.yml`) runs `jig lint` and `jig check --pr` with the jig
-checker fetched from ramboz/jig at a pinned commit. When upgrading jig, bump `JIG_REF`
+CI (`.github/workflows/jig-check.yml`) runs `jig lint` and `jig check --pr --strict` with
+the jig checker fetched from ramboz/jig at a pinned commit. `--strict` makes a missing
+review, trailer or teeth proof fail the PR instead of only warning (owner, 2026-12-19:
+"Strict in hopper too"). When upgrading jig, bump `JIG_REF`
 there and the marketplace `ref` in `.claude/settings.json` together.
 
 ## Hosts and release (spec 002)

@@ -15,7 +15,8 @@ status: done
 3. `.github/workflows/pr-title.yml` fails a pull request whose title is not a
    conventional commit with a scope (types `feat`, `fix`, `perf`, `docs`, `chore`,
    `refactor`, `test`, `build`, `ci`; subject starting lowercase, no trailing period).
-4. `.github/workflows/jig-check.yml` is unchanged.
+4. `.github/workflows/jig-check.yml` is unchanged, apart from the pinned `JIG_REF` and,
+   by the owner's decision of 2026-12-19, `jig check --pr --strict`.
 5. The workflows use the same action versions as servo `v1-poc`.
 6. `.github/CODEOWNERS` covers the new workflow, release-please and marketplace files.
 7. After the first push to `main`, the `CI` run on GitHub is green.
