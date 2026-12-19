@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 001-01: Choose the next slice
