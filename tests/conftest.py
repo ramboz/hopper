@@ -158,13 +158,14 @@ if args[0] == "launch":
     cap = opt("--budget-usd") or opt("--credits")
     book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None}
     ledger.write_text(json.dumps(book))
+    objective = rule.get("objective", f"objective {goal}")
     if host == "claude":
-        cmd = [host, "-p", f"objective {goal}", "--max-budget-usd", cap]
+        cmd = [host, "-p", objective, "--max-budget-usd", cap]
     else:
-        cmd = [host, "-p", f"objective {goal}", "--max-ai-credits", cap]
+        cmd = [host, "-p", objective, "--max-ai-credits", cap]
     prefix = [] if rule.get("no_prefix") else [
         "env", "PEGBOARD_UNATTENDED=1", f"PEGBOARD_RUN_ID={run_id}"]
-    print(" ".join(shlex.quote(p) for p in prefix + cmd))
+    print(rule.get("raw") or " ".join(shlex.quote(p) for p in prefix + cmd))
 elif args[:2] == ["spend", "record"]:
     run_id = opt("--run")
     if run_id not in book:

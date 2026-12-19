@@ -287,3 +287,36 @@ def test_jig_failure_exits_2(world):
     r = run_pass(world)
     assert r.returncode == 2, r
     assert world.servo.calls() == [] and claims(world) == []
+
+
+# B-multiline-launch-command: servo v1.0.0-beta.3 puts the slice text in the prompt, so
+# its launch line spans several lines (found by a real pass, 2026-12-19).
+OBJECTIVE = ("Build jig slice 001-01 (docs/specs/001-x/slice-001-01.md). Its acceptance "
+             "criteria are the contract.\n\n# 001-01: Subtract\n\n## Acceptance Criteria"
+             "\n\n1. it's `calc.subtract(5, 3)` == 2.\n")
+
+
+def test_a_multi_line_launch_command_runs_whole(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"objective": OBJECTIVE}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (host,) = world.servo.hosts()
+    assert host["argv"] == ["claude", "-p", OBJECTIVE, "--max-budget-usd", "5"]
+    assert host["env"]["PEGBOARD_RUN_ID"] == "run00101"
+    rec = records(world)[0]
+    assert rec["outcome"] == "launched" and rec["run_id"] == "run00101"
+    assert shlex.split(rec["command"])[3:] == host["argv"]
+
+
+def test_an_unparseable_launch_command_releases_and_exits_2(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {
+        "raw": "env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=run00101 claude -p 'unclosed"}})
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert world.servo.hosts() == [] and claims(world) == []
+    assert [c[5] for c in releases(world)] == ["run00101"]
+    rec = records(world)[0]
+    assert rec["outcome"] == "launch-failed" and rec["run_id"] == "run00101"

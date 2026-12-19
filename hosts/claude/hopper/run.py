@@ -85,9 +85,10 @@ def main(host, caps, remote):
     try:
         for slice_id, _ in slices:
             r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
-            lines = r.stdout.strip().splitlines()
-            if r.returncode == 0 and lines:
-                command = lines[-1]
+            # The whole of stdout is the command: servo quotes the slice text into the
+            # prompt, so it spans several lines.
+            if r.returncode == 0 and r.stdout.strip():
+                command = r.stdout.strip()
                 break
             why = refusal(r)
             record["outcome"] = "launch-refused"
@@ -107,10 +108,20 @@ def main(host, caps, remote):
             say(reason, err=True)
         say(record["outcome"])
         return code
-    argv = shlex.split(command)
-    rid = run_id(argv)
     branch = f"hopper/{slice_id}"
-    record.update(slice=slice_id, run_id=rid)
+    record["slice"] = slice_id
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:  # servo reserved spend for it: give it back (AC 11)
+        rid = next((w[len(RUN_ID):] for w in command.split() if w.startswith(RUN_ID)), None)
+        record.update(outcome="launch-failed", run_id=rid,
+                      reasons=[f"cannot parse servo's launch command: {e}", *record["reasons"]])
+        release(root, host, rid, record)
+        write(root, record)
+        say(f"launch-failed: {slice_id}: cannot parse servo's launch command: {e}", err=True)
+        return 2
+    rid = run_id(argv)
+    record["run_id"] = rid
     won, detail = claim.take(slice_id, remote)
     if won != claim.WON:
         release(root, host, rid, record)
