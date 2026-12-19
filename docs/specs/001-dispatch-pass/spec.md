@@ -40,7 +40,8 @@ no Codex worker in v0, see the release plan), a local git worktree as the sandbo
 - How does a pass learn that its launched run ended, and how, without supervising it?
   (The release plan's spike.)
 - Should `hopper run --once` wait for the launched command to exit, or start it
-  detached and record only that it started?
+  detached and record only that it started? Slice 001-03 builds the waiting form (the
+  pass records the exit code); the owner may still choose detached.
 - Settled: a pass's run id comes from servo. `ready launch` makes it and prints
   `env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=<id> <command>`, and its ledger's
   `launch` entry records `run_id` and `goal` (`ready check --slice` defaults `goal` to
