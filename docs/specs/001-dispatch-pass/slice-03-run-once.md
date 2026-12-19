@@ -71,7 +71,8 @@ object per line in `.hopper/passes.jsonl` (AC 5, AC 13):
   every ready slice, or refused Codex, AC 2 and AC 9), `claimed-elsewhere` (AC 3),
   `claim-failed` (the claim push failed for another reason), `launch-failed` (the
   claim was made but the worktree or the command could not start; the claim branch
-  stays) and `nothing-ready` (no ready, unclaimed slice).
+  stays; kept by the owner on 2026-12-19) and `nothing-ready` (no ready, unclaimed
+  slice).
 - `slice` is the slice launched or claimed, or the one Codex was refused for; null
   when servo refused every slice (each refusal is in `reasons`) or nothing was ready.
 - `reasons` holds servo's refusals as `<NNN-MM>: <refusal>`, or the claim error.
