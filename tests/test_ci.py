@@ -5,6 +5,7 @@ run on GitHub, is checked after the push.
 """
 
 import ast
+import json
 import hashlib
 import re
 from pathlib import Path
@@ -114,3 +115,19 @@ def test_codeowners_cover_release_and_marketplace_files():
                  "/.github/.release-please-manifest.json", "/.github/plugin/",
                  "/.claude-plugin/", "/.codex-plugin/", "/.agents/", "/scripts/"):
         assert path in paths, path
+
+
+# AGENTS.md: "When upgrading jig, bump JIG_REF there and the marketplace ref in
+# .claude/settings.json together." The workflow's tag comment, the marketplace ref and
+# the Copilot and Codex install lines must all name one jig tag. (Whether JIG_REF's SHA
+# is that tag's commit needs the network; check it with `git ls-remote` when bumping.)
+def test_jig_pins_name_one_tag():
+    workflow = (WORKFLOWS / "jig-check.yml").read_text()
+    (pin,) = re.findall(r"(?m)^  JIG_REF: [0-9a-f]{40}  # tag (v\S+)$", workflow)
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
+    source = settings["extraKnownMarketplaces"]["jig-v3"]["source"]
+    assert source["repo"] == "ramboz/jig"
+    assert source["ref"] == pin
+    agents = (ROOT / "AGENTS.md").read_text()
+    installs = re.findall(r"plugin marketplace add ramboz/jig#(\S+?)`", agents)
+    assert len(installs) == 2 and set(installs) == {pin}, installs
