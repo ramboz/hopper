@@ -38,6 +38,7 @@ plan), a local git worktree as the sandbox.
 - 001-02 depends on neither; build it first.
 - 001-04 needs 001-03, servo's `ready.py spend status` reporting each run's `end`, and
   `gh` logged in to an account that can open pull requests on the target repo.
+- 001-05 needs 001-03 and the host's `plugin list --json`.
 
 ## Open questions
 
@@ -57,3 +58,4 @@ plan), a local git worktree as the sandbox.
 - [001-02: Claim a slice with a branch push](slice-02-claim.md)
 - [001-03: Check, claim, launch and record one pass](slice-03-run-once.md)
 - [001-04: Publish a passed run as a draft pull request](slice-04-publish.md)
+- [001-05: Compare the worker's jig and servo with the repo's pins](slice-05-versions.md)
