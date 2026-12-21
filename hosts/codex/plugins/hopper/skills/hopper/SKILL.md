@@ -24,10 +24,16 @@ python3 "${PLUGIN_ROOT}/bin/hopper" claim <NNN-MM>                              
   `ready.py launch` for each until one gives a command. A person must already have run
   `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
   unapproved slice is refused and the pass moves on.
-- It then claims the slice, runs servo's command as-is in a new worktree under
-  `.hopper/worktrees/`, waits for it, and appends one line to `.hopper/passes.jsonl`.
+- It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
+  servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
+- If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
+  on the claim branch, it pushes the claim branch (a normal push) and opens one draft
+  pull request with `gh pr create --draft`, using the login `gh` already has
+  (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
+  appends the pass's final line, with `publish` and `pr`.
 - Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
-  ready); exit 2 for a bad host, servo's Codex refusal, a failed claim or launch, or a
+  ready, nothing to publish); exit 2 for a failed push or draft, a bad host, servo's
+  Codex refusal, a failed claim or launch, or a
   jig, git or servo error.
 - `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
   or 2 with nothing claimed.

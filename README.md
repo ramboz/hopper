@@ -9,7 +9,7 @@ tool wall. It wakes on a schedule your agent host already provides, takes the ne
 ready slice of work, checks it is safe to run unattended, claims it, launches the run,
 records what happened, and exits.
 
-> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are built. The [release plan](docs/releases/hopper-v0.md)
+> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are built; a passed run is published as a draft pull request. The [release plan](docs/releases/hopper-v0.md)
 > and the [first spec](docs/specs/001-dispatch-pass/spec.md) are drafts waiting for the
 > owner's approval.
 

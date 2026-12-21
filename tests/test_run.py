@@ -11,27 +11,20 @@ from conftest import git, hopper, jig_status, remote_ref, remote_refs
 PASSES = Path(".hopper") / "passes.jsonl"
 
 
-@pytest.fixture
-def world(repo, jig, servo):
-    """A clone with a remote, a fake jig, and fake servo and hosts on PATH."""
-    class World:
-        pass
-
-    w = World()
-    w.repo, w.jig, w.servo = repo, jig, servo
-    w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
-    return w
-
-
 def run_pass(w, *args, host="claude", caps=("--budget-usd", "5")):
     host_args = ("--host", host) if host else ()
     return hopper("run", "--once", *host_args, *caps, *args, cwd=w.repo.work,
                   path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd})
 
 
-def records(w):
+def all_records(w):
     path = Path(w.repo.work) / PASSES
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def records(w):
+    """The line each pass ends with (001-04 AC 13 adds a `started` line before it)."""
+    return [r for r in all_records(w) if r["outcome"] != "started"]
 
 
 def launches(w):
@@ -167,7 +160,8 @@ def test_a_launched_pass_is_recorded(world):
     printed = launch_line(world)
     assert rec == {**rec, "v": 1, "slice": "001-01", "host": "claude", "outcome": "launched",
                    "branch": "hopper/001-01", "run_id": "run00101", "command": printed,
-                   "exit": 3, "reasons": []}
+                   "exit": 3, "reasons": ["the run exited 3"], "publish": "not-passed",
+                   "pr": None}
     assert rec["at"].endswith("Z") and "T" in rec["at"]
     assert run_pass(world).returncode == 0  # a second pass appends a second line
     assert len(records(world)) == 2

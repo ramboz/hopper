@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from hopper import claim
+from hopper.publish import publish
 from hopper.next import NextError, eligible, env_command
 
 HOSTS = ("claude", "copilot", "codex")
@@ -79,7 +80,8 @@ def main(host, caps, remote):
         return 2
     record = {"v": 1, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
-              "branch": None, "run_id": None, "command": None, "exit": None}
+              "branch": None, "run_id": None, "command": None, "exit": None,
+              "publish": None, "pr": None}
     code, command = 0, None
     try:
         for slice_id, _ in slices:
@@ -143,6 +145,7 @@ def main(host, caps, remote):
         say(f"launch-failed: {slice_id}: {e}", err=True)
         return 2
     record.update(branch=branch, command=command)
+    write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
     try:
         record["exit"] = subprocess.run(argv, cwd=worktree).returncode
         record["outcome"] = "launched"
@@ -153,6 +156,12 @@ def main(host, caps, remote):
         write(root, record)
         say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
         return 2
+    done, pr, why, code = publish(servo, root, remote, worktree, slice_id, branch, detail,
+                                  rid, record["exit"])
+    record.update(publish=done, pr=pr, reasons=[*why, *record["reasons"]])
     write(root, record)
-    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}")
-    return 0
+    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}: {done}"
+        + (f" {pr}" if pr else ""))
+    for reason in why if code else []:
+        say(reason, err=True)
+    return code
