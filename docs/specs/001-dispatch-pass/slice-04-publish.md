@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 001-04: Publish a passed run as a draft pull request
