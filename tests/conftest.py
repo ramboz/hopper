@@ -245,25 +245,31 @@ sys.exit(int(code.read_text()) if code.exists() else 0)
 '''
 
 FAKE_GH = r'''#!PYTHON
-"""Fake gh: `pr list` and `pr create`, scripted by gh.json; every call is logged."""
+"""Fake gh, as a Claude Code cloud session serves it: `gh pr ...` (GraphQL) is refused,
+and `gh api` reaches the REST pulls endpoint, scripted by gh.json. Every call is logged."""
 import json, sys
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent.parent
 path = HOME / "gh.json"
 config = json.loads(path.read_text()) if path.exists() else {}
+args = sys.argv[1:]
 with open(HOME / "gh.jsonl", "a") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\n")
-if sys.argv[1:3] == ["pr", "list"]:
-    if config.get("list_fail"):
-        print("gh: not logged in", file=sys.stderr); sys.exit(4)
-    print("\n".join(config.get("open", [])))
-elif sys.argv[1:3] == ["pr", "create"]:
+    log.write(json.dumps(args) + "\n")
+if args[:1] == ["pr"]:
+    print("HTTP 403: GitHub GraphQL is not available from Claude Code sessions; "
+          "use the REST API", file=sys.stderr)
+    sys.exit(1)
+if args[:1] != ["api"] or not any("/pulls" in a for a in args):
+    print("unexpected gh call", file=sys.stderr); sys.exit(9)
+if "POST" in args:
     if config.get("create_fail"):
         print(config["create_fail"], file=sys.stderr); sys.exit(1)
     print("https://github.com/acme/calc/pull/7")
 else:
-    print("unexpected gh call", file=sys.stderr); sys.exit(9)
+    if config.get("list_fail"):
+        print("gh: not logged in", file=sys.stderr); sys.exit(4)
+    print("\n".join(config.get("open", [])))
 '''
 
 

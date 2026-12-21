@@ -2,11 +2,12 @@
 
 Only a run that exited 0, that servo recorded as `pass`, whose worktree is clean, on the
 claim branch, with commits beyond the claim, and whose remote claim has not moved, is
-pushed (a normal push) and opened as one draft. hopper never marks it ready, approves,
+pushed (a normal push) and opened as one draft, through GitHub's REST API. hopper never marks it ready, approves,
 merges, or touches the default branch.
 """
 
 import json
+import re
 import subprocess
 
 from hopper import claim
@@ -23,9 +24,15 @@ def gh(*args, cwd):
         raise NextError(f"gh not found ({cmd[0]}): {e.strerror or e}") from None
     if r.returncode != 0:
         lines = r.stderr.strip().splitlines()
-        raise NextError(f"gh {args[0]} {args[1]} exited {r.returncode}"
-                        + (f": {lines[-1]}" if lines else ""))
+        raise NextError(f"gh {' '.join(a for a in args if not a.startswith('-'))[:80]} "
+                        f"exited {r.returncode}" + (f": {lines[-1]}" if lines else ""))
     return r.stdout.strip()
+
+
+def repo_slug(url):
+    """`owner/repo` from a GitHub remote URL (https or ssh), or None."""
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
 def servo_end(servo, root, rid):
@@ -75,16 +82,22 @@ def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code
     push = claim.run("-C", str(worktree), "push", "--porcelain", remote, f"{branch}:{ref}")
     if push.returncode != 0:
         return "push-failed", None, [f"push {branch}: {claim.last_line(push)}"], 2
+    # REST, not `gh pr` (GraphQL), which some hosts refuse (RUN-002 F1). The repository is
+    # the one pushed to; with a remote gh can't parse, its placeholders resolve it.
+    url = claim.run("remote", "get-url", remote).stdout
+    slug = repo_slug(url) or "{owner}/{repo}"
+    owner = slug.split("/")[0]
     try:
-        existing = gh("pr", "list", "--head", branch, "--state", "open",
-                      "--json", "url", "--jq", ".[].url", cwd=worktree).splitlines()
+        existing = gh("api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open",
+                      "--jq", ".[].html_url", cwd=worktree).splitlines()
         if existing:
             return "draft-exists", existing[0], [], 0
         body = (f"Slice {slice_id}, servo run {rid}.\n\n"
                 "Built unattended by hopper: servo recorded a pass for this run. "
                 "No person has reviewed it yet.")
-        out = gh("pr", "create", "--draft", "--head", branch, "--base", base,
-                 "--title", subject, "--body", body, cwd=worktree)
+        out = gh("api", "-X", "POST", f"repos/{slug}/pulls", "-f", f"title={subject}",
+                 "-f", f"head={branch}", "-f", f"base={base}", "-f", f"body={body}",
+                 "-F", "draft=true", "--jq", ".html_url", cwd=worktree)
     except NextError as e:
         return "draft-failed", None, [f"draft: {e}"], 2
     return "draft-opened", (out.splitlines() or [None])[-1], [], 0

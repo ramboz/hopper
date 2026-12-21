@@ -33,7 +33,7 @@ Run the CLI from inside a clone of the target repository. It finds jig with
   servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
 - If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
   on the claim branch, it pushes the claim branch (a normal push) and opens one draft
-  pull request with `gh pr create --draft`, using the login `gh` already has
+  pull request through GitHub's REST API (`gh api`), using the login `gh` already has
   (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
   appends the pass's final line, with `publish` and `pr`.
 - The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,

@@ -23,7 +23,12 @@ def published(w):
 
 
 def creates(w):
-    return [c for c in w.servo.gh_calls() if c[:2] == ["pr", "create"]]
+    return [c for c in w.servo.gh_calls() if c[:1] == ["api"] and "POST" in c]
+
+
+def fields(call):
+    """The `-f`/`-F` fields of a `gh api` call, as a dict."""
+    return dict(v.split("=", 1) for f, v in zip(call, call[1:]) if f in ("-f", "-F"))
 
 
 def good(w, **servo):
@@ -45,18 +50,20 @@ def test_a_passed_run_is_pushed_and_opened_as_a_draft(world):
     assert [line.split()[0] for line in remote_refs(world.repo.bare).splitlines()] == [
         "refs/heads/hopper/001-01", "refs/heads/main"]
     (create,) = creates(world)
-    assert create[:3] == ["pr", "create", "--draft"]
-    opt = dict(zip(create[3::2], create[4::2]))
-    assert opt["--head"] == "hopper/001-01" and opt["--base"] == "main"
-    assert opt["--title"] == "feat(calc): the work"
-    body = opt["--body"]
+    assert create[:3] == ["api", "-X", "POST"] and create[3].endswith("/pulls")
+    opt = fields(create)
+    assert opt["draft"] == "true"
+    assert opt["head"] == "hopper/001-01" and opt["base"] == "main"
+    assert opt["title"] == "feat(calc): the work"
+    body = opt["body"]
     assert "001-01" in body and "run00101" in body
     assert "unattended" in body and "pass" in body and "No person has reviewed" in body
     assert str(world.repo.tmp) not in body and "/tmp" not in body
     rec = records(world)[-1]
     assert rec["outcome"] == "launched" and rec["publish"] == "draft-opened" and rec["pr"] == PR
-    forbidden = ("ready", "merge", "review", "--auto")
-    assert not [c for c in world.servo.gh_calls() if c[1] in forbidden or "--auto" in c]
+    endpoints = [a for c in world.servo.gh_calls() for a in c if a.startswith("repos/")]
+    assert endpoints and all(e.split("?")[0].endswith("/pulls") for e in endpoints), endpoints
+    assert not [c for c in world.servo.gh_calls() if "PUT" in c or "PATCH" in c]
 
 
 # AC 2: only exit 0 with servo's `pass` for this run id publishes.
@@ -332,3 +339,26 @@ def test_the_end_line_is_stamped_when_written(world):
     started, end = all_records(world)
     assert started["outcome"] == "started" and end["outcome"] == "launched"
     assert end["at"] > started["at"], (started["at"], end["at"])
+
+
+# B-draft-needs-graphql (RUN-002 F1): `gh pr list` and `gh pr create` use GraphQL, which
+# a Claude Code cloud session refuses, so a passed run there recorded `draft-failed`.
+# hopper now uses the REST API (`gh api .../pulls`), which works wherever gh does.
+def test_a_draft_opens_where_graphql_is_refused(world):
+    good(world)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-opened" and rec["pr"] == PR, rec
+    assert not [c for c in world.servo.gh_calls() if c[:1] == ["pr"]]
+    (listing,) = [c for c in world.servo.gh_calls() if c[:1] == ["api"] and "POST" not in c]
+    assert "/pulls?" in listing[1] and "head=" in listing[1] and "state=open" in listing[1]
+
+
+def test_repo_slug_from_a_github_remote():
+    from hopper.publish import repo_slug
+    for url in ("https://github.com/acme/calc.git", "https://github.com/acme/calc",
+                "git@github.com:acme/calc.git", "ssh://git@github.com/acme/calc/"):
+        assert repo_slug(url) == "acme/calc", url
+    assert repo_slug("/tmp/remote.git") is None
+    assert repo_slug("https://gitlab.com/acme/calc.git") is None
