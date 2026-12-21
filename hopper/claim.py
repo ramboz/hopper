@@ -68,6 +68,13 @@ def push_result(r, ref):
     return None
 
 
+def fetch_tip(remote):
+    """The remote default branch's tip, fetched by SHA without touching local refs."""
+    tip = default_tip(remote)
+    git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+    return tip
+
+
 WON, CLAIMED, FAILED = 0, 1, 2
 
 
@@ -79,9 +86,7 @@ def take(slice_id, remote):
         return FAILED, f"slice id must look like NNN-MM, got {slice_id!r}"
     ref = f"refs/heads/hopper/{slice_id}"
     try:
-        tip = default_tip(remote)
-        # The worker may not have the tip; fetch it by SHA without touching local refs.
-        git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+        tip = fetch_tip(remote)  # the worker may not have it
         # Create-only: the empty expected value means the ref must not exist yet.
         r = run("push", "--porcelain", f"--force-with-lease={ref}:", remote, f"{tip}:{ref}")
         result = push_result(r, ref)

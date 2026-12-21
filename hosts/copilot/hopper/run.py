@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from hopper import claim
+from hopper import claim, versions
 from hopper.publish import publish
 from hopper.next import NextError, eligible, env_command
 
@@ -111,6 +111,19 @@ def main(host, caps, remote):
               "branch": None, "run_id": None, "command": None, "exit": None,
               "publish": None, "pr": None}
     code, command = 0, None
+    if slices and host != "codex":  # servo refuses Codex anyway (AC 9)
+        refusals, warnings, compared = versions.compare(host, root, remote, env)
+        if refusals:  # the worker would follow other rules than CI checks with (001-05)
+            record.update(outcome="launch-refused", reasons=refusals)
+            write(root, record)
+            for reason in refusals:
+                say(reason, err=True)
+            return 2
+        record["reasons"].extend(warnings)
+        for warning in warnings:
+            say(warning, err=True)
+        if not compared and not warnings:
+            say("versions not compared: the repo pins no jig or servo plugin", err=True)
     try:
         for slice_id, _ in slices:
             r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
