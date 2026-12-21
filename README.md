@@ -37,9 +37,10 @@ the tokens and session settings of whatever started hopper stay out of the run:
 
 A saved sign-in works with these. List anything else the run needs, by name and never by
 value, in `HOPPER_PASS_ENV`: a sign-in that comes from a variable (`GH_TOKEN`,
-`ANTHROPIC_API_KEY`), a proxy, git settings such as `GIT_SSH_COMMAND`, or a variable your
-project's tests read. servo's check before the launch still sees your whole environment, so
-tests can pass there and fail in the worker for want of one.
+`ANTHROPIC_API_KEY`), a proxy, git settings such as `GIT_SSH_COMMAND` or a commit identity
+in `GIT_AUTHOR_NAME` and the like, or a variable your project's tests read. servo's check
+before the launch still sees your whole environment, so tests can pass there and fail in
+the worker for want of one.
 
 ```sh
 HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY" hopper run --once --host copilot --credits 40

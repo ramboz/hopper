@@ -378,7 +378,7 @@ def test_the_workers_git_commits_as_the_user(world):
     world.ready("001-01")
     world.servo.host_actions("commit")
     (world.repo.tmp / ".gitconfig").write_text("[user]\n name = Own Er\n email = o@example.com\n")
-    r = run_pass(world, env={"HOME": str(world.repo.tmp)})
+    r = run_pass(world, env={"HOME": str(world.repo.tmp), "HOPPER_PASS_ENV": ""})
     assert r.returncode == 0, r
     assert records(world)[0]["exit"] == 0
     assert git("log", "-1", "--format=%an %s", "hopper/001-01",

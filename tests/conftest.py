@@ -22,6 +22,9 @@ GIT_ENV = {
 def env(path_prefix=None):
     e = dict(os.environ, **GIT_ENV)
     e["PYTHONPATH"] = str(ROOT) + os.pathsep + e.get("PYTHONPATH", "")
+    # A worker sees only named variables (B-worker-env): let a fake one commit as `t`,
+    # without the developer's own git setup, as a CI runner with no identity needs.
+    e["HOPPER_PASS_ENV"] = " ".join(GIT_ENV)
     if path_prefix:
         e["PATH"] = str(path_prefix) + os.pathsep + e["PATH"]
     return e
