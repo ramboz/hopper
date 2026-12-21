@@ -22,6 +22,9 @@ GIT_ENV = {
 def env(path_prefix=None):
     e = dict(os.environ, **GIT_ENV)
     e["PYTHONPATH"] = str(ROOT) + os.pathsep + e.get("PYTHONPATH", "")
+    # A worker sees only named variables (B-worker-env): let a fake one commit as `t`,
+    # without the developer's own git setup, as a CI runner with no identity needs.
+    e["HOPPER_PASS_ENV"] = " ".join(GIT_ENV)
     if path_prefix:
         e["PATH"] = str(path_prefix) + os.pathsep + e["PATH"]
     return e
@@ -192,7 +195,8 @@ else:
 '''
 
 FAKE_HOST = r'''#!PYTHON
-"""Fake host CLI: logs its argv, cwd, branch and PEGBOARD_* env, then exits HOST_EXIT."""
+"""Fake host CLI: logs its argv, cwd, branch, PEGBOARD_* env and the names of every other
+variable (never their values), makes a commit if asked, then exits HOST_EXIT."""
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -203,7 +207,8 @@ with open(HOME / "host.jsonl", "a") as log:
     log.write(json.dumps({"argv": [Path(sys.argv[0]).name] + sys.argv[1:],
                           "cwd": os.getcwd(), "branch": branch,
                           "env": {k: v for k, v in os.environ.items()
-                                  if k.startswith("PEGBOARD_")}}) + "\n")
+                                  if k.startswith("PEGBOARD_")},
+                          "names": sorted(os.environ)}) + "\n")
 actions = HOME / "host-actions.json"
 for act in (json.loads(actions.read_text()) if actions.exists() else []):
     if act == "commit":

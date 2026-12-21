@@ -31,6 +31,10 @@ python3 "${CLAUDE_PLUGIN_ROOT}/bin/hopper" claim <NNN-MM>                       
   pull request with `gh pr create --draft`, using the login `gh` already has
   (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
   appends the pass's final line, with `publish` and `pr`.
+- The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,
+  locale, `TMPDIR`, `SSH_AUTH_SOCK` and the like) and where its host keeps its sign-in. To
+  pass more, such as a token or a proxy setting, list the names, never the values, in
+  `$HOPPER_PASS_ENV`: `HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY"`.
 - Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
   ready, nothing to publish); exit 2 for a failed push or draft, a bad host, servo's
   Codex refusal, a failed claim or launch, or a
