@@ -23,10 +23,10 @@ def world(repo, jig, servo):
     return w
 
 
-def run_pass(w, *args, host="claude", caps=("--budget-usd", "5")):
+def run_pass(w, *args, host="claude", caps=("--budget-usd", "5"), env=None):
     host_args = ("--host", host) if host else ()
     return hopper("run", "--once", *host_args, *caps, *args, cwd=w.repo.work,
-                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd})
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd, **(env or {})})
 
 
 def records(w):
@@ -340,4 +340,70 @@ def test_malformed_hopper_servo_exits_2(world):
     assert r.returncode == 2, r
     assert "Traceback" not in r.stderr
     assert "HOPPER_SERVO" in r.stderr
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+# B-worker-env (issue 5): the worker got the caller's whole environment, including another
+# agent session's account details and tokens.
+CAPS = {"claude": ("--budget-usd", "5"), "copilot": ("--credits", "40")}
+SECRETS = {"MADE_UP_SECRET": "made-up", "GH_TOKEN": "made-up", "ANTHROPIC_API_KEY": "made-up",
+           "CLAUDE_CODE_SESSION_ID": "outer", "THRESHOLD": "0"}
+
+
+@pytest.mark.parametrize("host", ["claude", "copilot"])
+def test_the_callers_other_variables_do_not_reach_the_worker(world, host):
+    world.ready("001-01")
+    r = run_pass(world, host=host, caps=CAPS[host], env=SECRETS)
+    assert r.returncode == 0, r
+    (seen,) = world.servo.hosts()
+    assert not set(SECRETS) & set(seen["names"])
+    assert seen["env"] == {"PEGBOARD_UNATTENDED": "1", "PEGBOARD_RUN_ID": "run00101"}
+
+
+BASICS = {"USER": "u", "LOGNAME": "u", "SHELL": "/bin/sh", "LANG": "C", "LC_ALL": "C",
+          "LC_CTYPE": "C", "SSH_AUTH_SOCK": "/nowhere", "XDG_CONFIG_HOME": "/nowhere",
+          "GH_CONFIG_DIR": "/nowhere", "DBUS_SESSION_BUS_ADDRESS": "x",
+          "SERVO_LEDGER": "/nowhere", "SERVO_GATE_TIMEOUT": "25", "SERVO_CHECK_TIMEOUT": "120"}
+SIGN_IN = {"claude": {"CLAUDE_CONFIG_DIR"},
+           "copilot": {"COPILOT_HOME", "COPILOT_GH_HOST", "GH_HOST"}}
+
+
+@pytest.mark.parametrize("host,other", [("claude", "copilot"), ("copilot", "claude")])
+def test_the_worker_gets_the_basics_and_where_its_host_signs_in(world, host, other):
+    world.ready("001-01")
+    env = {**BASICS, "HOME": str(world.repo.tmp), "TMPDIR": str(world.repo.tmp),
+           **{name: "x" for name in SIGN_IN[host] | SIGN_IN[other]}}
+    r = run_pass(world, host=host, caps=CAPS[host], env=env)
+    assert r.returncode == 0, r
+    names = set(world.servo.hosts()[0]["names"])
+    assert {*BASICS, "HOME", "TMPDIR", "PATH"} | SIGN_IN[host] <= names
+    assert not SIGN_IN[other] & names
+
+
+def test_the_workers_git_commits_as_the_user(world):
+    world.ready("001-01")
+    world.servo.host_commits()
+    (world.repo.tmp / ".gitconfig").write_text("[user]\n name = Own Er\n email = o@example.com\n")
+    r = run_pass(world, env={"HOME": str(world.repo.tmp)})
+    assert r.returncode == 0, r
+    assert records(world)[0]["exit"] == 0
+    assert git("log", "-1", "--format=%an %s", "hopper/001-01", cwd=world.repo.work) == "Own Er work"
+
+
+def test_the_owner_can_pass_more_variables_by_name(world):
+    world.ready("001-01")
+    r = run_pass(world, env={**SECRETS, "HOPPER_PASS_ENV": "GH_TOKEN, THRESHOLD NOT_SET_ANYWHERE"})
+    assert r.returncode == 0, r
+    names = set(world.servo.hosts()[0]["names"])
+    assert {"GH_TOKEN", "THRESHOLD"} <= names
+    assert not {"MADE_UP_SECRET", "ANTHROPIC_API_KEY", "NOT_SET_ANYWHERE"} & names
+    assert "not passed: name 3 of 3" in r.stderr
+    assert "NOT_SET_ANYWHERE" not in r.stderr  # it may be a token's value, not a name
+
+
+def test_a_malformed_hopper_pass_env_exits_2_without_repeating_it(world):
+    world.ready("001-01")
+    r = run_pass(world, env={"HOPPER_PASS_ENV": "GH_TOKEN=made-up-value"})
+    assert r.returncode == 2, r
+    assert "HOPPER_PASS_ENV" in r.stderr and "made-up-value" not in r.stderr + r.stdout
     assert world.servo.calls() == [] and claims(world) == []

@@ -26,6 +26,10 @@ python3 "${CLAUDE_PLUGIN_ROOT}/bin/hopper" claim <NNN-MM>                       
   unapproved slice is refused and the pass moves on.
 - It then claims the slice, runs servo's command as-is in a new worktree under
   `.hopper/worktrees/`, waits for it, and appends one line to `.hopper/passes.jsonl`.
+- The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,
+  locale, `TMPDIR`, `SSH_AUTH_SOCK` and the like) and where its host keeps its sign-in. To
+  pass more, such as a token or a proxy setting, list the names, never the values, in
+  `$HOPPER_PASS_ENV`: `HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY"`.
 - Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
   ready); exit 2 for a bad host, servo's Codex refusal, a failed claim or launch, or a
   jig, git or servo error.

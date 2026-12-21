@@ -182,7 +182,8 @@ else:
 '''
 
 FAKE_HOST = r'''#!PYTHON
-"""Fake host CLI: logs its argv, cwd, branch and PEGBOARD_* env, then exits HOST_EXIT."""
+"""Fake host CLI: logs its argv, cwd, branch, PEGBOARD_* env and the names of every other
+variable (never their values), makes a commit if asked, then exits HOST_EXIT."""
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -193,7 +194,10 @@ with open(HOME / "host.jsonl", "a") as log:
     log.write(json.dumps({"argv": [Path(sys.argv[0]).name] + sys.argv[1:],
                           "cwd": os.getcwd(), "branch": branch,
                           "env": {k: v for k, v in os.environ.items()
-                                  if k.startswith("PEGBOARD_")}}) + "\n")
+                                  if k.startswith("PEGBOARD_")},
+                          "names": sorted(os.environ)}) + "\n")
+if (HOME / "host-commit").exists():
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "work"], check=True)
 code = HOME / "host-exit"
 sys.exit(int(code.read_text()) if code.exists() else 0)
 '''
@@ -220,6 +224,9 @@ def servo(tmp_path):
 
         def host_exit(self, code):
             (home / "host-exit").write_text(str(code))
+
+        def host_commits(self):
+            (home / "host-commit").touch()
 
         def calls(self):
             path = home / "calls.jsonl"

@@ -22,6 +22,32 @@ branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-bran
 Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
 exit 2 means a bad id or a git or remote failure, and no claim.
 
+### What the worker sees of your environment
+
+`hopper run` gives the worker a short list of variables, not your whole environment, so
+the tokens and session settings of whatever started hopper stay out of the run:
+
+- `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`,
+  `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+  `SERVO_LEDGER`, `SERVO_GATE_TIMEOUT` and `SERVO_CHECK_TIMEOUT`;
+- for Claude Code, `CLAUDE_CONFIG_DIR`; for GitHub Copilot CLI, `COPILOT_HOME`,
+  `COPILOT_GH_HOST` and `GH_HOST`;
+- whatever servo's launch command sets itself.
+
+A saved sign-in works with these. List anything else the run needs, by name and never by
+value, in `HOPPER_PASS_ENV`: a sign-in that comes from a variable (`GH_TOKEN`,
+`ANTHROPIC_API_KEY`), a proxy, git settings such as `GIT_SSH_COMMAND`, or a variable your
+project's tests read. servo's check before the launch still sees your whole environment, so
+tests can pass there and fail in the worker for want of one.
+
+```sh
+HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY" hopper run --once --host copilot --credits 40
+```
+
+This is not a sandbox: the worker still runs as you, and can read your files. That includes
+your shell's startup files, so a token exported there (in `~/.zshenv`, or in the bash
+profile that Copilot CLI reads for its shell commands) can still reach them.
+
 ## Install
 
 Each host installs from this repository's marketplace files, or from a release zip
