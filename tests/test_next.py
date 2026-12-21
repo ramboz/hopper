@@ -150,3 +150,21 @@ def test_next_changes_nothing(repo, jig):
     assert git("for-each-ref", cwd=repo.work) == before_local
     assert sorted(str(p) for p in Path(repo.work).rglob("*")) == before_files
     assert git("status", "--porcelain", "--ignored", cwd=repo.work) == before_status
+
+
+# B-blank-hopper-jig: a blank $HOPPER_JIG means unset (default `jig`); a malformed one
+# exits 2 naming the variable. Neither may crash with a traceback.
+def test_blank_hopper_jig_means_the_default(repo, tmp_path):
+    empty = tmp_path / "emptybin"
+    empty.mkdir()
+    r = hopper("next", cwd=repo.work, env_extra={"HOPPER_JIG": "   ", "PATH": str(empty)})
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert "jig not found (jig)" in r.stderr
+
+
+def test_malformed_hopper_jig_exits_2(repo):
+    r = hopper("next", cwd=repo.work, env_extra={"HOPPER_JIG": 'python3 "unclosed'})
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert "HOPPER_JIG" in r.stderr

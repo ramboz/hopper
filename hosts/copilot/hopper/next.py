@@ -15,9 +15,18 @@ class NextError(Exception):
     pass
 
 
+def env_command(name, default):
+    """The command in $name split into words; blank or unset means `default`."""
+    value = os.environ.get(name, "")
+    try:
+        return shlex.split(value) or [default]
+    except ValueError as e:
+        raise NextError(f"cannot parse ${name} ({value!r}): {e}") from None
+
+
 def jig_status():
     """Run `jig status --json` (the command comes from $HOPPER_JIG, default `jig`)."""
-    cmd = shlex.split(os.environ.get("HOPPER_JIG") or DEFAULT_JIG)
+    cmd = env_command("HOPPER_JIG", DEFAULT_JIG)
     try:
         r = subprocess.run([*cmd, "status", "--json"], capture_output=True, text=True)
     except OSError as e:

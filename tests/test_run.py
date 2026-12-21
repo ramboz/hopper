@@ -320,3 +320,24 @@ def test_an_unparseable_launch_command_releases_and_exits_2(world):
     assert [c[5] for c in releases(world)] == ["run00101"]
     rec = records(world)[0]
     assert rec["outcome"] == "launch-failed" and rec["run_id"] == "run00101"
+
+
+# B-blank-hopper-jig, the same pattern in $HOPPER_SERVO.
+def test_blank_hopper_servo_means_the_default(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "  "})
+    assert r.returncode == 0, r
+    assert len(launches(world)) == 1
+
+
+def test_malformed_hopper_servo_exits_2(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "ready.py 'x"})
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert "HOPPER_SERVO" in r.stderr
+    assert world.servo.calls() == [] and claims(world) == []

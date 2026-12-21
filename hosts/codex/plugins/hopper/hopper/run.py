@@ -7,7 +7,6 @@ runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
 """
 
 import json
-import os
 import shlex
 import subprocess
 import sys
@@ -15,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from hopper import claim
-from hopper.next import NextError, eligible
+from hopper.next import NextError, eligible, env_command
 
 HOSTS = ("claude", "copilot", "codex")
 DEFAULT_SERVO = "ready.py"
@@ -23,7 +22,7 @@ RUN_ID = "PEGBOARD_RUN_ID="
 
 
 def servo(*args):
-    cmd = shlex.split(os.environ.get("HOPPER_SERVO") or DEFAULT_SERVO)
+    cmd = env_command("HOPPER_SERVO", DEFAULT_SERVO)
     try:
         return subprocess.run([*cmd, *args], capture_output=True, text=True)
     except OSError as e:
