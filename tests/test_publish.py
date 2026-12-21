@@ -321,3 +321,14 @@ def test_head_on_another_branch_is_unclean(world):
     world.servo.host_actions("commit", ["git", "checkout", "-q", "-b", "elsewhere"])
     assert run_pass(world).returncode == 0
     assert records(world)[-1]["publish"] == "unclean"
+
+
+# B-end-line-start-time (RUN-002 F6): the line a pass ends with is stamped when it is
+# written, so it says when the run ended, not when the pass started.
+def test_the_end_line_is_stamped_when_written(world):
+    good(world)
+    world.servo.host_actions("commit", "pause")
+    run_pass(world)
+    started, end = all_records(world)
+    assert started["outcome"] == "started" and end["outcome"] == "launched"
+    assert end["at"] > started["at"], (started["at"], end["at"])

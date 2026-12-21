@@ -235,6 +235,9 @@ for act in (json.loads(actions.read_text()) if actions.exists() else []):
     elif act == "sleep":
         import time
         time.sleep(60)
+    elif act == "pause":
+        import time
+        time.sleep(2.2)
     elif isinstance(act, list):
         subprocess.run(act, check=True)
 code = HOME / "host-exit"

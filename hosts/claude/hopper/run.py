@@ -84,11 +84,16 @@ def release(root, host, rid, record):
         record["reasons"].append(f"spend release failed: {refusal(r)}")
 
 
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def write(root, record):
+    """Append one line, stamped with the time it is written (RUN-002 F6)."""
     path = Path(root) / ".hopper" / "passes.jsonl"
     path.parent.mkdir(exist_ok=True)
     with path.open("a") as f:
-        f.write(json.dumps(record) + "\n")
+        f.write(json.dumps({**record, "at": now()}) + "\n")
 
 
 def say(message, err=False):
@@ -106,7 +111,7 @@ def main(host, caps, remote):
     except (claim.GitError, NextError) as e:
         say(str(e), err=True)
         return 2
-    record = {"v": 1, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    record = {"v": 1, "at": now(),
               "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
               "branch": None, "run_id": None, "command": None, "exit": None,
               "publish": None, "pr": None}
