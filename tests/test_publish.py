@@ -75,6 +75,7 @@ def test_a_non_zero_exit_publishes_nothing(world):
     good(world)
     world.servo.host_exit(1)
     assert run_pass(world).returncode == 0
+    assert published(world)[0] != published(world)[1]  # nothing pushed
     assert creates(world) == [] and records(world)[-1]["publish"] == "not-passed"
 
 
@@ -291,13 +292,32 @@ def test_a_killed_pass_leaves_its_started_line(world):
                             env={**env(world.servo.bin), "HOPPER_JIG": world.jig.cmd},
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    path = Path(world.repo.work) / ".hopper" / "passes.jsonl"
-    for _ in range(200):
-        if path.exists() and path.read_text().strip():
+    for _ in range(400):  # wait until the worker itself is running
+        if world.servo.hosts():
             break
         time.sleep(0.05)
+    assert world.servo.hosts(), "the worker never started"
     os.killpg(proc.pid, signal.SIGKILL)
     proc.wait(timeout=10)
     lines = all_records(world)
     assert [r["outcome"] for r in lines] == ["started"]
     assert lines[0]["run_id"] == "run00101"
+
+
+# Review of 692bad9: a git failure after servo's `pass` is a publish error (exit 2,
+# `push-failed`), not `not-passed`.
+def test_a_git_failure_after_a_pass_is_an_error(world):
+    good(world)
+    world.servo.host_actions("commit", ["mv", str(world.repo.bare), str(world.repo.bare) + ".gone"])
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed" and rec["reasons"][0].startswith("git: ")
+    assert creates(world) == []
+
+
+def test_head_on_another_branch_is_unclean(world):
+    world.ready("001-01")
+    world.servo.host_actions("commit", ["git", "checkout", "-q", "-b", "elsewhere"])
+    assert run_pass(world).returncode == 0
+    assert records(world)[-1]["publish"] == "unclean"

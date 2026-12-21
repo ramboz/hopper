@@ -2,7 +2,8 @@
 
 Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
 until one gives a launch command; claim that slice, run the command as-is in a new
-worktree on the claim branch, and append one record to `.hopper/passes.jsonl`. A person
+worktree on the claim branch, publish a passed run as a draft pull request (001-04),
+and record the pass in `.hopper/passes.jsonl` (a `started` line, then its end). A person
 runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
 """
 

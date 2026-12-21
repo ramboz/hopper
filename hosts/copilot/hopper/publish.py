@@ -70,8 +70,8 @@ def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code
         subject = wt_git(worktree, "log", "--reverse", "--format=%s", f"{tip}..HEAD")
         subject = subject.splitlines()[0]
         base = claim.default_branch(remote)
-    except claim.GitError as e:
-        return "not-passed", None, [f"git: {e}"], 0
+    except claim.GitError as e:  # servo passed it: a failure to publish, not a skip
+        return "push-failed", None, [f"git: {e}"], 2
     push = claim.run("-C", str(worktree), "push", "--porcelain", remote, f"{branch}:{ref}")
     if push.returncode != 0:
         return "push-failed", None, [f"push {branch}: {claim.last_line(push)}"], 2
