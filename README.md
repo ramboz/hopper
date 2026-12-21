@@ -23,6 +23,18 @@ branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-bran
 Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
 exit 2 means a bad id or a git or remote failure, and no claim.
 
+### The worker's jig and servo match the repo's pins
+
+Before it asks servo for a launch, `hopper run` compares the jig and servo plugins the
+worker will load with the versions the repo pins: the `ref` of their marketplace in
+`.claude/settings.json` on the default branch. It reads what is installed from the host
+itself (`claude plugin list --json`, `copilot plugin list --json`), not from the copies
+`HOPPER_JIG` and `HOPPER_SERVO` name. On Claude Code every install that could apply to the
+worker's folder must match: the user-level one and any made for this clone. A version that
+differs, or a pinned plugin that is not installed, stops the pass with exit 2 before
+anything is claimed or spent. With no pin, or a version it cannot read, it says so and goes
+on.
+
 ### What the worker sees of your environment
 
 `hopper run` gives the worker a short list of variables, not your whole environment, so

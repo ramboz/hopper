@@ -24,6 +24,11 @@ Run the CLI from inside a clone of the target repository. It finds jig with
   `ready.py launch` for each until one gives a command. A person must already have run
   `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
   unapproved slice is refused and the pass moves on.
+- Before asking servo, it compares the jig and servo plugins the worker will load (the
+  host's `plugin list --json`) with the versions the repo pins in `.claude/settings.json`
+  on its default branch. If one differs, or a pinned one is not installed, the pass stops
+  with exit 2 and nothing is claimed: update the plugin, or the pin. With no pin, or a
+  version it cannot read, it says so and goes on.
 - It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
   servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
 - If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
@@ -36,7 +41,8 @@ Run the CLI from inside a clone of the target repository. It finds jig with
   pass more, such as a token or a proxy setting, list the names, never the values, in
   `$HOPPER_PASS_ENV`: `HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY"`.
 - Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
-  ready, nothing to publish); exit 2 for a failed push or draft, a bad host, servo's
+  ready, nothing to publish); exit 2 for a failed push or draft, a jig or servo plugin that differs from the
+  repo's pins, a bad host, servo's
   Codex refusal, a failed claim or launch, or a
   jig, git or servo error.
 - `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),

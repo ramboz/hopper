@@ -201,6 +201,17 @@ import json, os, subprocess, sys
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent.parent
+NAME = Path(sys.argv[0]).name
+if sys.argv[1:3] == ["plugin", "list"]:  # slice 001-05: what plugins.json scripts
+    with open(HOME / "plugins.jsonl", "a") as log:
+        log.write(json.dumps({"host": NAME, "argv": sys.argv[1:], "cwd": os.getcwd(),
+                              "names": sorted(os.environ)}) + "\n")
+    path = HOME / f"plugins-{NAME}.json"
+    plan = json.loads(path.read_text()) if path.exists() else {"entries": []}
+    if plan.get("sleep"):
+        __import__("time").sleep(plan["sleep"])
+    sys.stdout.write(plan["raw"] if "raw" in plan else json.dumps(plan["entries"]))
+    sys.exit(plan.get("exit", 0))
 branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
                         capture_output=True, text=True).stdout.strip()
 with open(HOME / "host.jsonl", "a") as log:
@@ -260,7 +271,8 @@ def servo(tmp_path):
     bindir = home / "bin"
     bindir.mkdir(parents=True)
     for name, body in (("ready.py", FAKE_SERVO), ("claude", FAKE_HOST),
-                       ("copilot", FAKE_HOST), ("gh", FAKE_GH)):
+                       ("copilot", FAKE_HOST),
+                       ("codex", FAKE_HOST), ("gh", FAKE_GH)):
         path = bindir / name
         path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
         path.chmod(0o755)
@@ -274,6 +286,15 @@ def servo(tmp_path):
 
         def host_exit(self, code):
             (home / "host-exit").write_text(str(code))
+
+        def plugins(self, host, entries=(), **plan):
+            """What `<host> plugin list --json` prints: entries, or raw text; exit, sleep."""
+            (home / f"plugins-{host}.json").write_text(json.dumps({"entries": list(entries),
+                                                                    **plan}))
+
+        def plugin_calls(self):
+            path = home / "plugins.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
         def host_actions(self, *actions):
             (home / "host-actions.json").write_text(json.dumps(list(actions)))
