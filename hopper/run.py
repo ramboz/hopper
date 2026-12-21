@@ -8,6 +8,8 @@ runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
 """
 
 import json
+import os
+import re
 import shlex
 import subprocess
 import sys
@@ -21,6 +23,30 @@ from hopper.next import NextError, eligible, env_command
 HOSTS = ("claude", "copilot", "codex")
 DEFAULT_SERVO = "ready.py"
 RUN_ID = "PEGBOARD_RUN_ID="
+# What a worker gets of the caller's environment: enough to run programs, reach the user's
+# git setup and credential helpers, and agree with `ready.py launch` on servo's ledger and
+# time limits.
+WORKER_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+              "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "DBUS_SESSION_BUS_ADDRESS",
+              "SERVO_LEDGER", "SERVO_GATE_TIMEOUT", "SERVO_CHECK_TIMEOUT")
+# Where each host keeps its sign-in. No token: the owner names one in $HOPPER_PASS_ENV.
+HOST_ENV = {"claude": ("CLAUDE_CONFIG_DIR",),
+            "copilot": ("COPILOT_HOME", "COPILOT_GH_HOST", "GH_HOST")}
+
+
+def worker_env(host):
+    """The named variables a worker may see, plus those the owner lists in $HOPPER_PASS_ENV.
+    What servo sets in its own `env` prefix comes on top."""
+    extra = os.environ.get("HOPPER_PASS_ENV", "").replace(",", " ").split()
+    # Neither message repeats a word: the value of a token may be there instead of its name.
+    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in extra):
+        raise NextError("$HOPPER_PASS_ENV must list variable names only, such as GH_TOKEN")
+    unset = [str(i) for i, name in enumerate(extra, 1) if name not in os.environ]
+    if unset:
+        say(f"$HOPPER_PASS_ENV: not set, so not passed: name {', '.join(unset)} of "
+            f"{len(extra)}", err=True)
+    names = (*WORKER_ENV, *HOST_ENV.get(host, ()), *extra)
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def servo(*args):
@@ -74,6 +100,7 @@ def main(host, caps, remote):
         say(f"--host must be one of {', '.join(HOSTS)}", err=True)
         return 2
     try:
+        env = worker_env(host)
         root = claim.git("rev-parse", "--show-toplevel").strip()
         slices = eligible(remote)
     except (claim.GitError, NextError) as e:
@@ -148,7 +175,7 @@ def main(host, caps, remote):
     record.update(branch=branch, command=command)
     write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
     try:
-        record["exit"] = subprocess.run(argv, cwd=worktree).returncode
+        record["exit"] = subprocess.run(argv, cwd=worktree, env=env).returncode
         record["outcome"] = "launched"
     except OSError as e:
         release(root, host, rid, record)
