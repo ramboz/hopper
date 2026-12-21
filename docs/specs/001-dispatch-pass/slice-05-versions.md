@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 001-05: Compare the worker's jig and servo with the repo's pins
