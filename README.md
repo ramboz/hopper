@@ -9,7 +9,8 @@ tool wall. It wakes on a schedule your agent host already provides, takes the ne
 ready slice of work, checks it is safe to run unattended, claims it, launches the run,
 records what happened, and exits.
 
-> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are built. The [release plan](docs/releases/hopper-v0.md)
+> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are
+> built; a passed run is published as a draft pull request. The [release plan](docs/releases/hopper-v0.md)
 > and the [first spec](docs/specs/001-dispatch-pass/spec.md) are drafts waiting for the
 > owner's approval.
 
@@ -92,7 +93,7 @@ coaster   shaper    vellum    jig      servo    hopper    gauge
 - Change a slice's status. jig does that, through commit trailers and CI.
 - Approve specs, criteria or readiness, or approve or merge pull requests. The only one
   it will open is a draft, for a run servo passed
-  ([ADR-0003](docs/decisions/adr-0003-publish-passed-runs-as-drafts.md); not built yet).
+  ([ADR-0003](docs/decisions/adr-0003-publish-passed-runs-as-drafts.md), slice 001-04).
 - Run as a daemon or keep a database.
 - Require a particular sandbox. A local git worktree is the default; isolated sandbox
   services are opt-in hardening, never a dependency.

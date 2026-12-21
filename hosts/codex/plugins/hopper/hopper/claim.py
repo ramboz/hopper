@@ -33,6 +33,15 @@ def fail(message):
     return 2
 
 
+def default_branch(remote):
+    """The name of the remote's default branch, from its HEAD symref."""
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"):
+            return value[len("ref: refs/heads/"):]
+    raise GitError(f"{remote} advertises no default branch (HEAD)")
+
+
 def default_tip(remote):
     """The SHA at the tip of the remote's default branch."""
     head = None

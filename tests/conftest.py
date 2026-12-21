@@ -156,7 +156,8 @@ if args[0] == "launch":
         __import__("subprocess").run(cmd, check=True)
     run_id = f"run{goal.replace('-', '')}"
     cap = opt("--budget-usd") or opt("--credits")
-    book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None}
+    book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None,
+                    "end": rule.get("end", "pass")}
     ledger.write_text(json.dumps(book))
     objective = rule.get("objective", f"objective {goal}")
     if host == "claude":
@@ -174,9 +175,18 @@ elif args[:2] == ["spend", "record"]:
     ledger.write_text(json.dumps(book))
     print(f"ready: recorded spend for run {run_id}")
 elif args[:2] == ["spend", "status"]:
+    if config.get("status_raw") is not None:  # a broken status, verbatim
+        print(config["status_raw"])
+        sys.exit(config.get("status_exit", 0))
     spent = sum(r["reserved"] if r["settled"] is None else r["settled"]
                 for r in book.values())
-    print(json.dumps({"spent": spent, "runs": book}))
+    # The real v1 shape (ready.py cmd_spend): runs is a list of objects.
+    print(json.dumps({"ledger": str(ledger), "ceiling": {},
+                      "spent": {"usd": spent, "credits": 0},
+                      "remaining": {"usd": None, "credits": None}, "unknown_runs": 0,
+                      "runs": [{"run_id": k, "goal": r["goal"], "reserved": r["reserved"],
+                                "settled": r["settled"], "end": r.get("end")}
+                               for k, r in book.items()]}, indent=2))
 else:
     refuse("unexpected", " ".join(args))
 '''
@@ -196,10 +206,47 @@ with open(HOME / "host.jsonl", "a") as log:
                           "env": {k: v for k, v in os.environ.items()
                                   if k.startswith("PEGBOARD_")},
                           "names": sorted(os.environ)}) + "\n")
-if (HOME / "host-commit").exists():
-    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "work"], check=True)
+actions = HOME / "host-actions.json"
+for act in (json.loads(actions.read_text()) if actions.exists() else []):
+    if act == "commit":
+        Path("work.txt").write_text("built\n")
+        subprocess.run(["git", "add", "work.txt"], check=True)
+        subprocess.run(["git", "commit", "-qm", "feat(calc): the work"], check=True)
+    elif act == "untracked":
+        Path("stray.txt").write_text("x\n")
+    elif act == "modified":
+        Path("work.txt").write_text("changed\n")
+    elif act == "detach":
+        subprocess.run(["git", "checkout", "-q", "--detach"], check=True)
+    elif act == "sleep":
+        import time
+        time.sleep(60)
+    elif isinstance(act, list):
+        subprocess.run(act, check=True)
 code = HOME / "host-exit"
 sys.exit(int(code.read_text()) if code.exists() else 0)
+'''
+
+FAKE_GH = r'''#!PYTHON
+"""Fake gh: `pr list` and `pr create`, scripted by gh.json; every call is logged."""
+import json, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+path = HOME / "gh.json"
+config = json.loads(path.read_text()) if path.exists() else {}
+with open(HOME / "gh.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1:3] == ["pr", "list"]:
+    if config.get("list_fail"):
+        print("gh: not logged in", file=sys.stderr); sys.exit(4)
+    print("\n".join(config.get("open", [])))
+elif sys.argv[1:3] == ["pr", "create"]:
+    if config.get("create_fail"):
+        print(config["create_fail"], file=sys.stderr); sys.exit(1)
+    print("https://github.com/acme/calc/pull/7")
+else:
+    print("unexpected gh call", file=sys.stderr); sys.exit(9)
 '''
 
 
@@ -210,7 +257,7 @@ def servo(tmp_path):
     bindir = home / "bin"
     bindir.mkdir(parents=True)
     for name, body in (("ready.py", FAKE_SERVO), ("claude", FAKE_HOST),
-                       ("copilot", FAKE_HOST)):
+                       ("copilot", FAKE_HOST), ("gh", FAKE_GH)):
         path = bindir / name
         path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
         path.chmod(0o755)
@@ -225,8 +272,20 @@ def servo(tmp_path):
         def host_exit(self, code):
             (home / "host-exit").write_text(str(code))
 
-        def host_commits(self):
-            (home / "host-commit").touch()
+        def host_actions(self, *actions):
+            (home / "host-actions.json").write_text(json.dumps(list(actions)))
+
+        def gh(self, **config):
+            (home / "gh.json").write_text(json.dumps(config))
+
+        def status(self, raw, code=0):
+            data = json.loads((home / "servo.json").read_text())
+            data.update(status_raw=raw, status_exit=code)
+            (home / "servo.json").write_text(json.dumps(data))
+
+        def gh_calls(self):
+            path = home / "gh.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
         def calls(self):
             path = home / "calls.jsonl"
@@ -241,3 +300,15 @@ def servo(tmp_path):
             return json.loads(path.read_text()) if path.exists() else {}
 
     return Servo()
+
+
+@pytest.fixture
+def world(repo, jig, servo):
+    """A clone with a remote, a fake jig, and fake servo and hosts on PATH."""
+    class World:
+        pass
+
+    w = World()
+    w.repo, w.jig, w.servo = repo, jig, servo
+    w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
+    return w
