@@ -1,12 +1,12 @@
 ---
-status: draft
+status: ready
 ---
 
 # 001-05: Compare the worker's jig and servo with the repo's pins
 
 Before it asks servo for a launch command, `hopper run --once` compares the jig and servo
 plugins the worker will load with the versions the target repo pins, and refuses the pass
-when they differ. Without it a paid run can follow one version's rules and then fail CI,
+when they differ (owner, 2026-12-21: "Ready, refuse"). Without it a paid run can follow one version's rules and then fail CI,
 which checks with another (seen in two runs in a row).
 
 ## Where the two versions come from
