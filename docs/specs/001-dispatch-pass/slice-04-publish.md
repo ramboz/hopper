@@ -30,7 +30,8 @@ Builds on 001-03, which is done, and changes two things in it:
 4. It pushes only `hopper/<NNN-MM>`, with a normal push and never a force option. If the
    remote branch is gone or no longer at the claimed commit, it pushes nothing.
 5. After the push it opens exactly one draft pull request, from the claim branch to the
-   remote's default branch, with `gh pr create --draft`. The title is the subject of the
+   remote's default branch, through GitHub's REST API (`gh api .../pulls` with
+   `draft=true`; owner, 2026-12-22). The title is the subject of the
    branch's first commit after the claimed one. The body names the slice id and run id,
    and says the work was built unattended, that servo recorded a pass, and that no
    person has reviewed it yet. The body contains no local path.
