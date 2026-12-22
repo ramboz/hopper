@@ -74,7 +74,7 @@ demoable value on its own (not "just the data model" / "just the parser").
    ends as a draft pull request (spec 001-04).
 4. Waking on a schedule: a documented recipe per host that calls `hopper run --once`
    (Claude Code Routines or `/loop`, Copilot CLI `/every`, Codex automations), plus a
-   rule for reclaiming stale claims (new spec).
+   rule for reclaiming stale claims ([spec 003](../specs/003-wake-and-reclaim/spec.md), draft).
 5. Installable and released: host packages for Claude Code, Codex and Copilot CLI
    generated from one source, CI like servo's, and release-please with one zip per host
    (spec 002).
@@ -150,7 +150,8 @@ demoable value on its own (not "just the data model" / "just the parser").
 - Candidate JIG specs or slices: [spec 001](../specs/001-dispatch-pass/spec.md),
   slices 001-01 to 001-04 (001-01 to 001-03 `done`, 001-04 `draft`);
   [spec 002](../specs/002-packaging-release/spec.md), slices 002-01 to 002-03 (`draft`).
-- New JIG work to draft: scope 4 (wake-up recipe and stale-claim reclaim).
+- New JIG work: scope 4 is drafted as [spec 003](../specs/003-wake-and-reclaim/spec.md)
+  (list claims, release an empty claim, wake recipes checked on each host), for the owner.
 - Patch-ready instructions, if any: none.
 - Non-mutating notes: build 001-02 first; it depends on no sibling contract. Spec 002
   depends on no sibling contract either.
