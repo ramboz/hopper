@@ -10,8 +10,11 @@ open, `/loop <interval> <prompt>`.
 - **Prompt**, with its cap:
 
   ```
-  /loop 30m Run `{{HOPPER}} run --once --host claude --budget-usd 5` once in this folder. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
+  /loop 30m Use the hopper skill to run one pass in this folder: hopper run --once --host claude --budget-usd 5. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
   ```
+
+  Name the skill, not a path: the skill knows where this host installed hopper, and a
+  pasted `${CLAUDE_PLUGIN_ROOT}/bin/hopper` reaches the shell with that variable unset.
 
   A Routine takes the same prompt without `/loop 30m`, and its schedule sets the interval.
 

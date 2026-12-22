@@ -7,8 +7,11 @@ On Codex, use an **automation** (a scheduled Codex task).
 - **Prompt**, with its cap:
 
   ```
-  Run `{{HOPPER}} run --once --host claude --budget-usd 5` once in this folder. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
+  Use the hopper skill to run one pass in this folder: hopper run --once --host claude --budget-usd 5. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
   ```
+
+  Name the skill, not a path: the skill knows where this host installed hopper, and a
+  pasted `${PLUGIN_ROOT}/bin/hopper` reaches the shell with that variable unset.
 
   Use `--host copilot --credits 40` instead to launch on Copilot CLI.
 

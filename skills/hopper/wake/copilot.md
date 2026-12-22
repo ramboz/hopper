@@ -7,8 +7,11 @@ On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session you keep op
 - **Prompt**, with its cap:
 
   ```
-  /every 30m Run `{{HOPPER}} run --once --host copilot --credits 40` once in this folder. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
+  /every 30m Use the hopper skill to run one pass in this folder: hopper run --once --host copilot --credits 40. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
   ```
+
+  Name the skill, not a path: the skill knows where this host installed hopper, and a
+  pasted install path can point at the wrong place or nowhere.
 
 One wake is one pass: the schedule repeats, hopper does not loop. Overlapping wakes are
 safe: a second pass that reaches the same slice finds it claimed, and moves on or exits 0.

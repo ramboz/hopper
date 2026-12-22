@@ -228,15 +228,6 @@ def test_check_names_a_package_file_whose_mode_changed(src):
 
 # 003-03 AC 1-2: each recipe gives the folder, environment, exact capped command,
 # one pass per wake, and why overlapping wakes are safe.
-def _host_cli():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("build_host_packages", BUILD)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return {h: v[3] for h, v in mod.HOSTS.items()}
-
-
-HOST_CLI = _host_cli()
 CAPPED = {"claude": "run --once --host claude --budget-usd",
           "copilot": "run --once --host copilot --credits",
           "codex": "run --once --host claude --budget-usd"}
@@ -250,7 +241,20 @@ def test_wake_recipe_is_complete(src, tmp_path, host):
     for word in ("clone of the target repository", "HOPPER_JIG", "HOPPER_SERVO",
                  "One wake is one pass", "Overlapping wakes are safe", "finds it claimed"):
         assert word in wake, word
-    # The exact command uses this host's installed CLI, never a bare `hopper`.
-    cli = HOST_CLI[host]
-    assert f"{cli} {CAPPED[host]}" in wake, wake
-    assert "`hopper run" not in wake
+    assert f"hopper {CAPPED[host]}" in wake, wake
+
+
+# B-wake-recipe-plugin-root: a prompt pasted into a scheduler reaches the shell as typed,
+# where ${CLAUDE_PLUGIN_ROOT} / ${PLUGIN_ROOT} are empty, so `python3 "/bin/hopper"`
+# failed on Claude Code. The prompt must name the hopper skill, which knows the path.
+@pytest.mark.parametrize("host", HOSTS)
+def test_wake_prompt_goes_through_the_skill(src, tmp_path, host):
+    hosts = build(src, tmp_path / "out")
+    text = (hosts / PKG[host] / SKILL[host]).read_text()
+    wake = text.split("## Waking hopper on a schedule", 1)[1]
+    blocks = wake.split("```")[1::2]
+    assert blocks, wake
+    for prompt in blocks:
+        assert "hopper skill" in prompt, prompt
+        assert "${" not in prompt and "$(" not in prompt, prompt
+        assert "bin/hopper" not in prompt, prompt
