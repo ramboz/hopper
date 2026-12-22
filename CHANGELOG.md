@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/ramboz/hopper/compare/v0.1.0...v0.1.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **skill:** make each wake prompt go through the hopper skill ([075c9e6](https://github.com/ramboz/hopper/commit/075c9e6ff98f1f223e5b9229458213489b5df6e0))
+
 ## 0.1.0 (2026-12-22)
 
 
