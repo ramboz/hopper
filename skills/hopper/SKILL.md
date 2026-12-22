@@ -18,6 +18,8 @@ Run the CLI from inside a clone of the target repository. It finds jig with
 {{HOPPER}} next --verbose                                  # which slice a pass would take
 {{HOPPER}} run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
 {{HOPPER}} claim <NNN-MM>                                  # claim one slice by hand
+{{HOPPER}} claims                                         # claim branches and what each holds
+{{HOPPER}} release <NNN-MM>                                # delete a claim that holds nothing
 ```
 
 - `run --once` takes ready, unclaimed slices in jig's order and asks
@@ -47,9 +49,11 @@ Run the CLI from inside a clone of the target repository. It finds jig with
   jig, git or servo error.
 - `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
   or 2 with nothing claimed.
+- `claims` lists each claim as `empty`, `work (N commits)` or `pr <url>` with the
+  slice's jig status, and changes nothing. `release` deletes only an `empty` claim with
+  no open pull request, so the slice can be taken again; it refuses work or a PR with
+  exit 1. Releasing is a person's call: a pass never releases a claim.
 
 ## Waking hopper on a schedule
 
 {{WAKE}}
-
-Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.

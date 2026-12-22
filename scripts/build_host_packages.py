@@ -68,7 +68,7 @@ def build_package(src, pkg, host):
     write(pkg / "LICENSE", (src / "LICENSE").read_bytes())
     skill = (src / "skills/hopper/SKILL.md").read_text()
     wake = (src / f"skills/hopper/wake/{host}.md").read_text().strip()
-    write(pkg / skill_dir / "SKILL.md", skill.replace("{{HOPPER}}", cli).replace("{{WAKE}}", wake))
+    write(pkg / skill_dir / "SKILL.md", skill.replace("{{WAKE}}", wake).replace("{{HOPPER}}", cli))
     if host == "copilot":
         claude = json.loads((src / ".claude-plugin/plugin.json").read_text())
         data = dump({"name": claude["name"], "version": claude["version"],
