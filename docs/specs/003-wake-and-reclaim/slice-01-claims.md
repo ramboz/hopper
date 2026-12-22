@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 003-01: List claims

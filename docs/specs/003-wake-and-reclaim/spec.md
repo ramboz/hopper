@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 003: Waking on a schedule, and reclaiming stale claims
@@ -39,14 +39,15 @@ by hand frees the slice, with nothing to say which claims are safe to delete.
 - Nothing new from jig or servo. `hopper claims` reads open pull requests through
   GitHub's REST API, as 001-04 does.
 
-## Open questions
+## Settled questions
 
-- Should hopper ever release a claim on its own, for example an empty claim older than
-  a set age? git does not record when a branch was created, so an age would need either
-  this clone's pass record (which other machines' claims are not in) or a new record of
-  claim time. This spec leaves releasing to a person, through `hopper release`.
-- Should `hopper release` also remove this clone's worktree for the slice
-  (`.hopper/worktrees/<NNN-MM>`), or leave it, as 001-04 leaves it after a pass?
+The owner settled these on 2026-12-22, when approving this spec ("Approve spec 003"):
+
+- hopper never releases a claim on its own. A person releases one with
+  `hopper release`; an automatic rule would need a record of claim time, which git does
+  not keep.
+- `hopper release` leaves this clone's worktree (`.hopper/worktrees/<NNN-MM>`) and its
+  local branch in place, as 001-04 does after a pass.
 
 ## Slices
 

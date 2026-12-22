@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 ---
 
 # 003-02: Release an empty claim
@@ -24,4 +24,5 @@ on the remote so the slice can be taken again, but only when that loses no work.
    changes a slice's `status:`. A test with a local bare remote shows only
    `hopper/<NNN-MM>` removed.
 8. After a release, `hopper next` offers the slice again when it is `ready`.
-9. Tests use local bare remotes and fake jig and gh commands; nothing contacts GitHub.
+9. It leaves this clone's worktree and local branch for the slice in place.
+10. Tests use local bare remotes and fake jig and gh commands; nothing contacts GitHub.
