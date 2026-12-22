@@ -96,3 +96,9 @@ def test_claims_changes_nothing(claimed, jig, servo):
              sorted(str(p) for p in Path(claimed.work).rglob("*") if ".git" not in p.parts))
     assert after == before
     assert not [c for c in servo.gh_calls() if "POST" in c or "PATCH" in c or "PUT" in c]
+
+
+def test_only_slice_id_branches_are_claims(claimed, jig, servo):
+    git("push", "-q", "origin", "main:refs/heads/hopper/notid", cwd=claimed.seed)
+    got = lines(run_claims(claimed, jig, servo))
+    assert sorted(got) == ["001-01", "001-02", "001-03"]

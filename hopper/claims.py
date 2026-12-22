@@ -16,13 +16,14 @@ PREFIX = "refs/heads/hopper/"
 
 
 def remote_claims(remote):
-    """{slice id: commit} for every hopper/<id> branch on the remote."""
+    """{slice id: commit} for every hopper/<NNN-MM> branch on the remote."""
     out = claim.git("ls-remote", remote, PREFIX + "*")
     found = {}
     for line in out.splitlines():
         sha, _, ref = line.partition("\t")
-        if ref.startswith(PREFIX):
-            found[ref[len(PREFIX):]] = sha
+        sid = ref[len(PREFIX):] if ref.startswith(PREFIX) else ""
+        if claim.SLICE_ID.fullmatch(sid):
+            found[sid] = sha
     return found
 
 

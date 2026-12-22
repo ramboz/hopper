@@ -113,7 +113,9 @@ def test_a_bad_id_exits_2(claimed, jig, servo, bad):
 
 def test_an_unreachable_remote_exits_2(claimed, jig, servo, tmp_path):
     git("remote", "set-url", "origin", str(tmp_path / "gone.git"), cwd=claimed.work)
-    assert run_release(claimed, jig, servo, "001-01").returncode == 2
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 2, r
+    assert "origin" in r.stderr and "released" not in r.stdout
 
 
 def test_a_failing_gh_deletes_nothing(claimed, jig, servo):
@@ -154,3 +156,13 @@ def test_the_local_worktree_stays(claimed, jig, servo):
     assert wt.is_dir()
     assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt) == "hopper/001-01"
     assert git("rev-parse", "--verify", "-q", "refs/heads/hopper/001-01", cwd=claimed.work)
+
+
+def test_a_remote_rejection_is_a_failure_not_a_move(claimed, jig, servo):
+    hook = claimed.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 2, r
+    assert "moved" not in r.stderr
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is not None

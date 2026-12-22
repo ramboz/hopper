@@ -40,7 +40,12 @@ def release(slice_id, remote):
         print(f"released {branch}")
         return 0
     if flag == "!":
-        return refuse(f"not releasing {branch}: it moved since it was checked ({summary})")
+        # A failed lease means the ref changed; anything else (a hook, branch
+        # protection) is the remote refusing, which is a failure, not a move.
+        now = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+               if line.split("\t")[-1] == ref]
+        if now != [sha]:
+            return refuse(f"not releasing {branch}: it moved since it was checked")
     raise claim.GitError(f"push {flag!r} {summary}")
 
 

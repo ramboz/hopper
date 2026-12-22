@@ -10,9 +10,10 @@ ready slice of work, checks it is safe to run unattended, claims it, launches th
 records what happened, and exits.
 
 > **Status: pre-alpha.** `hopper next`, `hopper claim`, `hopper run --once`,
-> `hopper claims` and `hopper release` are built; a passed run is published as a draft pull request. The [release plan](docs/releases/hopper-v0.md)
-> and the [first spec](docs/specs/001-dispatch-pass/spec.md) are drafts waiting for the
-> owner's approval.
+> `hopper claims` and `hopper release` are built; a passed run is published as a draft
+> pull request. The [release plan](docs/releases/hopper-v0.md) and the
+> [first spec](docs/specs/001-dispatch-pass/spec.md) are drafts waiting for the owner's
+> approval.
 
 ```sh
 hopper claim 001-02            # or: python -m hopper claim 001-02 [--remote origin]
