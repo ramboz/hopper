@@ -9,8 +9,8 @@ tool wall. It wakes on a schedule your agent host already provides, takes the ne
 ready slice of work, checks it is safe to run unattended, claims it, launches the run,
 records what happened, and exits.
 
-> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are
-> built; a passed run is published as a draft pull request. The [release plan](docs/releases/hopper-v0.md)
+> **Status: pre-alpha.** `hopper next`, `hopper claim`, `hopper run --once`,
+> `hopper claims` and `hopper release` are built; a passed run is published as a draft pull request. The [release plan](docs/releases/hopper-v0.md)
 > and the [first spec](docs/specs/001-dispatch-pass/spec.md) are drafts waiting for the
 > owner's approval.
 
@@ -22,6 +22,20 @@ Run inside a clone. It creates `hopper/001-02` on the remote at the tip of the d
 branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-branch-push.md)).
 Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
 exit 2 means a bad id or a git or remote failure, and no claim.
+
+### Stale claims
+
+```sh
+hopper claims                  # every hopper/<NNN-MM> branch, its commit and state
+hopper release 001-02          # delete hopper/001-02 if it holds nothing
+```
+
+`hopper claims` prints one line per claim: `empty` (its commit is already in the
+default branch), `work (N commits)`, or `pr <url>` (an open pull request from it), and
+the slice's jig status. It changes nothing. `hopper release` deletes only an `empty`
+claim with no open pull request, leased on the commit it checked, so `hopper next` can
+offer the slice again. It refuses work or a PR with exit 1, and never touches the
+default branch, the slice's `status:`, or this clone's worktree.
 
 ### The worker's jig and servo match the repo's pins
 
