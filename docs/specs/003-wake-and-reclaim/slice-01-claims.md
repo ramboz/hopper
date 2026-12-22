@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 003-01: List claims

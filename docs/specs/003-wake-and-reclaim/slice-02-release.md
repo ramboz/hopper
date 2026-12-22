@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 003-02: Release an empty claim
