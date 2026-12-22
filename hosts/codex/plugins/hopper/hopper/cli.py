@@ -3,7 +3,7 @@
 import argparse
 import sys
 
-from hopper import claim, next as next_slice, run
+from hopper import claim, claims, release, next as next_slice, run
 
 
 def main(argv=None):
@@ -23,7 +23,16 @@ def main(argv=None):
     cap.add_argument("--budget-usd", help="per-run cap, passed to servo unchanged")
     cap.add_argument("--credits", help="per-run cap, passed to servo unchanged")
     p_run.add_argument("--remote", default="origin", help="git remote (default: origin)")
+    p_claims = commands.add_parser("claims", help="list claim branches and what they hold")
+    p_claims.add_argument("--remote", default="origin", help="git remote (default: origin)")
+    p_release = commands.add_parser("release", help="delete an empty claim branch")
+    p_release.add_argument("slice_id", metavar="NNN-MM")
+    p_release.add_argument("--remote", default="origin", help="git remote (default: origin)")
     args = parser.parse_args(argv)
+    if args.command == "claims":
+        return claims.main(args.remote)
+    if args.command == "release":
+        return release.main(args.slice_id, args.remote)
     if args.command == "run":
         caps = [*(["--budget-usd", args.budget_usd] if args.budget_usd else []),
                 *(["--credits", args.credits] if args.credits else [])]

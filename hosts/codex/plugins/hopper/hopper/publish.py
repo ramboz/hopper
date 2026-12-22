@@ -35,6 +35,21 @@ def repo_slug(url):
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
+def pulls_repo(remote):
+    """(owner/repo, owner) for the REST pulls endpoint: from the remote's GitHub URL, or
+    gh's {owner}/{repo} placeholders when gh can't be told."""
+    url = claim.run("remote", "get-url", remote).stdout
+    slug = repo_slug(url) or "{owner}/{repo}"
+    return slug, slug.split("/")[0]
+
+
+def open_prs(remote, branch, cwd):
+    """URLs of the open pull requests from `branch`, through GitHub's REST API."""
+    slug, owner = pulls_repo(remote)
+    return gh("api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open",
+              "--jq", ".[].html_url", cwd=cwd).splitlines()
+
+
 def servo_end(servo, root, rid):
     """servo's recorded end for this run id, or a reason it can't be read."""
     r = servo("spend", "status", "--target", root)
@@ -84,12 +99,9 @@ def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code
         return "push-failed", None, [f"push {branch}: {claim.last_line(push)}"], 2
     # REST, not `gh pr` (GraphQL), which some hosts refuse (RUN-002 F1). The repository is
     # the one pushed to; with a remote gh can't parse, its placeholders resolve it.
-    url = claim.run("remote", "get-url", remote).stdout
-    slug = repo_slug(url) or "{owner}/{repo}"
-    owner = slug.split("/")[0]
+    slug, _ = pulls_repo(remote)
     try:
-        existing = gh("api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open",
-                      "--jq", ".[].html_url", cwd=worktree).splitlines()
+        existing = open_prs(remote, branch, cwd=worktree)
         if existing:
             return "draft-exists", existing[0], [], 0
         body = (f"Slice {slice_id}, servo run {rid}.\n\n"

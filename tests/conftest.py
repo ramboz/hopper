@@ -269,7 +269,10 @@ if "POST" in args:
 else:
     if config.get("list_fail"):
         print("gh: not logged in", file=sys.stderr); sys.exit(4)
-    print("\n".join(config.get("open", [])))
+    query = next((a for a in args if "head=" in a), "")
+    head = query.split("head=", 1)[1].split("&")[0].split(":", 1)[-1] if query else ""
+    by_head = config.get("open_by_head")
+    print("\n".join(by_head.get(head, []) if by_head is not None else config.get("open", [])))
 '''
 
 
@@ -345,3 +348,23 @@ def world(repo, jig, servo):
     w.repo, w.jig, w.servo = repo, jig, servo
     w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
     return w
+
+
+PR = "https://github.com/acme/calc/pull/12"
+
+
+@pytest.fixture
+def claimed(repo, jig, servo):
+    """001-01 empty, 001-02 with two commits of work, 001-03 with an open PR."""
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-01", cwd=repo.seed)
+    git("checkout", "-q", "-b", "w2", "main", cwd=repo.seed)
+    commit(repo.seed, "w2a")
+    commit(repo.seed, "w2b")
+    git("push", "-q", "origin", "w2:refs/heads/hopper/001-02", cwd=repo.seed)
+    git("checkout", "-q", "-b", "w3", "main", cwd=repo.seed)
+    commit(repo.seed, "w3a")
+    git("push", "-q", "origin", "w3:refs/heads/hopper/001-03", cwd=repo.seed)
+    git("checkout", "-q", "main", cwd=repo.seed)
+    servo.gh(open_by_head={"hopper/001-03": [PR]})
+    jig.set(jig_status(("001-01", "ready"), ("001-02", "ready"), ("001-03", "done")))
+    return repo
