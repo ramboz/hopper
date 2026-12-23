@@ -91,7 +91,10 @@ Each host installs from this repository's marketplace files, or from a release z
   `codex plugin add hopper@hopper`.
 - **GitHub Copilot CLI:** `copilot plugin marketplace add ramboz/hopper`, then
   `copilot plugin install hopper@hopper`; or straight from the repo with
-  `copilot plugin install ramboz/hopper:hosts/copilot`.
+  `copilot plugin install ramboz/hopper:hosts/copilot`. From a zip: extract
+  `hopper-copilot-vX.Y.Z.zip` and run `copilot plugin install <absolute-extracted-dir>`.
+  Copilot CLI calls installs from a folder or a repo deprecated; to load the extracted
+  folder for one session instead, run `copilot --plugin-dir <absolute-extracted-dir>`.
 
 Each package carries the `hopper` CLI (`bin/hopper`) and one skill: how to run a pass,
 and how to wake hopper on that host's schedule (Claude Code Routines or `/loop`,

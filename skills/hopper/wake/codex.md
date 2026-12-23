@@ -1,5 +1,8 @@
 On Codex, use an **automation** (a scheduled Codex task).
 
+- **Interval:** a standalone automation runs every hour or more hours, or weekly. A shorter
+  interval needs one attached to a chat: open a chat in the working folder and ask Codex to
+  schedule the prompt below in that chat, every 30 minutes for example.
 - **Working folder:** a clone of the target repository; point the automation at it.
 - **Environment:** set `HOPPER_JIG` (the jig command, from `jig where`) and
   `HOPPER_SERVO` (servo's `ready.py`) where the automation's runs see them. Add
@@ -11,7 +14,7 @@ On Codex, use an **automation** (a scheduled Codex task).
   ```
 
   Name the skill, not a path: the skill knows where this host installed hopper, and a
-  pasted `${PLUGIN_ROOT}/bin/hopper` reaches the shell with that variable unset.
+  pasted install path can point at the wrong place or nowhere.
 
   Use `--host copilot --credits 40` instead to launch on Copilot CLI.
 

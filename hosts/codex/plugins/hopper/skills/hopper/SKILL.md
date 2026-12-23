@@ -15,11 +15,11 @@ Run the CLI from inside a clone of the target repository. It finds jig with
 `ready.py` on `PATH`).
 
 ```sh
-python3 "${PLUGIN_ROOT}/bin/hopper" next --verbose                                  # which slice a pass would take
-python3 "${PLUGIN_ROOT}/bin/hopper" run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
-python3 "${PLUGIN_ROOT}/bin/hopper" claim <NNN-MM>                                  # claim one slice by hand
-python3 "${PLUGIN_ROOT}/bin/hopper" claims                                         # claim branches and what each holds
-python3 "${PLUGIN_ROOT}/bin/hopper" release <NNN-MM>                                # delete a claim that holds nothing
+python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" next --verbose                                  # which slice a pass would take
+python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
+python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" claim <NNN-MM>                                  # claim one slice by hand
+python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" claims                                         # claim branches and what each holds
+python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" release <NNN-MM>                                # delete a claim that holds nothing
 ```
 
 - `run --once` takes ready, unclaimed slices in jig's order and asks
@@ -58,6 +58,9 @@ python3 "${PLUGIN_ROOT}/bin/hopper" release <NNN-MM>                            
 
 On Codex, use an **automation** (a scheduled Codex task).
 
+- **Interval:** a standalone automation runs every hour or more hours, or weekly. A shorter
+  interval needs one attached to a chat: open a chat in the working folder and ask Codex to
+  schedule the prompt below in that chat, every 30 minutes for example.
 - **Working folder:** a clone of the target repository; point the automation at it.
 - **Environment:** set `HOPPER_JIG` (the jig command, from `jig where`) and
   `HOPPER_SERVO` (servo's `ready.py`) where the automation's runs see them. Add
@@ -69,7 +72,7 @@ On Codex, use an **automation** (a scheduled Codex task).
   ```
 
   Name the skill, not a path: the skill knows where this host installed hopper, and a
-  pasted `${PLUGIN_ROOT}/bin/hopper` reaches the shell with that variable unset.
+  pasted install path can point at the wrong place or nowhere.
 
   Use `--host copilot --credits 40` instead to launch on Copilot CLI.
 
