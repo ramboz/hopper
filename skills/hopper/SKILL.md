@@ -21,6 +21,7 @@ Run the CLI from inside a clone of the target repository. It finds jig with
 {{HOPPER}} claims                                         # claim branches and what each holds
 {{HOPPER}} release <NNN-MM>                                # delete a claim that holds nothing
 ```
+{{CLI_NOTE}}
 
 - `run --once` takes ready, unclaimed slices in jig's order and asks
   `ready.py launch` for each until one gives a command. A person must already have run

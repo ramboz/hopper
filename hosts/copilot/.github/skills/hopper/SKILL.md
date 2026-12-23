@@ -15,12 +15,16 @@ Run the CLI from inside a clone of the target repository. It finds jig with
 `ready.py` on `PATH`).
 
 ```sh
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" next --verbose                                  # which slice a pass would take
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" claim <NNN-MM>                                  # claim one slice by hand
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" claims                                         # claim branches and what each holds
-python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper | head -n 1)/bin/hopper" release <NNN-MM>                                # delete a claim that holds nothing
+python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth 4 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" next --verbose                                  # which slice a pass would take
+python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth 4 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
+python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth 4 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" claim <NNN-MM>                                  # claim one slice by hand
+python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth 4 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" claims                                         # claim branches and what each holds
+python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth 4 -path "*/bin/hopper" | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)" release <NNN-MM>                                # delete a claim that holds nothing
 ```
+
+These commands run the installed hopper. If this skill came from a `--plugin-dir` folder, or
+more than one hopper is installed, run `python3 <plugin folder>/bin/hopper` instead, with the
+folder this skill was loaded from.
 
 - `run --once` takes ready, unclaimed slices in jig's order and asks
   `ready.py launch` for each until one gives a command. A person must already have run

@@ -258,3 +258,98 @@ def test_wake_prompt_goes_through_the_skill(src, tmp_path, host):
         assert "hopper skill" in prompt, prompt
         assert "${" not in prompt and "$(" not in prompt, prompt
         assert "bin/hopper" not in prompt, prompt
+
+
+# B-skill-cli-path: the v0.1.1 host check found the skill's own command exiting 2 with
+# "can't open file '/bin/hopper'". Codex never sets ${PLUGIN_ROOT}, and Copilot CLI puts a
+# direct install (a folder, or a repo) under _direct/<a name of its own>, not */hopper.
+INSTALLED = [
+    ("codex", ".codex/plugins/cache/hopper/hopper/0.1.1"),
+    ("copilot", ".copilot/installed-plugins/hopper/hopper"),
+    ("copilot", ".copilot/installed-plugins/_direct/hopper-copilot-v0.1.1-f539ac1a"),
+    ("copilot", ".copilot/installed-plugins/_direct/ramboz--hopper--hosts-copilot"),
+]
+
+
+def skill_command(text, args):
+    """The shell command the skill gives for `next`, with other arguments."""
+    line = next(x for x in text.splitlines() if " next --verbose" in x)
+    return line.split(" next --verbose")[0] + " " + args
+
+
+def run_skill_command(text, args, home, shell="sh"):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PYTHONPATH", "PLUGIN_ROOT", "CODEX_HOME", "COPILOT_HOME")}
+    return subprocess.run([shell, "-c", skill_command(text, args)], cwd=home,
+                          env={**env, "HOME": str(home)}, capture_output=True, text=True,
+                          timeout=60)
+
+
+@pytest.mark.parametrize("shell", ("sh", "bash", "zsh"))
+@pytest.mark.parametrize("host,where", INSTALLED)
+def test_skill_command_finds_the_installed_cli(src, tmp_path, host, where, shell):
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell} here")
+    pkg = build(src, tmp_path / "out") / PKG[host]
+    home = tmp_path / "a home"
+    shutil.copytree(pkg, home / where)
+    r = run_skill_command((pkg / SKILL[host]).read_text(), "claim --help", home, shell)
+    assert r.returncode == 0, r
+    assert "NNN-MM" in r.stdout
+
+
+def test_skill_command_takes_the_newest_codex_version(src, tmp_path):
+    pkg = build(src, tmp_path / "out") / PKG["codex"]
+    home = tmp_path / "home"
+    for version in ("0.9.0", "0.10.0"):
+        copy = home / ".codex/plugins/cache/hopper/hopper" / version
+        shutil.copytree(pkg, copy)
+        (copy / "bin" / "hopper").write_text(f"print({version!r})\n")
+    r = run_skill_command((pkg / SKILL["codex"]).read_text(), "", home)
+    assert r.stdout.strip() == "0.10.0", r
+
+
+# `python3 ""` runs the target repo's own __main__.py, or exits 1, which `claim` uses for
+# "someone holds it". With no hopper installed the command must exit 2 and run nothing.
+@pytest.mark.parametrize("folder_exists", (True, False))
+@pytest.mark.parametrize("host,root", [("codex", ".codex/plugins/cache"),
+                                       ("copilot", ".copilot/installed-plugins")])
+def test_skill_command_exits_2_when_nothing_is_installed(src, tmp_path, host, root,
+                                                         folder_exists):
+    text = (build(src, tmp_path / "out") / PKG[host] / SKILL[host]).read_text()
+    home = tmp_path / "home"
+    (home / root if folder_exists else home).mkdir(parents=True)
+    (home / "__main__.py").write_text("print('the target repo ran')\n")
+    r = run_skill_command(text, "claim 001-02", home)
+    assert r.returncode == 2 and r.stdout == "", r
+    assert "hopper-not-installed" in r.stderr, r
+
+
+def test_skill_command_follows_a_symlinked_plugin_folder(src, tmp_path):
+    pkg = build(src, tmp_path / "out") / PKG["copilot"]
+    home, real = tmp_path / "home", tmp_path / "elsewhere"
+    shutil.copytree(pkg, real / "hopper" / "hopper")
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "installed-plugins").symlink_to(real)
+    r = run_skill_command((pkg / SKILL["copilot"]).read_text(), "claim --help", home)
+    assert r.returncode == 0, r
+
+
+# `copilot --plugin-dir <folder>` (in the README) installs nothing, so the lookup cannot
+# see that copy: the skill says so right under its commands, not only in the wake recipe.
+def test_copilot_skill_covers_plugin_dir_next_to_its_commands(src, tmp_path):
+    text = (build(src, tmp_path / "out") / PKG["copilot"] / SKILL["copilot"]).read_text()
+    after_commands = text.split("```")[2]
+    assert "--plugin-dir" in after_commands.split("\n- ")[0], after_commands
+
+
+# The same host check: the README gave no zip steps for Copilot CLI, and the Codex recipe
+# did not say that a standalone automation runs hourly at most.
+def test_readme_gives_zip_steps_for_every_host():
+    text = (ROOT / "README.md").read_text()
+    assert not [h for h in HOSTS if f"extract `hopper-{h}-vX.Y.Z.zip`" not in " ".join(text.split())]
+
+
+def test_codex_recipe_states_the_shortest_interval():
+    wake = " ".join((ROOT / "skills/hopper/wake/codex.md").read_text().split())
+    assert "every hour" in wake and "weekly" in wake and "attached to a chat" in wake, wake

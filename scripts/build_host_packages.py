@@ -16,16 +16,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REGEN = "python3 scripts/build_host_packages.py"
 
+def installed_cli(root, depth):
+    """Run the CLI from wherever a host's install put it. Only Claude Code fills in a
+    plugin's path in skill text, and Copilot CLI names a direct install's folder itself.
+    `find`, not a glob: zsh stops at a pattern that matches nothing. With no install it
+    names a missing file, for exit 2: `python3 ""` would run the target repo's own
+    __main__.py, or exit 1, which `claim` uses for a slice someone holds."""
+    return (f'python3 "$(find -L "{root}" -maxdepth {depth} -path "*/bin/hopper"'
+            ' | sort -V | tail -n 1 | grep . || echo /hopper-not-installed)"')
+
+
 # host -> (package dir under hosts/, manifest path, skill dir, how the skill runs the CLI)
 HOSTS = {
     "claude": ("claude", ".claude-plugin/plugin.json", "skills/hopper",
                'python3 "${CLAUDE_PLUGIN_ROOT}/bin/hopper"'),
     "codex": ("codex/plugins/hopper", ".codex-plugin/plugin.json", "skills/hopper",
-              'python3 "${PLUGIN_ROOT}/bin/hopper"'),
+              installed_cli("${CODEX_HOME:-$HOME/.codex}/plugins/cache", 5)),
     "copilot": ("copilot", ".plugin/plugin.json", ".github/skills/hopper",
-                'python3 "$(ls -d "${COPILOT_HOME:-$HOME/.copilot}"/installed-plugins/*/hopper'
-                ' | head -n 1)/bin/hopper"'),
+                installed_cli("${COPILOT_HOME:-$HOME/.copilot}/installed-plugins", 4)),
 }
+
+# Said right under the skill's commands, where a host needs it.
+CLI_NOTE = {"copilot": """
+These commands run the installed hopper. If this skill came from a `--plugin-dir` folder, or
+more than one hopper is installed, run `python3 <plugin folder>/bin/hopper` instead, with the
+folder this skill was loaded from.
+"""}
 
 CLI_ENTRY = '''#!/usr/bin/env python3
 """hopper CLI entry for this plugin package."""
@@ -68,7 +84,8 @@ def build_package(src, pkg, host):
     write(pkg / "LICENSE", (src / "LICENSE").read_bytes())
     skill = (src / "skills/hopper/SKILL.md").read_text()
     wake = (src / f"skills/hopper/wake/{host}.md").read_text().strip()
-    write(pkg / skill_dir / "SKILL.md", skill.replace("{{WAKE}}", wake).replace("{{HOPPER}}", cli))
+    write(pkg / skill_dir / "SKILL.md", skill.replace("{{WAKE}}", wake).replace("{{HOPPER}}", cli)
+          .replace("{{CLI_NOTE}}\n", CLI_NOTE.get(host, "")))
     if host == "copilot":
         claude = json.loads((src / ".claude-plugin/plugin.json").read_text())
         data = dump({"name": claude["name"], "version": claude["version"],
