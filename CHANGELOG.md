@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/ramboz/hopper/compare/v0.1.1...v0.1.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **skill:** find the installed hopper CLI on Codex and Copilot CLI ([#11](https://github.com/ramboz/hopper/issues/11)) ([24deea0](https://github.com/ramboz/hopper/commit/24deea0cf5179e8fa9a1f9e84d1e62e59f6df1a1))
+
 ## [0.1.1](https://github.com/ramboz/hopper/compare/v0.1.0...v0.1.1) (2026-12-22)
 
 
