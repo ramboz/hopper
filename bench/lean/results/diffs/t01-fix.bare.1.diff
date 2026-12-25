@@ -1,0 +1,135 @@
+diff --git a/tally/cli.py b/tally/cli.py
+index 276529f..c22f60c 100644
+--- a/tally/cli.py
++++ b/tally/cli.py
+@@ -41,6 +41,10 @@ def build_parser() -> argparse.ArgumentParser:
+     add.add_argument("--currency", type=_checked(_currency), default="EUR")
+     add.add_argument("--note", default="")
+ 
++    fix = commands.add_parser("fix", help="correct the amount of a logged expense")
++    fix.add_argument("id", type=int)
++    fix.add_argument("amount", type=_checked(money.parse))
++
+     listing = commands.add_parser("list", help="show every expense")
+     listing.add_argument("--json", action="store_true")
+ 
+@@ -57,6 +61,12 @@ def _add(args, path: str) -> int:
+     return 0
+ 
+ 
++def _fix(args, path: str) -> int:
++    store.fix(path, args.id, args.amount)
++    print(f"fixed {args.id}")
++    return 0
++
++
+ def _list(args, path: str) -> int:
+     entries = store.load(path)
+     if args.json:
+@@ -79,7 +89,7 @@ def _report(args, path: str) -> int:
+     return 0
+ 
+ 
+-COMMANDS = {"add": _add, "list": _list, "report": _report}
++COMMANDS = {"add": _add, "fix": _fix, "list": _list, "report": _report}
+ 
+ 
+ def main(argv: Optional[List[str]] = None) -> int:
+diff --git a/tally/store.py b/tally/store.py
+index f9beca0..a7f9430 100644
+--- a/tally/store.py
++++ b/tally/store.py
+@@ -1,4 +1,7 @@
+-"""The log: one JSON object per line."""
++"""The log: one JSON object per line.
++
++A line is an expense, or a correction of an earlier one: {"fix": ID, "amount": CENTS} (ADR-0002).
++"""
+ 
+ import json
+ import os
+@@ -6,25 +9,29 @@ from typing import Dict, List
+ 
+ 
+ class StoreError(Exception):
+-    """The log cannot be read."""
++    """The log cannot be read, or lacks the expense asked for."""
+ 
+ 
+ def load(path: str) -> List[Dict]:
+-    """Every expense in the log, oldest first. A missing file is an empty log."""
++    """Every expense in the log, oldest first, corrected. A missing file is an empty log."""
+     try:
+         with open(path, encoding="utf-8") as handle:
+             lines = handle.read().split("\n")
+     except FileNotFoundError:
+         return []
+-    entries = []
++    entries: Dict[int, Dict] = {}
+     for number, line in enumerate(lines, 1):
+         if not line.strip():
+             continue
+         try:
+-            entries.append(json.loads(line))
++            record = json.loads(line)
+         except ValueError:
+             raise StoreError(f"{path}: line {number}: not valid JSON") from None
+-    return entries
++        if "fix" in record:
++            entries[record["fix"]]["amount"] = record["amount"]
++        else:
++            entries[record["id"]] = record
++    return list(entries.values())
+ 
+ 
+ def add(path: str, date: str, amount: int, currency: str, category: str, note: str) -> int:
+@@ -36,6 +43,13 @@ def add(path: str, date: str, amount: int, currency: str, category: str, note: s
+     return entry_id
+ 
+ 
++def fix(path: str, entry_id: int, amount: int) -> None:
++    """Append a correction of the amount of an expense that is in the log."""
++    if all(entry["id"] != entry_id for entry in load(path)):
++        raise StoreError(f"{path}: no expense with id {entry_id}")
++    _append(path, json.dumps({"fix": entry_id, "amount": amount}))
++
++
+ def _append(path: str, line: str) -> None:
+     lead = ""
+     if os.path.exists(path) and os.path.getsize(path):
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 713ba13..3df498d 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -37,3 +37,31 @@ def test_broken_log(tally):
+     done = tally("list")
+     assert done.returncode == 1
+     assert "line 1" in done.stderr
++
++
++def test_fix_appends_and_corrects(tally):
++    tally.ok("add", "90", "Food", "--date", "2026-01-05", "--note", "lunch")
++    tally.ok("add", "3", "Bus", "--date", "2026-01-06")
++    before = tally.log.read_bytes()
++    assert tally.ok("fix", "1", "9") == ["fixed 1"]
++    assert tally.ok("fix", "1", "-9.50") == ["fixed 1"]
++    assert tally.log.read_bytes().startswith(before)
++    assert tally.ok("list") == ["1 2026-01-05 -9.50 EUR Food lunch", "2 2026-01-06 3.00 EUR Bus"]
++    assert tally.ok("report") == ["EUR -6.50"]
++    assert tally.ok("add", "1", "Food", "--date", "2026-01-07") == ["added 3"]
++    expenses = json.loads(tally("list", "--json").stdout)["expenses"]
++    assert [(e["id"], e["amount"]) for e in expenses] == [(1, -950), (2, 300), (3, 100)]
++
++
++def test_failed_fix_changes_nothing(tally):
++    assert tally("fix", "1", "9").returncode == 1
++    assert not tally.log.exists()
++    tally.ok("add", "90", "Food", "--date", "2026-01-05")
++    before = tally.log.read_bytes()
++    done = tally("fix", "7", "9")
++    assert done.returncode == 1
++    assert done.stderr.startswith("tally: ") and done.stderr.endswith("id 7\n")
++    assert done.stderr.count("\n") == 1
++    for args in (("fix", "1", "1.234"), ("fix", "x", "9"), ("fix", "1")):
++        assert tally(*args).returncode == 2
++    assert tally.log.read_bytes() == before
