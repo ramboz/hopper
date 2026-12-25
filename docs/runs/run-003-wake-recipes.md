@@ -1,7 +1,8 @@
 # RUN-003: wake recipes on each host (slice 003-03, AC 4)
 
 AC 4 asks for a person on each host. The owner had Claude run the check instead and
-accepted that as the check (owner, 2026-12-23: "Yes it counts"): Claude Code from a cloud
+accepted that as the check (owner, 2026-12-23: "Yes it counts"; and on the Codex
+result: "I accept the desktop-app wake as the Codex evidence for AC 4"): Claude Code from a cloud
 container, Copilot CLI and Codex from a session on the owner's Mac.
 
 ## Results
@@ -47,14 +48,14 @@ launched, nothing was pushed, and every schedule was cancelled.
    Both skills now look the CLI up under the host's plugin folder. With no hopper
    installed, the command exits 2 and runs nothing.
 
-3. **v0.1.2, Codex (open, recipe text).**
+3. **v0.1.2, Codex (recipe text).**
    - codex-cli 0.174.0 cannot schedule ("I don't have a scheduling tool available
      here"); automations need the ChatGPT desktop app.
    - The desktop app's runs did not see `HOPPER_JIG` and `HOPPER_SERVO` from the shell.
      Setting them in the repo's `.codex/config.toml`, under
      `[shell_environment_policy] set`, made the wakes work.
 
-   The Codex recipe should say both.
+   The owner asked for both in the Codex recipe; done with this report's 003-03 commit.
 
 ## Known limits (from #11)
 

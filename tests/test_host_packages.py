@@ -252,7 +252,7 @@ def test_wake_prompt_goes_through_the_skill(src, tmp_path, host):
     hosts = build(src, tmp_path / "out")
     text = (hosts / PKG[host] / SKILL[host]).read_text()
     wake = text.split("## Waking hopper on a schedule", 1)[1]
-    blocks = wake.split("```")[1::2]
+    blocks = [b for b in wake.split("```")[1::2] if not b.startswith("toml")]
     assert blocks, wake
     for prompt in blocks:
         assert "hopper skill" in prompt, prompt
@@ -353,3 +353,17 @@ def test_readme_gives_zip_steps_for_every_host():
 def test_codex_recipe_states_the_shortest_interval():
     wake = " ".join((ROOT / "skills/hopper/wake/codex.md").read_text().split())
     assert "every hour" in wake and "weekly" in wake and "attached to a chat" in wake, wake
+
+
+# 003-03 AC 1, from the host check (RUN-003): codex-cli cannot schedule, and the desktop
+# app's runs see HOPPER_JIG/HOPPER_SERVO only when the repo's .codex/config.toml sets them.
+def test_codex_recipe_names_the_app_and_its_environment(src, tmp_path):
+    hosts = build(src, tmp_path / "out")
+    text = (hosts / PKG["codex"] / SKILL["codex"]).read_text()
+    wake = " ".join(text.split("## Waking hopper on a schedule", 1)[1].split())
+    for word in ("ChatGPT desktop app", ".codex/config.toml", "[shell_environment_policy]",
+                 "trusted"):
+        assert word in wake, word
+    for host in ("claude", "copilot"):
+        other = (hosts / PKG[host] / SKILL[host]).read_text()
+        assert ".codex/config.toml" not in other

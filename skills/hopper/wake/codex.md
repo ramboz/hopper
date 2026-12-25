@@ -1,12 +1,23 @@
-On Codex, use an **automation** (a scheduled Codex task).
+On Codex, use an **automation** (a scheduled Codex task). Automations need the ChatGPT
+desktop app: the Codex CLI has no scheduling tool.
 
 - **Interval:** a standalone automation runs every hour or more hours, or weekly. A shorter
   interval needs one attached to a chat: open a chat in the working folder and ask Codex to
   schedule the prompt below in that chat, every 30 minutes for example.
 - **Working folder:** a clone of the target repository; point the automation at it.
 - **Environment:** set `HOPPER_JIG` (the jig command, from `jig where`) and
-  `HOPPER_SERVO` (servo's `ready.py`) where the automation's runs see them. Add
-  `HOPPER_PASS_ENV` if the worker needs a token or proxy passed on.
+  `HOPPER_SERVO` (servo's `ready.py`) where the automation's runs see them. The desktop
+  app's runs do not get your shell's variables, so set them in the clone's
+  `.codex/config.toml`; Codex reads it only when the folder is trusted:
+
+  ```toml
+  [shell_environment_policy]
+  set = { HOPPER_JIG = "python3 /path/to/jig", HOPPER_SERVO = "/path/to/ready.py" }
+  ```
+
+  The paths are this machine's, so keep the file out of commits (for example in
+  `.git/info/exclude`). Add `HOPPER_PASS_ENV` there too if the worker needs a token or
+  proxy passed on.
 - **Prompt**, with its cap:
 
   ```
