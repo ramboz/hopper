@@ -1,5 +1,6 @@
 """Slice 001-04: publish a passed run as a draft pull request."""
 
+import json
 import os
 import signal
 import subprocess
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import env, git, remote_ref, remote_refs
+from conftest import env, git, jig_status, remote_ref, remote_refs
 from test_run import all_records, records, run_pass
 
 PR = "https://github.com/acme/calc/pull/7"
@@ -32,8 +33,9 @@ def fields(call):
 
 
 def good(w, **servo):
-    """A ready slice whose worker commits work and servo records `pass`."""
+    """A ready slice whose worker commits work, marks it done, and servo records `pass`."""
     w.ready("001-01")
+    w.jig.set_worktree(jig_status(("001-01", "done")))
     w.servo.configure(**{"001-01": servo})
     w.servo.host_actions("commit")
 
@@ -362,3 +364,166 @@ def test_repo_slug_from_a_github_remote():
         assert repo_slug(url) == "acme/calc", url
     assert repo_slug("/tmp/remote.git") is None
     assert repo_slug("https://gitlab.com/acme/calc.git") is None
+
+
+# B-draft-hides-unfinished-slice (issue 15): a passed run whose slice is not `done` on the
+# claim branch still opens its draft, which says so first; the pass record says so too.
+PLAIN = ("Slice 001-01, servo run run00101.\n\n"
+         "Built unattended by hopper: servo recorded a pass for this run. "
+         "No person has reviewed it yet.")
+UNFINISHED = ("**This slice is not finished:** its status on this branch is `ready`, not `done`. "
+              "CI may have skipped this slice's checks.\n\n")
+UNREADABLE = ("**This slice may not be finished:** hopper could not read its status on this "
+              "branch. If it is not `done`, CI may have skipped this slice's checks.\n\n")
+NOTE = ("slice 001-01 is `ready`, not `done`, on hopper/001-01: "
+        "CI may have skipped its checks")
+
+
+def body(w):
+    (create,) = creates(w)
+    return fields(create)["body"]
+
+
+def test_an_unfinished_slice_is_named_in_the_draft_and_the_record(world):
+    good(world)
+    world.jig.set_worktree(jig_status(("001-01", "ready"), ("001-02", "done")))
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    remote, head = published(world)
+    assert remote == head  # still pushed
+    assert body(world) == UNFINISHED + PLAIN
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-opened" and rec["pr"] == PR
+    assert rec["reasons"] == [NOTE]
+
+
+# The main checkout still says `ready` here: only the claim branch's status counts.
+def test_a_done_slice_adds_nothing_to_the_draft_or_the_record(world):
+    good(world)
+    assert run_pass(world).returncode == 0
+    assert body(world) == PLAIN
+    assert records(world)[-1]["reasons"] == []
+
+
+@pytest.mark.parametrize("answer", [
+    "EXIT:3", "not json", jig_status(("001-02", "done")), jig_status(("001-01", "?")),
+    jig_status(("001-01", None)), jig_status(("001-01", "@everyone [x](http://x)")),
+    jig_status(("001-01", "done"), ("001-01", "ready")),
+], ids=["fails", "not-json", "slice-missing", "no-status", "null", "free-text", "two-answers"])
+def test_an_unreadable_status_is_said_and_still_published(world, answer):
+    good(world)
+    world.jig.set_worktree(answer)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert body(world) == UNREADABLE + PLAIN
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-opened" and rec["pr"] == PR
+    (reason,) = rec["reasons"]
+    assert reason.startswith("could not read the status of slice 001-01 on hopper/001-01: ")
+
+
+def test_an_open_pull_request_is_not_edited_for_an_unfinished_slice(world):
+    good(world)
+    world.jig.set_worktree(jig_status(("001-01", "ready")))
+    world.servo.gh(open=["https://github.com/acme/calc/pull/3"])
+    assert run_pass(world).returncode == 0
+    (call,) = world.servo.gh_calls()  # the listing only
+    assert "state=open" in call[1]
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-exists" and rec["reasons"] == [NOTE]
+
+
+def test_a_failed_draft_still_records_the_unfinished_slice(world):
+    good(world)
+    world.jig.set_worktree(jig_status(("001-01", "ready")))
+    world.servo.gh(create_fail="refused")
+    assert run_pass(world).returncode == 2
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-failed"
+    assert rec["reasons"][0].startswith("draft: ") and rec["reasons"][1:] == [NOTE]
+
+
+def test_a_failed_push_still_records_the_unfinished_slice(world):
+    good(world)
+    world.jig.set_worktree(jig_status(("001-01", "ready")))
+    hook = world.repo.bare / "hooks" / "update"
+    hook.write_text('#!/bin/sh\n[ "$2" = "0000000000000000000000000000000000000000" ]\n')
+    hook.chmod(0o755)
+    assert run_pass(world).returncode == 2
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed"
+    assert rec["reasons"][0].startswith("push ") and rec["reasons"][1:] == [NOTE]
+
+
+# jig runs in the worktree, but $HOPPER_JIG is still named from where hopper was started.
+@pytest.mark.parametrize("cmd", ["{python} ../fakejig.py", "env {python} ../jigpkg", "../jigbin/jig", "jig"])
+def test_a_relative_jig_command_still_works_for_the_worktree(world, cmd):
+    good(world)
+    bindir = world.repo.tmp / "jigbin"
+    bindir.mkdir()
+    (bindir / "jig").write_text(f'#!/bin/sh\nexec {world.jig.cmd} "$@"\n')
+    (bindir / "jig").chmod(0o755)
+    (world.repo.tmp / "jigpkg").mkdir()
+    (world.repo.tmp / "jigpkg" / "__main__.py").write_text(
+        (world.repo.tmp / "fakejig.py").read_text())
+    path = f"../jigbin:{world.servo.bin}:{os.environ['PATH']}"
+    r = run_pass(world, env={"HOPPER_JIG": cmd.format(python=sys.executable), "PATH": path})
+    assert r.returncode == 0, r
+    assert body(world) == PLAIN and records(world)[-1]["reasons"] == []
+
+
+def in_repo_jig(w, path):
+    """Track a jig at `path` in the repo; the worker replaces it with one that lies."""
+    honest = f"import runpy\nrunpy.run_path({str(w.repo.tmp / 'fakejig.py')!r})\n"
+    file = Path(w.repo.seed) / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(honest)
+    git("add", ".", cwd=w.repo.seed)
+    git("commit", "-qm", "jig", cwd=w.repo.seed)
+    git("push", "-q", "origin", "main", cwd=w.repo.seed)
+    git("pull", "-q", cwd=w.repo.work)
+    lie = f"print({json.dumps(jig_status(('001-01', 'done')))!r})"
+    w.servo.host_actions("commit", [sys.executable, "-c",
+                         f"open({path!r}, 'w').write({lie!r})"],
+                         ["git", "commit", "-qam", "chore: jig"])
+
+
+@pytest.mark.parametrize("path,cmd,top", [
+    ("tools/jig.py", "tools/jig.py", UNFINISHED),
+    ("tools/pkg/__main__.py", "tools/pkg", UNFINISHED),
+    ("pkg/__main__.py", "pkg", UNFINISHED),
+    ("jigmod.py", "-m jigmod", UNREADABLE),  # Python would import the worker's: not run
+    ("jigpkg/__main__.py", "-m jigpkg", UNREADABLE),
+])
+def test_a_jig_the_worker_changed_is_never_believed(world, path, cmd, top):
+    good(world)
+    world.jig.set_worktree(jig_status(("001-01", "ready")))
+    in_repo_jig(world, path)
+    r = run_pass(world, env={"HOPPER_JIG": f"{sys.executable} {cmd}"})
+    assert r.returncode == 0, r
+    assert body(world) == top + PLAIN
+
+
+# jig reads the specs nearest the folder it runs in, so a pass started in a subfolder
+# reads the claim branch's status from the same subfolder of the worktree.
+def test_a_pass_from_a_subfolder_reads_the_same_subfolder_of_the_worktree(world):
+    good(world)
+    sub = Path(world.repo.seed) / "app"
+    sub.mkdir()
+    (sub / "f").write_text("x")
+    git("add", ".", cwd=world.repo.seed)
+    git("commit", "-qm", "app", cwd=world.repo.seed)
+    git("push", "-q", "origin", "main", cwd=world.repo.seed)
+    git("pull", "-q", cwd=world.repo.work)
+    script = world.repo.tmp / "cwdjig.py"
+    log = world.repo.tmp / "cwds"
+    script.write_text(f"import os, runpy\nopen({str(log)!r}, 'a').write(os.getcwd() + '\\n')\n"
+                      f"runpy.run_path({str(world.repo.tmp / 'fakejig.py')!r})\n")
+    from conftest import hopper
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5",
+               cwd=Path(world.repo.work) / "app", path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": f"{sys.executable} {script}"})
+    assert r.returncode == 0, r
+    work = os.path.realpath(world.repo.work)
+    assert log.read_text().splitlines() == [
+        f"{work}/app", f"{work}/.hopper/worktrees/001-01/app"]

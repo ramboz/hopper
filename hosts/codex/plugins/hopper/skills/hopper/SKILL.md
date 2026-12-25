@@ -38,6 +38,9 @@ python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path
   pull request through GitHub's REST API (`gh api`), using the login `gh` already has
   (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
   appends the pass's final line, with `publish` and `pr`.
+- If the slice's status on the claim branch is not `done`, or cannot be read, it still
+  publishes: the draft says so at the top, and so do the final line's `reasons`. CI may
+  have skipped that slice's checks, so do not read a green draft as finished work.
 - The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,
   locale, `TMPDIR`, `SSH_AUTH_SOCK` and the like) and where its host keeps its sign-in. To
   pass more, such as a token or a proxy setting, list the names, never the values, in

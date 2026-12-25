@@ -3,15 +3,17 @@
 Only a run that exited 0, that servo recorded as `pass`, whose worktree is clean, on the
 claim branch, with commits beyond the claim, and whose remote claim has not moved, is
 pushed (a normal push) and opened as one draft, through GitHub's REST API. hopper never marks it ready, approves,
-merges, or touches the default branch.
+merges, or touches the default branch. When the slice is not `done` on the claim branch,
+the draft and the pass record say so.
 """
 
 import json
 import re
 import subprocess
+from pathlib import Path
 
 from hopper import claim
-from hopper.next import NextError, env_command
+from hopper.next import NextError, env_command, jig_status
 
 DEFAULT_GH = "gh"
 
@@ -67,6 +69,40 @@ def wt_git(worktree, *args):
     return claim.git("-C", str(worktree), *args).strip()
 
 
+def slice_status(worktree, slice_id):
+    """The slice's status in the claim worktree, from jig, or a reason it can't be read."""
+    try:
+        # jig reads the specs nearest its folder: use the one this pass was started in.
+        folder = Path(worktree, claim.git("rev-parse", "--show-prefix").strip())
+        found = [status for sid, _, status in jig_status(folder if folder.is_dir() else worktree)
+                 if sid == slice_id]
+    except (claim.GitError, NextError, ValueError) as e:  # ValueError: undecodable output
+        return None, str(e)
+    if len(found) != 1:
+        return None, f"jig status --json lists it {len(found)} times"
+    # A worker wrote it, and it goes into the draft: one plain word, or it isn't a status.
+    if not isinstance(found[0], str) or not re.fullmatch(r"[a-z][a-z-]{0,30}", found[0]):
+        return None, f"jig status --json gives the status {str(found[0])[:60]!r}"
+    return found[0], None
+
+
+def unfinished(worktree, slice_id, branch):
+    """(text for the top of the draft's body, reasons for the pass record): both empty
+    when the slice is `done` on the claim branch. The body gets no error detail, which
+    could hold a local path."""
+    status, problem = slice_status(worktree, slice_id)
+    if status == "done":
+        return "", []
+    if status is None:
+        return ("**This slice may not be finished:** hopper could not read its status on this "
+                "branch. If it is not `done`, CI may have skipped this slice's checks.\n\n",
+                [f"could not read the status of slice {slice_id} on {branch}: {problem}"])
+    return (f"**This slice is not finished:** its status on this branch is `{status}`, not "
+            "`done`. CI may have skipped this slice's checks.\n\n",
+            [f"slice {slice_id} is `{status}`, not `done`, on {branch}: "
+             "CI may have skipped its checks"])
+
+
 def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code):
     """Returns (publish, pr, reasons, exit code) for the pass record (AC 10)."""
     if exit_code != 0:
@@ -94,22 +130,23 @@ def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code
         base = claim.default_branch(remote)
     except claim.GitError as e:  # servo passed it: a failure to publish, not a skip
         return "push-failed", None, [f"git: {e}"], 2
+    warning, note = unfinished(worktree, slice_id, branch)
     push = claim.run("-C", str(worktree), "push", "--porcelain", remote, f"{branch}:{ref}")
     if push.returncode != 0:
-        return "push-failed", None, [f"push {branch}: {claim.last_line(push)}"], 2
+        return "push-failed", None, [f"push {branch}: {claim.last_line(push)}", *note], 2
     # REST, not `gh pr` (GraphQL), which some hosts refuse (RUN-002 F1). The repository is
     # the one pushed to; with a remote gh can't parse, its placeholders resolve it.
     slug, _ = pulls_repo(remote)
     try:
         existing = open_prs(remote, branch, cwd=worktree)
         if existing:
-            return "draft-exists", existing[0], [], 0
-        body = (f"Slice {slice_id}, servo run {rid}.\n\n"
+            return "draft-exists", existing[0], note, 0
+        body = (f"{warning}Slice {slice_id}, servo run {rid}.\n\n"
                 "Built unattended by hopper: servo recorded a pass for this run. "
                 "No person has reviewed it yet.")
         out = gh("api", "-X", "POST", f"repos/{slug}/pulls", "-f", f"title={subject}",
                  "-f", f"head={branch}", "-f", f"base={base}", "-f", f"body={body}",
                  "-F", "draft=true", "--jq", ".html_url", cwd=worktree)
     except NextError as e:
-        return "draft-failed", None, [f"draft: {e}"], 2
-    return "draft-opened", (out.splitlines() or [None])[-1], [], 0
+        return "draft-failed", None, [f"draft: {e}", *note], 2
+    return "draft-opened", (out.splitlines() or [None])[-1], note, 0

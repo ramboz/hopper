@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -24,11 +25,33 @@ def env_command(name, default):
         raise NextError(f"cannot parse ${name} ({value!r}): {e}") from None
 
 
-def jig_status():
-    """Run `jig status --json` (the command comes from $HOPPER_JIG, default `jig`)."""
+def anchored(cmd, cwd):
+    """`cmd` with its program and any file or folder it names made absolute, so that in
+    `cwd` it runs the same jig, not a copy a worker may have changed there. Python looks
+    for a `-m` module in its folder first, so one found in `cwd` is refused."""
+    program = shutil.which(cmd[0])
+    out = [os.path.abspath(program) if program else cmd[0]]
+    for before, word in zip(cmd, cmd[1:]):
+        if before == "-m":
+            local = os.path.join(cwd, word.split(".")[0])
+            if os.path.exists(local) or os.path.exists(local + ".py"):
+                raise NextError(f"$HOPPER_JIG: `-m {word}` would run the claim branch's own copy; "
+                                "name jig by its path")
+        elif os.path.isfile(word) or os.path.isdir(word) and (
+                os.sep in word or os.path.isfile(os.path.join(word, "__main__.py"))):
+            word = os.path.abspath(word)
+        out.append(word)
+    return out
+
+
+def jig_status(cwd=None):
+    """Run `jig status --json` (the command comes from $HOPPER_JIG, default `jig`), in
+    `cwd` if given; the command itself is still found from the current folder."""
     cmd = env_command("HOPPER_JIG", DEFAULT_JIG)
+    if cwd is not None:
+        cmd = anchored(cmd, cwd)
     try:
-        r = subprocess.run([*cmd, "status", "--json"], capture_output=True, text=True)
+        r = subprocess.run([*cmd, "status", "--json"], cwd=cwd, capture_output=True, text=True)
     except OSError as e:
         raise NextError(f"jig not found ({cmd[0]}): {e.strerror or e}") from None
     if r.returncode != 0:

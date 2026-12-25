@@ -101,12 +101,17 @@ def jig_status(*slices):
 
 @pytest.fixture
 def jig(tmp_path):
-    """A fake jig: `status --json` prints what set() wrote; anything else exits 9."""
+    """A fake jig: `status --json` prints what set() wrote; anything else exits 9. In a
+    claim worktree it prints what set_worktree() wrote, if anything: the claim branch's
+    own slice files, which a worker may have changed."""
     out = tmp_path / "jig-out"
+    out_wt = tmp_path / "jig-out-worktree"
     script = tmp_path / "fakejig.py"
     script.write_text(
-        "import sys\n"
-        f"OUT = {str(out)!r}\n"
+        "import os, sys\n"
+        f"OUT, WT = {str(out)!r}, {str(out_wt)!r}\n"
+        "if '/.hopper/worktrees/' in os.getcwd() and os.path.exists(WT):\n"
+        "    OUT = WT\n"
         "if sys.argv[1:] != ['status', '--json']:\n"
         "    sys.exit(9)\n"
         "data = open(OUT).read()\n"
@@ -119,6 +124,9 @@ def jig(tmp_path):
 
         def set(self, data):
             out.write_text(data if isinstance(data, str) else json.dumps(data))
+
+        def set_worktree(self, data):
+            out_wt.write_text(data if isinstance(data, str) else json.dumps(data))
 
     return Jig()
 
