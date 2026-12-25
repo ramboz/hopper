@@ -14,4 +14,4 @@ Tests: `acceptance/test_007_01.py`.
 2. Less spent has a minus sign: `EUR 10.00 8.00 -20%`. No change is `+0%`.
 3. There is one line for each currency spent in either month, in alphabetical order.
 4. `--json` prints a `currencies` object with, for each currency, `before`, `after` and
-   `percent`, all numbers.
+   `percent`.

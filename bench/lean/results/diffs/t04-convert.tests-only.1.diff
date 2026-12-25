@@ -1,0 +1,200 @@
+diff --git a/tally/cli.py b/tally/cli.py
+index 276529f..c0289ba 100644
+--- a/tally/cli.py
++++ b/tally/cli.py
+@@ -7,7 +7,7 @@ import re
+ import sys
+ from typing import List, Optional
+ 
+-from . import dates, money, report, store
++from . import dates, money, rates, report, store
+ 
+ 
+ def _checked(parse):
+@@ -47,6 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
+     summary = commands.add_parser("report", help="show what was spent, per currency")
+     summary.add_argument("--month", type=_checked(_month), help="YYYY-MM")
+     summary.add_argument("--json", action="store_true")
++    summary.add_argument("--in", dest="target", type=_checked(_currency),
++                         help="one total in this currency, with --rates")
++    summary.add_argument("--rates", help="json file of rates into the --in currency")
+     return parser
+ 
+ 
+@@ -70,12 +73,20 @@ def _list(args, path: str) -> int:
+ 
+ 
+ def _report(args, path: str) -> int:
+-    totals = report.totals(report.in_month(store.load(path), args.month))
++    table = None if args.rates is None else rates.load(args.rates)
++    entries = report.in_month(store.load(path), args.month)
++    if table is None:
++        result = {"totals": report.totals(entries)}
++    else:
++        totals, uncounted = report.converted(entries, args.target, table)
++        result = {"totals": totals, "uncounted": uncounted}
+     if args.json:
+-        print(json.dumps({"v": 1, "totals": totals}))
++        print(json.dumps({"v": 1, **result}))
+         return 0
+-    for currency, cents in totals.items():
++    for currency, cents in result["totals"].items():
+         print(f"{currency} {money.show(cents)}")
++    for currency, cents in result.get("uncounted", {}).items():
++        print(f"uncounted {money.show(cents)} {currency}")
+     return 0
+ 
+ 
+@@ -83,9 +94,12 @@ COMMANDS = {"add": _add, "list": _list, "report": _report}
+ 
+ 
+ def main(argv: Optional[List[str]] = None) -> int:
+-    args = build_parser().parse_args(argv)
++    parser = build_parser()
++    args = parser.parse_args(argv)
++    if args.command == "report" and (args.target is None) != (args.rates is None):
++        parser.error("--in and --rates go together")
+     try:
+         return COMMANDS[args.command](args, os.environ.get("TALLY_FILE", "tally.jsonl"))
+-    except store.StoreError as exc:
++    except (store.StoreError, rates.RatesError) as exc:
+         print(f"tally: {exc}", file=sys.stderr)
+         return 1
+diff --git a/tally/rates.py b/tally/rates.py
+new file mode 100644
+index 0000000..8b944c5
+--- /dev/null
++++ b/tally/rates.py
+@@ -0,0 +1,32 @@
++"""Exchange rates, read from a file the user supplies."""
++
++import json
++import re
++from fractions import Fraction
++from typing import Dict
++
++_RATE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
++
++
++class RatesError(Exception):
++    """The rates file cannot be used."""
++
++
++def load(path: str) -> Dict[str, Fraction]:
++    """{"USD": "0.9"} -> {"USD": Fraction(9, 10)}: what one unit is worth in the target."""
++    try:
++        with open(path, encoding="utf-8") as handle:
++            data = json.load(handle, parse_float=str)
++    except OSError as exc:
++        raise RatesError(f"{path}: {exc.strerror}") from None
++    except ValueError:
++        raise RatesError(f"{path}: not valid JSON") from None
++    if not isinstance(data, dict):
++        raise RatesError(f"{path}: not an object of currency to rate")
++    result = {}
++    for currency, value in data.items():
++        text = str(value)
++        if not _RATE.match(text) or not Fraction(text):
++            raise RatesError(f"{path}: not a positive rate for {currency!r}: {value!r}")
++        result[currency] = Fraction(text)
++    return result
+diff --git a/tally/report.py b/tally/report.py
+index c400040..1c9ddee 100644
+--- a/tally/report.py
++++ b/tally/report.py
+@@ -1,6 +1,7 @@
+ """Totals over the log."""
+ 
+-from typing import Dict, List, Optional
++from fractions import Fraction
++from typing import Dict, List, Optional, Tuple
+ 
+ from . import dates
+ 
+@@ -18,3 +19,22 @@ def totals(entries: List[Dict]) -> Dict[str, int]:
+     for entry in entries:
+         result[entry["currency"]] = result.get(entry["currency"], 0) + entry["amount"]
+     return dict(sorted(result.items()))
++
++
++def converted(entries: List[Dict], target: str,
++              rates: Dict[str, Fraction]) -> Tuple[Dict[str, int], Dict[str, int]]:
++    """(total in the target currency, cents per currency that has no rate).
++
++    The sum is exact and rounded once, halves to even. There is no total if nothing counted.
++    """
++    total = Fraction(0)
++    counted = False
++    uncounted = []
++    for entry in entries:
++        rate = 1 if entry["currency"] == target else rates.get(entry["currency"])
++        if rate is None:
++            uncounted.append(entry)
++        else:
++            total += entry["amount"] * rate
++            counted = True
++    return ({target: round(total)} if counted else {}), totals(uncounted)
+diff --git a/tests/test_report_in.py b/tests/test_report_in.py
+new file mode 100644
+index 0000000..e234dac
+--- /dev/null
++++ b/tests/test_report_in.py
+@@ -0,0 +1,58 @@
++import json
++
++import pytest
++
++
++def _rates(tally, text):
++    path = tally.folder / "rates.json"
++    path.write_text(text, encoding="utf-8")
++    return path
++
++
++def _add(tally, amount, currency):
++    tally.ok("add", amount, "Food", "--date", "2026-01-05", "--currency", currency)
++
++
++@pytest.mark.parametrize("amount, shown", [("0.01", "0.00"), ("0.03", "0.02")])
++def test_halves_go_to_even(tally, amount, shown):
++    _add(tally, amount, "USD")
++    rates = _rates(tally, '{"USD": "0.5"}')
++    assert tally.ok("report", "--in", "EUR", "--rates", rates) == [f"EUR {shown}"]
++
++
++def test_rounds_once_at_the_end(tally):
++    for _ in range(3):
++        _add(tally, "0.01", "USD")
++    rates = _rates(tally, '{"USD": 0.4}')
++    assert tally.ok("report", "--in", "EUR", "--rates", rates) == ["EUR 0.01"]
++
++
++def test_missing_rate_is_listed(tally):
++    _add(tally, "10", "EUR")
++    _add(tally, "12", "USD")
++    rates = _rates(tally, "{}")
++    args = ("report", "--in", "EUR", "--rates", rates)
++    assert tally.ok(*args) == ["EUR 10.00", "uncounted 12.00 USD"]
++    assert json.loads(tally(*args, "--json").stdout) == {
++        "v": 1, "totals": {"EUR": 1000}, "uncounted": {"USD": 1200}}
++
++
++def test_nothing_counted_has_no_total(tally):
++    _add(tally, "12", "USD")
++    rates = _rates(tally, "{}")
++    assert tally.ok("report", "--in", "EUR", "--rates", rates) == ["uncounted 12.00 USD"]
++
++
++@pytest.mark.parametrize("text", [
++    "x", "[]", '{"USD": 0}', '{"USD": -1}', '{"USD": "abc"}', '{"USD": true}',
++    '{"USD": null}', '{"USD": NaN}', '{"USD": 1e999999999}'])
++def test_bad_rates(tally, text):
++    done = tally("report", "--in", "EUR", "--rates", _rates(tally, text))
++    assert done.returncode == 1
++    assert done.stdout == ""
++    assert done.stderr.startswith("tally: ")
++    assert len(done.stderr.splitlines()) == 1
++
++
++def test_bad_target_currency(tally):
++    assert tally("report", "--in", "eur", "--rates", _rates(tally, "{}")).returncode == 2

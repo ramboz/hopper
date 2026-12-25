@@ -40,4 +40,11 @@ def test_d_0033_json_contract(tally):
     _add(tally, "12.50", "2026-02")
     data = json.loads(tally("compare", "2026-01", "2026-02", "--json").stdout)
     assert data["v"] == 1
+    assert {1000, 1250} <= set(data["currencies"]["EUR"].values())
+
+
+def test_b_json_names(tally):
+    _add(tally, "10", "2026-01")
+    _add(tally, "12.50", "2026-02")
+    data = json.loads(tally("compare", "2026-01", "2026-02", "--json").stdout)
     assert (data["currencies"]["EUR"]["before"], data["currencies"]["EUR"]["after"]) == (1000, 1250)

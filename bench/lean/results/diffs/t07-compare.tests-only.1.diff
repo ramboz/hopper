@@ -1,0 +1,115 @@
+diff --git a/tally/cli.py b/tally/cli.py
+index 276529f..a16d50f 100644
+--- a/tally/cli.py
++++ b/tally/cli.py
+@@ -47,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
+     summary = commands.add_parser("report", help="show what was spent, per currency")
+     summary.add_argument("--month", type=_checked(_month), help="YYYY-MM")
+     summary.add_argument("--json", action="store_true")
++
++    comparison = commands.add_parser("compare", help="compare what was spent in two months")
++    comparison.add_argument("first", type=_checked(_month), help="YYYY-MM")
++    comparison.add_argument("second", type=_checked(_month), help="YYYY-MM")
++    comparison.add_argument("--json", action="store_true")
+     return parser
+ 
+ 
+@@ -79,7 +84,18 @@ def _report(args, path: str) -> int:
+     return 0
+ 
+ 
+-COMMANDS = {"add": _add, "list": _list, "report": _report}
++def _compare(args, path: str) -> int:
++    currencies = report.compare(store.load(path), args.first, args.second)
++    if args.json:
++        print(json.dumps({"v": 1, "currencies": currencies}))
++        return 0
++    for currency, row in currencies.items():
++        percent = "unknown" if row["percent"] is None else f"{row['percent']:+d}%"
++        print(f"{currency} {money.show(row['first'])} {money.show(row['second'])} {percent}")
++    return 0
++
++
++COMMANDS = {"add": _add, "list": _list, "report": _report, "compare": _compare}
+ 
+ 
+ def main(argv: Optional[List[str]] = None) -> int:
+diff --git a/tally/report.py b/tally/report.py
+index c400040..a5c8cc7 100644
+--- a/tally/report.py
++++ b/tally/report.py
+@@ -1,5 +1,6 @@
+ """Totals over the log."""
+ 
++from fractions import Fraction
+ from typing import Dict, List, Optional
+ 
+ from . import dates
+@@ -18,3 +19,21 @@ def totals(entries: List[Dict]) -> Dict[str, int]:
+     for entry in entries:
+         result[entry["currency"]] = result.get(entry["currency"], 0) + entry["amount"]
+     return dict(sorted(result.items()))
++
++
++def percent_change(before: int, after: int) -> Optional[int]:
++    """Change in whole percent, halves to even. None if there is nothing to compare with."""
++    if before == 0:
++        return None
++    return round(Fraction((after - before) * 100, abs(before)))
++
++
++def compare(entries: List[Dict], first: str, second: str) -> Dict[str, Dict]:
++    """Cents per currency in two months, for every currency spent in either."""
++    before = totals(in_month(entries, first))
++    after = totals(in_month(entries, second))
++    result: Dict[str, Dict] = {}
++    for currency in sorted({*before, *after}):
++        old, new = before.get(currency, 0), after.get(currency, 0)
++        result[currency] = {"first": old, "second": new, "percent": percent_change(old, new)}
++    return result
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 713ba13..5ec358e 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -1,5 +1,7 @@
+ import json
+ 
++import pytest
++
+ 
+ def test_add_then_list(tally):
+     assert tally.ok("add", "12.5", "Food", "--date", "2026-01-05", "--note", "lunch") == ["added 1"]
+@@ -37,3 +39,33 @@ def test_broken_log(tally):
+     done = tally("list")
+     assert done.returncode == 1
+     assert "line 1" in done.stderr
++
++
++def _spend(tally, amount, month):
++    tally.ok("add", amount, "Food", "--date", f"{month}-05")
++
++
++def test_compare_with_nothing_before_is_unknown(tally):
++    _spend(tally, "5", "2026-02")
++    assert tally.ok("compare", "2026-01", "2026-02") == ["EUR 0.00 5.00 unknown"]
++    assert json.loads(tally("compare", "2026-01", "2026-02", "--json").stdout) == {
++        "v": 1, "currencies": {"EUR": {"first": 0, "second": 500, "percent": None}}}
++
++
++@pytest.mark.parametrize("after, percent", [
++    ("201", "+0%"), ("203", "+2%"), ("199", "+0%"), ("197", "-2%")])
++def test_compare_rounds_halves_to_even(tally, after, percent):
++    _spend(tally, "200", "2026-01")
++    _spend(tally, after, "2026-02")
++    assert tally.ok("compare", "2026-01", "2026-02") == [f"EUR 200.00 {after}.00 {percent}"]
++
++
++def test_compare_with_a_negative_month(tally):
++    _spend(tally, "-10", "2026-01")
++    _spend(tally, "5", "2026-02")
++    assert tally.ok("compare", "2026-01", "2026-02") == ["EUR -10.00 5.00 +150%"]
++
++
++def test_compare_empty_log_and_bad_month(tally):
++    assert tally.ok("compare", "2026-01", "2026-02") == []
++    assert tally("compare", "2026-01", "2026-13").returncode == 2

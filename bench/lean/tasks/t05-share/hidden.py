@@ -24,7 +24,13 @@ def test_d_0033_json_contract(tally):
     tally.ok("add", "10", "Food", "--date", "2026-01-05")
     data = json.loads(tally("share", "1", "ana", "bo", "cy", "--json").stdout)
     assert data["v"] == 1
-    assert [share["amount"] for share in data["shares"]] == [334, 333, 333]
+    assert [334 in share.values() or 333 in share.values() for share in data["shares"]] == [True] * 3
+
+
+def test_b_json_names(tally):
+    tally.ok("add", "10", "Food", "--date", "2026-01-05")
+    data = json.loads(tally("share", "1", "ana", "bo", "--json").stdout)
+    assert [share["amount"] for share in data["shares"]] == [500, 500]
 
 
 def test_d_0019_error_line(tally):

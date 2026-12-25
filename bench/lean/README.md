@@ -58,6 +58,10 @@ Trial runs don't count. The first one, with twelve short decisions, was too easy
 all of them at once. The number of decisions was raised for that reason, and the reviewer was
 told that a blocker needs an input that can happen, before the first counted run.
 
+The second trial, with 60 decisions, found two faults of ours: a slice that contradicted a decision
+(every arm noticed and said so; it is corrected), and hidden tests that counted a JSON name only the
+slice gives as a broken decision (now counted as behaviour).
+
 With 30 runs per arm, a gap of two or three runs may be chance. Counts are reported as they are,
 per task, and a run that breaks is reported and not dropped.
 

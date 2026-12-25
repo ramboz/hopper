@@ -33,4 +33,10 @@ def test_d_0049_first_spelling_is_shown(tally):
 def test_d_0033_json_in_cents(tally):
     _mixed(tally)
     data = json.loads(tally("report", "--by-category", "--json").stdout)
+    assert any(400 in group.values() for group in data["categories"])
+
+
+def test_b_json_names(tally):
+    _mixed(tally)
+    data = json.loads(tally("report", "--by-category", "--json").stdout)
     assert {"currency": "EUR", "category": "Bus", "amount": 400} in data["categories"]
