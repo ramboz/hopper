@@ -76,6 +76,15 @@ Counts are reported as they are, per slice, and one that breaks is reported and 
 - Two faults of ours were corrected: a slice that contradicted a decision by mistake, and hidden
   tests that counted a JSON name only the slice gives as a broken decision.
 
+## Corrections during the first pass
+
+- `today` ran with servo's default limit of 25 seconds for its local gate. After seven slices the
+  gate took longer, and servo refused the other four. A real setup of ours has 120 seconds, so the
+  whole chain was run again with that. The first one is kept as `today-25s` and not counted.
+- `lean` had fixed the refund bug before its slice came up, and the check took "no code changed"
+  for a failure. The check is corrected; that slice counts as accepted, by hand, as its tests pass
+  and nothing was left to do.
+
 ## What this can't show
 
 - Large codebases, several workers at once, or real owners' minutes.

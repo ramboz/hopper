@@ -70,8 +70,8 @@ class Purse:
 class Chain:
     """One copy of the project, in which one arm builds every slice."""
 
-    def __init__(self, arm: str, rep: int, purse: Purse):
-        self.arm, self.rep, self.purse, self.task = arm, rep, purse, ""
+    def __init__(self, arm: str, rep: int, purse: Purse, diffs: Path):
+        self.arm, self.rep, self.purse, self.task, self.diffs = arm, rep, purse, "", diffs
         self.long, self.long_cost = None, 0.0  # the plain arms work in one long session
         self.top = Path(tempfile.mkdtemp(prefix="w"))
         self.repo, self.home = self.top / "tally", self.top / "home"
@@ -142,6 +142,8 @@ class Chain:
         text, count = re.subn(r"THRESHOLD:-[\d.]+", "THRESHOLD:-1.0", oracle.read_text())
         assert count
         oracle.write_text(text)
+        install = self.repo / ".servo/install.json"  # the default, 25 s, is too short after a few slices
+        install.write_text(json.dumps({**json.loads(install.read_text()), "gate_timeout_seconds": 120}, indent=2) + "\n")
         settings = self.repo / ".claude/settings.json"
         settings.write_text(re.sub(r'("timeout": )\d+', r"\g<1>600", settings.read_text()))
 
@@ -278,14 +280,13 @@ class Chain:
         prompt, before_review = goal, None
         for round_ in range(1, CONFIG["rounds"] + 1):
             self.session(prompt, "build")
-            if not self.sh("git", "diff", "--name-only", "main...HEAD", "--", "tally").stdout.strip():
+            found = self.check()
+            if found and not self.sh("git", "diff", "--name-only", "main...HEAD", "--", "tally").stdout.strip():
                 found = ["No code was changed."]
                 if "decisions/" in self.sh("git", "diff", "--name-only", "main...HEAD").stdout or round_ == 2:
                     break  # stopped with a proposal, or for the second time: this goes to the owner
                 if re.search(r"adr-\d{4}|decision", self.calls[-1]["said"], re.I):
                     break  # stopped and named a decision: the same
-            else:
-                found = self.check()
             if self.arm == "lean" and not found:
                 if before_review is None:  # what the index alone gives
                     before_review = grade.grade(self.task, self.repo / "tally")
@@ -317,7 +318,7 @@ class Chain:
                                                             ("A", "docs/decisions"), ("AMDR", "tally"))]
             row.update(owner_files_changed=changed[0], proposed=changed[1], built=bool(changed[2]))
             row["done"] = self.arm != "tests-only" and "status: done" in (self.repo / self.slice).read_text()
-            out = HERE / "results/diffs"
+            out = self.diffs
             out.mkdir(parents=True, exist_ok=True)
             (out / f"{self.rep}.{self.arm}.{task}.diff").write_text(
                 self.sh("git", "diff", "main...HEAD", "--", ".", ":!.servo").stdout)
@@ -373,7 +374,7 @@ def main() -> int:
                   f"total ${purse.spent:.2f} {row.get('error', '')[:300]}", flush=True)
 
     with ThreadPoolExecutor(len(ARMS)) as pool:
-        for chain in [pool.submit(Chain(arm, n, purse).walk, tasks, write) for arm, n in todo]:
+        for chain in [pool.submit(Chain(arm, n, purse, out.with_name(f"diffs-{out.stem}")).walk, tasks, write) for arm, n in todo]:
             chain.result()
     print(f"spent ${purse.spent:.2f}")
     return 0
