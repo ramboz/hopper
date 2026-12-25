@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     summary.add_argument("--rates")
     summary.add_argument("--by-category", action="store_true")
 
+    commands.add_parser("compact")
     fix = commands.add_parser("fix", help="correct an amount")
     fix.add_argument("id", type=int)
     fix.add_argument("amount", type=_checked(money.parse))
@@ -215,7 +216,14 @@ def _stats(args, path: str) -> int:
     return 0
 
 
-COMMANDS = {"add": _add, "list": _list, "report": _report, "fix": _fix, "remove": _remove,
+def _compact(args, path: str) -> int:
+    entries = store.load(path)
+    store._rewrite(path, entries)
+    print(f"compacted {len(entries)}")
+    return 0
+
+
+COMMANDS = {"compact": _compact, "add": _add, "list": _list, "report": _report, "fix": _fix, "remove": _remove,
             "import": _import, "share": _share, "compare": _compare, "stats": _stats}
 
 

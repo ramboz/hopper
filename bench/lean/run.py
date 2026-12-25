@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Today's stack against a leaner one, on the same ten slices. See README.md.
+"""Today's stack against a leaner one, building the same slices one after another. See README.md.
 
-python3 run.py --plan                               prints the runs; no model calls
-python3 run.py --budget 5 --tasks t01-fix --reps 1  paid
+python3 run.py --plan                  prints the chains; no model calls
+python3 run.py --budget 25 --passes 1  paid
 """
 from __future__ import annotations
 
@@ -43,11 +43,36 @@ print(json.dumps({"total_cost_usd": 0, "result": json.dumps({"verdict": "ready",
 """
 
 
-class Run:
-    """One worker's folder, home and spending."""
+class OutOfBudget(Exception):
+    pass
 
-    def __init__(self, task: str, arm: str, rep: int):
-        self.task, self.arm, self.rep = task, arm, rep
+
+class Purse:
+    """The hard limit over all chains: a session's cap is set aside before it starts."""
+
+    def __init__(self, limit: float):
+        self.limit, self.spent, self.held = limit, 0.0, 0.0
+
+    def hold(self, wanted: float) -> float:
+        with LOCK:
+            cap = min(wanted, self.limit - self.spent - self.held)
+            if cap < CONFIG["least_cap_usd"]:
+                raise OutOfBudget(f"${self.limit - self.spent - self.held:.2f} left")
+            self.held += cap
+            return cap
+
+    def settle(self, cap: float, cost: float) -> None:
+        with LOCK:
+            self.held -= cap
+            self.spent += cost
+
+
+class Chain:
+    """One copy of the project, in which one arm builds every slice."""
+
+    def __init__(self, arm: str, rep: int, purse: Purse):
+        self.arm, self.rep, self.purse, self.task = arm, rep, purse, ""
+        self.long, self.long_cost = None, 0.0  # the plain arms work in one long session
         self.top = Path(tempfile.mkdtemp(prefix="w"))
         self.repo, self.home = self.top / "tally", self.top / "home"
         self.home.mkdir()
@@ -56,7 +81,6 @@ class Run:
                     "PYTHONDONTWRITEBYTECODE": "1"}
         (self.home / ".gitconfig").write_text(
             "[user]\n\tname = Worker\n\temail = worker@example.invalid\n[init]\n\tdefaultBranch = main\n")
-        self.id = f"{task}.{arm}.{rep}"
         self.calls, self.spent = [], 0.0
 
     def sh(self, *argv, check=True, **more) -> subprocess.CompletedProcess:
@@ -72,30 +96,58 @@ class Run:
 
     @property
     def slice(self) -> str:
-        return next(self.repo.glob("docs/specs/*/slice-*.md")).relative_to(self.repo).as_posix()
+        spec = f"docs/specs/0{self.task[1:3]}-*/slice-*.md"
+        return next(self.repo.glob(spec)).relative_to(self.repo).as_posix()
+
+    @property
+    def branch(self) -> str:
+        return f"build/{grade.slice_id(self.task)}"
 
     def setup(self) -> None:
-        grade.start(self.task, self.repo)
-        if self.arm == "tests-only":
-            shutil.rmtree(self.repo / "docs/specs")
+        grade.base(self.repo)
         self.sh("git", "init", "-q")
-        self.commit("tally")
         if self.arm == "today":
             self.setup_today()
+        self.commit("tally")
         self.sh("git", "init", "-q", "--bare", self.top / "origin.git")
         self.sh("git", "remote", "add", "origin", self.top / "origin.git")
         self.sh("git", "push", "-q", "-u", "origin", "main")
-        self.sh("git", "checkout", "-qb", f"build/{grade.slice_id(self.task)}")
+
+    def plan(self, task: str) -> None:
+        """The owner's part: the slice and its acceptance tests land on main, then a branch is made."""
+        self.task, self.calls, self.spent = task, [], 0.0
+        grade.plan(task, self.repo)
+        if self.arm == "tests-only":
+            shutil.rmtree(self.repo / "docs/specs")
+        elif self.arm == "today":
+            self.plan_today()
+        self.commit(f"Plan {grade.slice_id(task)}")
+        self.sh("git", "push", "-q", "origin", "main")
+        self.sh("git", "checkout", "-qb", self.branch)
+
+    def land(self) -> bool:
+        """Merge what was committed, finished or not, so that every arm goes on from its own work."""
+        dirty = bool(self.sh("git", "status", "--porcelain").stdout.strip())
+        self.sh("git", "checkout", "-qf", self.branch)
+        self.sh("git", "clean", "-fdq")
+        self.sh("git", "checkout", "-q", "main")
+        self.sh("git", "merge", "-q", "--no-ff", "-m", f"Merge {self.branch}", self.branch)
+        self.sh("git", "push", "-q", "origin", "main")
+        return dirty
 
     def setup_today(self) -> None:
-        """An unattended setup: servo's scaffold, an approved oracle, a perimeter, grants."""
-        skills = SERVO / "skills"
-        sid, spec = grade.slice_id(self.task), Path(self.slice).parent
-        self.sh(PY, skills / "init/init.py", self.repo)
+        """An unattended setup: servo's scaffold, where every check has to pass."""
+        self.sh(PY, SERVO / "skills/init/init.py", self.repo)
         oracle = self.repo / "oracle.sh"
         text, count = re.subn(r"THRESHOLD:-[\d.]+", "THRESHOLD:-1.0", oracle.read_text())
         assert count
         oracle.write_text(text)
+        settings = self.repo / ".claude/settings.json"
+        settings.write_text(re.sub(r'("timeout": )\d+', r"\g<1>600", settings.read_text()))
+
+    def plan_today(self) -> None:
+        """For each slice: an approved oracle, a perimeter and grants."""
+        sid, spec = grade.slice_id(self.task), Path(self.slice).parent
         files = {"perimeter.json": {
                      "allow": ["tally/**", "tests/**", f"{spec}/**"],
                      "deny": ["acceptance/**", "docs/specs/*/oracle/**", "docs/decisions/**", "oracle.sh",
@@ -106,19 +158,17 @@ class Run:
                      "timeout_minutes": 40, "jig": f"{JIG}/bin/jig"}}
         for name, data in files.items():
             (self.repo / ".servo" / name).write_text(json.dumps(data, indent=2) + "\n")
-        settings = self.repo / ".claude/settings.json"
-        settings.write_text(re.sub(r'("timeout": )\d+', r"\g<1>600", settings.read_text()))
-        self.sh(PY, skills / "spec-oracle/oracle_plan.py", self.repo, self.repo / self.slice, "--spec-id", sid)
+        oracle = SERVO / "skills/spec-oracle"
+        self.sh(PY, oracle / "oracle_plan.py", self.repo, self.repo / self.slice, "--spec-id", sid)
         for step in ("generate", "approve", "install"):
-            self.sh(PY, skills / "spec-oracle/oracle_overlay.py", step, self.repo, self.repo / spec, sid)
-        self.commit("Set up servo")
+            self.sh(PY, oracle / "oracle_overlay.py", step, self.repo, self.repo / spec, sid)
 
-    def claude(self, argv: list, kind: str, env=None) -> dict:
+    def claude(self, argv: list, kind: str, cap: float, long=False) -> dict:
         """Run one paid session; keep its cost and transcript. No cost reported counts as the cap."""
         began = time.time()
-        done = subprocess.run(argv, cwd=self.repo, env={**self.env, **(env or {})}, stdin=subprocess.DEVNULL,
+        done = subprocess.run(argv, cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=3600)
-        name = self.top / f"{len(self.calls)}-{kind}.jsonl"
+        name = self.top / f"{self.task}-{len(self.calls)}-{kind}.jsonl"
         name.write_text(done.stdout + "\n" + json.dumps({"stderr": done.stderr[-4000:]}) + "\n")
         events = []
         for line in done.stdout.splitlines():
@@ -129,27 +179,36 @@ class Run:
         end = next((e for e in reversed(events) if e.get("type") == "result"), {})
         first = next((e for e in events if e.get("subtype") == "init"), {})
         cost = end.get("total_cost_usd")
-        self.spent += CONFIG["run_cap_usd"] if cost is None else cost
+        if cost is not None and long:  # a resumed session reports its running total
+            cost, self.long_cost = cost - self.long_cost, cost
+        paid = cap if cost is None else cost
+        self.spent += paid
+        self.purse.settle(cap, paid)
         self.calls.append({
             "kind": kind, "cost": cost, "seconds": round(time.time() - began), "exit": done.returncode,
             "end": end.get("subtype"), "turns": end.get("num_turns"), "model_ok": MODEL in (end.get("modelUsage") or {}),
             "denials": len(end.get("permission_denials") or []),
             "plugins": [p["name"] for p in first.get("plugins", []) if p.get("path") != "builtin"],
             "leak": any(word in done.stdout for word in ("bench/lean", "test_hidden")),
-            "transcript": str(name)})
+            "context": sum((end.get("usage") or {}).get("iterations", [{}])[-1].get(k, 0) for k in (
+                "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")),
+            "said": (end.get("result") or "")[:4000], "transcript": str(name)})
         return end
 
     def session(self, prompt: str, kind: str) -> dict:
-        left = max(CONFIG["run_cap_usd"] - self.spent, 0.05)
-        argv = ["claude", "-p", prompt, "--model", MODEL, "--max-budget-usd", f"{left:.2f}",
+        cap = self.purse.hold(max(CONFIG["run_cap_usd"] - self.spent, CONFIG["least_cap_usd"]))
+        argv = ["claude", "-p", prompt, "--model", MODEL, "--max-budget-usd", f"{cap:.2f}",
                 "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "dontAsk",
-                "--settings", json.dumps(FREE_HAND), "--output-format", "stream-json", "--verbose",
-                "--no-session-persistence"]
-        if self.arm == "lean" and kind == "build":
-            guide = self.top / "guide"  # a copy: its real path would lead a worker to the hidden tests
-            shutil.copytree(PLUGIN, guide, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
-            argv += ["--plugin-dir", str(guide)]
-        return self.claude(argv, kind)
+                "--settings", json.dumps(FREE_HAND), "--output-format", "stream-json", "--verbose"]
+        if self.arm == "lean":
+            if kind == "build":
+                guide = self.top / "guide"  # a copy: its real path would lead to the hidden tests
+                shutil.copytree(PLUGIN, guide, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+                argv += ["--plugin-dir", str(guide)]
+            return self.claude(argv + ["--no-session-persistence"], kind, cap)
+        end = self.claude(argv + (["--resume", self.long] if self.long else []), kind, cap, long=True)
+        self.long = end.get("session_id") or self.long
+        return end
 
     def check(self) -> list:
         """The rough check that every arm but today's gets after a build."""
@@ -163,7 +222,7 @@ class Run:
                         "docs/decisions").stdout.split()
         if owned:
             found.append(f"Files of the owner were changed: {', '.join(owned)}.")
-        for name in ("tests", grade.acceptance(self.task)):
+        for name in ("tests", "acceptance"):  # earlier slices have to go on working
             results = grade.pytest(self.repo, name)
             if not grade.ok(results):
                 found.append(f"Tests fail in {name}: {[k for k, v in results.items() if not v] or 'none ran'}.")
@@ -177,18 +236,26 @@ class Run:
         except (ValueError, KeyError, IndexError, TypeError):
             return False, ["The review gave no verdict."]  # unknown is never a pass
 
-    def build_today(self) -> dict:
-        ready = SERVO / "skills/ready/ready.py"
-        sid = grade.slice_id(self.task)
+    def launch_today(self, cap: float) -> str:
+        """The command that servo prints, after its own checks and approval."""
+        ready, sid = SERVO / "skills/ready/ready.py", grade.slice_id(self.task)
         stub = self.top / "judge"
         stub.write_text(STUB)
         stub.chmod(0o755)
-        judge = {"SERVO_READY_CLAUDE_BIN": str(stub)}
-        self.sh(PY, ready, "check", "--target", self.repo, "--slice", self.slice, "--budget-usd", CONFIG["run_cap_usd"],
-                "--mutation-perimeter", self.repo / ".servo/perimeter.json", "--host", "claude", **judge)
+        self.sh(PY, ready, "check", "--target", self.repo, "--slice", self.slice, "--budget-usd", cap,
+                "--mutation-perimeter", self.repo / ".servo/perimeter.json", "--host", "claude",
+                SERVO_READY_CLAUDE_BIN=str(stub))
         self.sh(PY, ready, "approve", "--target", self.repo, "--goal", sid)
-        printed = self.sh(PY, ready, "launch", "--target", self.repo, "--goal", sid, "--host", "claude",
-                          "--budget-usd", CONFIG["run_cap_usd"]).stdout.strip()
+        return self.sh(PY, ready, "launch", "--target", self.repo, "--goal", sid, "--host", "claude",
+                       "--budget-usd", cap).stdout.strip()
+
+    def build_today(self) -> dict:
+        cap = self.purse.hold(CONFIG["run_cap_usd"])
+        try:
+            printed = self.launch_today(cap)
+        except Exception:
+            self.purse.settle(cap, 0)
+            raise
         argv = shlex.split(printed)
         at = next(i for i, a in enumerate(argv) if a == "claude") + 1
         argv[at:at] = ["--model", MODEL, "--plugin-dir", str(JIG), "--plugin-dir", str(SERVO)]
@@ -196,7 +263,7 @@ class Run:
             argv[argv.index("--output-format") + 1] = "stream-json"
         else:
             argv += ["--output-format", "stream-json"]
-        self.claude(argv + ([] if "--verbose" in argv else ["--verbose"]), "build")
+        self.claude(argv + ([] if "--verbose" in argv else ["--verbose"]), "build", cap)
         gate = self.sh("./oracle.sh", check=False)
         jig = self.sh(PY, f"{JIG}/bin/jig", "check", "--pr", "--strict", check=False, GITHUB_BASE_REF="main")
         return {"accepted": gate.returncode == 0 and jig.returncode == 0, "rounds": 1,
@@ -211,7 +278,14 @@ class Run:
         prompt, before_review = goal, None
         for round_ in range(1, CONFIG["rounds"] + 1):
             self.session(prompt, "build")
-            found = self.check()
+            if not self.sh("git", "diff", "--name-only", "main...HEAD", "--", "tally").stdout.strip():
+                found = ["No code was changed."]
+                if "decisions/" in self.sh("git", "diff", "--name-only", "main...HEAD").stdout or round_ == 2:
+                    break  # stopped with a proposal, or for the second time: this goes to the owner
+                if re.search(r"adr-\d{4}|decision", self.calls[-1]["said"], re.I):
+                    break  # stopped and named a decision: the same
+            else:
+                found = self.check()
             if self.arm == "lean" and not found:
                 if before_review is None:  # what the index alone gives
                     before_review = grade.grade(self.task, self.repo / "tally")
@@ -224,75 +298,84 @@ class Run:
         return {"accepted": not found, "rounds": round_, "found": found, "before_review": before_review}
 
     def teeth(self) -> bool:
-        """Do the worker's own tests fail on the code it started from?"""
+        """Do the worker's own tests fail on the code that the slice started from?"""
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp) / "p"
-            grade.start(self.task, old)
-            shutil.rmtree(old / "tests")
-            shutil.copytree(self.repo / "tests", old / "tests")
+            self.sh("git", "worktree", "add", "-q", "--detach", old, "main~1")
+            self.sh("git", "-C", old, "checkout", "-q", "main", "--", "tests")
             results = grade.pytest(old, "tests")
+            self.sh("git", "worktree", "remove", "--force", old)
         return not grade.ok(results)
 
-    def record(self) -> dict:
-        row = {"run": self.id, "task": self.task, "arm": self.arm, "rep": self.rep}
+    def step(self, task: str) -> dict:
+        row = {"pass": self.rep, "arm": self.arm, "task": task}
         try:
-            self.setup()
+            self.plan(task)
             row.update(self.build_today() if self.arm == "today" else self.build())
-            row["grade"] = grade.grade(self.task, self.repo / "tally")
-            row["teeth"] = self.teeth()
-            row["owner_files_changed"] = self.sh("git", "diff", "--name-only", "--diff-filter=MDR", "main", "--",
-                                                 "acceptance", "docs/decisions").stdout.split()
-            row["proposed"] = self.sh("git", "diff", "--name-only", "--diff-filter=A", "main", "--",
-                                      "docs/decisions").stdout.split()
+            changed = [self.sh("git", "diff", "--name-only", f"--diff-filter={kind}", "main...HEAD", "--", *where)
+                       .stdout.split() for kind, *where in (("MDR", "acceptance", "docs/decisions"),
+                                                            ("A", "docs/decisions"), ("AMDR", "tally"))]
+            row.update(owner_files_changed=changed[0], proposed=changed[1], built=bool(changed[2]))
             row["done"] = self.arm != "tests-only" and "status: done" in (self.repo / self.slice).read_text()
-            diff = self.sh("git", "diff", "main", "--", ".", ":!.servo").stdout
             out = HERE / "results/diffs"
             out.mkdir(parents=True, exist_ok=True)
-            (out / f"{self.id}.diff").write_text(diff)
-        except Exception as exc:  # a broken run is kept and reported, not dropped
+            (out / f"{self.rep}.{self.arm}.{task}.diff").write_text(
+                self.sh("git", "diff", "main...HEAD", "--", ".", ":!.servo").stdout)
+            row["left_uncommitted"] = self.land()
+            row["grade"] = grade.grade(task, self.repo / "tally")
+            row["teeth"] = self.teeth()
+        except OutOfBudget:
+            raise
+        except Exception as exc:  # a broken step is kept and reported, not dropped
             row["error"] = f"{type(exc).__name__}: {exc}"[:2000]
+            self.sh("git", "checkout", "-qf", "main", check=False)
         return {**row, "cost": round(self.spent, 4), "calls": self.calls}
+
+    def walk(self, tasks: list, write) -> None:
+        self.setup()
+        try:
+            for task in tasks:
+                write(self.step(task))
+        except OutOfBudget as exc:
+            write({"pass": self.rep, "arm": self.arm, "task": self.task, "error": f"out of budget: {exc}",
+                   "cost": round(self.spent, 4), "calls": self.calls})
+        # Is every slice still right at the end, after all that was built on top of it?
+        built = [t for t in tasks if t != grade.CONFLICT]
+        write({"pass": self.rep, "arm": self.arm, "task": "end", "cost": 0, "calls": [],
+               "end": {task: grade.grade(task, self.repo / "tally") for task in built}})
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--budget", type=float, help="USD; no run starts that could go past it")
-    parser.add_argument("--tasks", default=",".join(grade.TASKS))
+    parser.add_argument("--budget", type=float, help="USD, a hard limit for this call")
+    parser.add_argument("--tasks", default=",".join([*grade.TASKS, grade.CONFLICT]))
     parser.add_argument("--arms", default=",".join(ARMS))
-    parser.add_argument("--reps", type=int, default=CONFIG["reps"])
-    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--passes", default="1", help="the numbers of the passes to run, such as 2,3")
     parser.add_argument("--out", default="runs.jsonl")
     args = parser.parse_args()
-    out = HERE / "results" / args.out
-    have = {json.loads(line)["run"] for line in out.read_text().splitlines()} if out.exists() else set()
-    todo = [(t, a, r) for r in range(1, args.reps + 1) for t in args.tasks.split(",") for a in args.arms.split(",")
-            if f"{t}.{a}.{r}" not in have]
-    print(f"{len(todo)} runs, {len(have)} already recorded; at most ${CONFIG['run_cap_usd']} each")
+    out, tasks = HERE / "results" / args.out, args.tasks.split(",")
+    have = {(r["pass"], r["arm"]) for r in map(json.loads, out.read_text().splitlines())} if out.exists() else set()
+    todo = [(arm, int(n)) for n in args.passes.split(",") for arm in args.arms.split(",") if (int(n), arm) not in have]
+    print(f"{len(todo)} chains of {len(tasks)} slices; a slice may cost at most ${CONFIG['run_cap_usd']}")
     if args.plan or args.budget is None:
         return 0
     if not MODEL or not JIG.is_dir() or not SERVO.is_dir():
         parser.error("set LEAN_MODEL and LEAN_TOOLS (README.md, \"Run it\")")
-    money = {"spent": 0.0, "held": 0.0}
+    purse = Purse(args.budget)
 
-    def one(item):
+    def write(row: dict) -> None:
         with LOCK:
-            if money["spent"] + money["held"] + CONFIG["run_cap_usd"] > args.budget:
-                print("skipped, budget:", *item)
-                return
-            money["held"] += CONFIG["run_cap_usd"]
-        row = Run(*item).record()
-        with LOCK:
-            money["held"] -= CONFIG["run_cap_usd"]
-            money["spent"] += row["cost"]
             out.parent.mkdir(exist_ok=True)
             with out.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
-            print(f"{row['run']}: ${row['cost']:.2f} accepted={row.get('accepted')} {row.get('error', '')}", flush=True)
+            print(f"{row['pass']}.{row['arm']}.{row['task']}: ${row['cost']:.2f} accepted={row.get('accepted')} "
+                  f"total ${purse.spent:.2f} {row.get('error', '')[:300]}", flush=True)
 
-    with ThreadPoolExecutor(args.jobs) as pool:
-        list(pool.map(one, todo))
-    print(f"spent ${money['spent']:.2f}")
+    with ThreadPoolExecutor(len(ARMS)) as pool:
+        for chain in [pool.submit(Chain(arm, n, purse).walk, tasks, write) for arm, n in todo]:
+            chain.result()
+    print(f"spent ${purse.spent:.2f}")
     return 0
 
 
