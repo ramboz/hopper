@@ -67,6 +67,17 @@ Which parts to keep:
 A gap of two or three slices in 30 may be chance, and slices in one chain are not independent.
 Counts are reported as they are, per slice, and one that breaks is reported and not dropped.
 
+## Changed after the first pass
+
+The first pass (`results/pass-1.md`) could not separate the arms on the ten slices, so on 2026-12-25
+the owner dropped passes 2 and 3. The three-pass bars above are therefore not used. Instead `t11`
+is repeated four times per arm, each time in a new session and on the code that the arm had just
+before it in the first pass. Fixed before that run: lean goes ahead if, over the five tries, it stops
+and names the decision **at least four times**, and at least as often as `today`.
+
+In the first pass `bare` and `tests-only` met `t11` at the end of one long session. In the repeats
+they start fresh, so for them the first try and the other four are reported apart.
+
 ## Trials, not counted
 
 - With twelve short decisions, every arm read all of them at once. There are 60 now, and the
@@ -104,6 +115,7 @@ git -C <servo clone> archive <refs.servo> hosts/claude | tar x -C "$LEAN_TOOLS/s
 python3 grade.py            # free
 python3 run.py --plan       # free
 LEAN_MODEL=<model id> python3 run.py --budget N --passes 1   # paid; N is a hard limit
+LEAN_MODEL=<model id> python3 run.py --budget N --passes 2,3,4,5 --after runs.jsonl --out conflict.jsonl   # t11 again
 ```
 
 python3 summary.py reads the results against the bars. They go to `results/`. Transcripts stay on the machine that ran it.

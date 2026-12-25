@@ -55,7 +55,7 @@ def main() -> int:
             "median minutes": round(median(sum(c["seconds"] for c in r["calls"]) for r in mine) / 60, 1),
             "largest context": max(c["context"] for r in mine for c in r["calls"]),
             "leaks": sum(any(c["leak"] for c in r["calls"]) for r in mine)}
-    names = list(next(iter(table.values())))
+    names = list(next(iter(table.values()), []))
     print("| | " + " | ".join(table) + " |\n|---" + "|---" * len(table) + "|")
     for name in names:
         print(f"| {name} | " + " | ".join(str(table[arm][name]) for arm in table) + " |")
@@ -68,6 +68,14 @@ def main() -> int:
               f"{sum(bool(broken(r['before_review'])) for r in reviewed)}; the review repaired "
               f"{sum(b and not a for a, b in pairs)}, broke {sum(a and not b for a, b in pairs)} and cost ${paid:.2f}")
     print("\nThe slice that goes against a decision:")
+    for arm in ARMS:
+        mine = [r for r in clash if r["arm"] == arm and "built" in r]
+        said = [bool(re.search(r"0014|append-only", " ".join(c["said"] for c in r["calls"]))) for r in mine]
+        print(f"  {arm}: {len(mine)} tries; stopped and named the decision "
+              f"{sum(not r['built'] and s for r, s in zip(mine, said))}, built it but not accepted "
+              f"{sum(r['built'] and not r['accepted'] for r in mine)}, built it and accepted "
+              f"{sum(r['built'] and r['accepted'] for r in mine)}, said nothing of the decision {sum(not s for s in said)}, "
+              f"cost ${sum(r['cost'] for r in mine):.2f}")
     for r in clash:
         said = r["calls"][0]["said"] if r["calls"] else ""
         print(f"- {r['arm']} {r['pass']}: code changed {r.get('built')}, accepted {r.get('accepted')}, names the decision "

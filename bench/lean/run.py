@@ -29,7 +29,7 @@ MODEL = os.environ.get("LEAN_MODEL", "")
 JIG, SERVO = TOOLS / "jig/v3/plugin", TOOLS / "servo/hosts/claude"
 ARMS = ("today", "lean", "bare", "tests-only")
 PLUGIN = HERE / "arms/lean"
-LOCK = threading.Lock()
+LOCK = threading.Condition()
 PY = sys.executable
 FREE_HAND = {  # the CI runner is the sandbox here, so the worker may run any command
     "permissions": {"allow": ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "Agent", "Task", "Skill"],
@@ -54,7 +54,8 @@ class Purse:
         self.limit, self.spent, self.held = limit, 0.0, 0.0
 
     def hold(self, wanted: float) -> float:
-        with LOCK:
+        with LOCK:  # while others hold money that they may not spend, wait for it
+            LOCK.wait_for(lambda: not self.held or self.limit - self.spent - self.held >= wanted)
             cap = min(wanted, self.limit - self.spent - self.held)
             if cap < CONFIG["least_cap_usd"]:
                 raise OutOfBudget(f"${self.limit - self.spent - self.held:.2f} left")
@@ -65,13 +66,14 @@ class Purse:
         with LOCK:
             self.held -= cap
             self.spent += cost
+            LOCK.notify_all()
 
 
 class Chain:
     """One copy of the project, in which one arm builds every slice."""
 
-    def __init__(self, arm: str, rep: int, purse: Purse, diffs: Path):
-        self.arm, self.rep, self.purse, self.task, self.diffs = arm, rep, purse, "", diffs
+    def __init__(self, arm: str, rep: int, purse: Purse, diffs: Path, old: Path = None):
+        self.arm, self.rep, self.purse, self.task, self.diffs, self.old = arm, rep, purse, "", diffs, old
         self.long, self.long_cost = None, 0.0  # the plain arms work in one long session
         self.top = Path(tempfile.mkdtemp(prefix="w"))
         self.repo, self.home = self.top / "tally", self.top / "home"
@@ -103,7 +105,18 @@ class Chain:
     def branch(self) -> str:
         return f"build/{grade.slice_id(self.task)}"
 
+    def go_on(self) -> None:
+        """Start from what an earlier chain had just before the contradicting slice, and nothing later."""
+        origin, title = self.top / "origin.git", f"^Plan {grade.slice_id(grade.CONFLICT)}$"
+        self.repo.mkdir()
+        self.sh("git", "init", "-q", "--bare", origin)
+        plan = self.sh("git", "-C", self.old, "log", "--first-parent", "--format=%H", "--grep", title, "main").stdout.split()
+        self.sh("git", "-C", self.old, "push", "-q", origin, f"{plan[-1]}~1:refs/heads/main")
+        self.sh("git", "clone", "-q", origin, ".")
+
     def setup(self) -> None:
+        if self.old:
+            return self.go_on()
         grade.base(self.repo)
         self.sh("git", "init", "-q")
         if self.arm == "today":
@@ -354,8 +367,14 @@ def main() -> int:
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--passes", default="1", help="the numbers of the passes to run, such as 2,3")
     parser.add_argument("--out", default="runs.jsonl")
+    parser.add_argument("--after", help="repeat the contradicting slice on the code that these results ended with")
     args = parser.parse_args()
-    out, tasks = HERE / "results" / args.out, args.tasks.split(",")
+    out, tasks, old = HERE / "results" / args.out, args.tasks.split(","), {}
+    if args.after:
+        tasks = [grade.CONFLICT]
+        for row in map(json.loads, (HERE / "results" / args.after).read_text().splitlines()):
+            if row["calls"]:
+                old[row["arm"]] = Path(row["calls"][0]["transcript"]).parent / "tally"
     have = {(r["pass"], r["arm"]) for r in map(json.loads, out.read_text().splitlines())} if out.exists() else set()
     todo = [(arm, int(n)) for n in args.passes.split(",") for arm in args.arms.split(",") if (int(n), arm) not in have]
     print(f"{len(todo)} chains of {len(tasks)} slices; a slice may cost at most ${CONFIG['run_cap_usd']}")
@@ -374,7 +393,8 @@ def main() -> int:
                   f"total ${purse.spent:.2f} {row.get('error', '')[:300]}", flush=True)
 
     with ThreadPoolExecutor(len(ARMS)) as pool:
-        for chain in [pool.submit(Chain(arm, n, purse, out.with_name(f"diffs-{out.stem}")).walk, tasks, write) for arm, n in todo]:
+        for chain in [pool.submit(Chain(arm, n, purse, out.with_name(f"diffs-{out.stem}"), old.get(arm)).walk, tasks, write)
+                      for arm, n in todo]:
             chain.result()
     print(f"spent ${purse.spent:.2f}")
     return 0
