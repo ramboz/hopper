@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 003-03: Wake recipes, checked on each host
