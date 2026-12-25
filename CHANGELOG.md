@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.3](https://github.com/ramboz/hopper/compare/v0.1.2...v0.1.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **publish:** say in the draft when the slice was left unfinished ([84bf0c4](https://github.com/ramboz/hopper/commit/84bf0c412ac7b90ccc4a24b3725153c105af766e))
+
+
+### Documentation
+
+* **runs:** draft the 003-03 host check report ([6d4a5f1](https://github.com/ramboz/hopper/commit/6d4a5f11ca6600b7149ed00e91613029635b4af3))
+* **runs:** record the Copilot CLI and Codex wakes for 003-03 ([3be6912](https://github.com/ramboz/hopper/commit/3be691278d5697681a38f164f71e68199804b79a))
+* **skill:** say a passed-on token must be set in Codex's config too ([bd2d07a](https://github.com/ramboz/hopper/commit/bd2d07a744a54406ee30ba909f23c1cd323cc658))
+* **skill:** say Codex schedules from the desktop app, with env in config.toml ([243856b](https://github.com/ramboz/hopper/commit/243856b21919a7e733513a4f59b73a47cfb819ad))
+* **specs:** mark 003-03 done on the owner's acceptance ([0e2f72d](https://github.com/ramboz/hopper/commit/0e2f72df8d30f6b40fe597c1bd2bb225971f3a5d))
+
 ## [0.1.2](https://github.com/ramboz/hopper/compare/v0.1.1...v0.1.2) (2026-12-23)
 
 
