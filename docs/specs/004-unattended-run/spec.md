@@ -1,0 +1,75 @@
+---
+status: ready
+---
+
+# Spec 004: from a merged plan to reviewed drafts, with nobody present
+
+## Why
+
+Today's `hopper run --once` starts what servo v1 prints and trusts what servo v1 recorded. Both go
+([ADR-0004](../../decisions/)). hopper now starts the worker itself, behind walls, and hands its work to the check and the review on
+GitHub. The way of a slice and the safety rules are in
+[the plan](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/plan.md); this spec makes them testable.
+
+## What a project has
+
+`servo.json` and its workflow (servo spec 055), and `hopper.json` at the root. hopper reads both from the remote's default branch, never
+from the working copy:
+
+```json
+{
+  "model": "<full model name>",
+  "max_usd": 2.0,
+  "max_usd_per_day": 10.0,
+  "minutes": 30,
+  "hosts": [],
+  "setup": "python3 -m venv .venv && .venv/bin/pip install -q pytest",
+  "merge": "owner"
+}
+```
+
+- `max_usd` caps one try of a worker. `max_usd_per_day` caps everything that hopper starts on this computer for this project in one day,
+  the reviews included.
+- `hosts` are those the worker may reach. `setup` is optional: hopper runs it on the default branch's code before the worker starts, as
+  the worker has no network to install anything.
+- `merge` is `owner` (the default) or `auto`.
+
+A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until those are `done` on the default branch.
+
+## Words used here
+
+- **main:** the default branch of the remote, whatever its name.
+- **Try:** one worker on one slice. A slice gets at most two.
+- **Take over:** fetch the worker's commits out of its clone.
+
+## Slices
+
+| # | Slice | Depends on |
+|---|---|---|
+| 01 | [The next slice, and what it may cost](slice-01-choose.md) | — |
+| 02 | [One try, from the claim to the draft](slice-02-one-try.md) | 01, servo 055-03 |
+| 03 | [The check, the review and the second try](slice-03-checked.md) | 02, servo 055-04 |
+| 04 | [All of them, and what is going on](slice-04-all-and-status.md) | 03 |
+
+## Size
+
+At most 700 lines of Python in `hopper/`, held by a test. The modules that served servo v1 (`run`, `publish`, `versions`, `claims`,
+`release`, `next`) go, with their tests and commands.
+
+## Not in scope
+
+- Codex and Copilot as workers, GitHub Actions as the place to run, a GitHub account for the worker, merging by risk: later.
+- Several workers at the same time in one hopper. Two hoppers on one project are safe, and that is all.
+- Waking up by itself: the host's scheduler starts `hopper run --all`.
+
+## Risks
+
+- **The day's limit is per computer.** The log is local, so two computers have a limit each.
+- **The cost is what Claude Code reports.** A run that reports none counts as its whole cap.
+- **The reasons that a second worker gets come from a job that ran the first worker's code.** They are text for a worker behind the same
+  walls, and nothing else reads them.
+
+## What the owner decided
+
+2026-12-25: the plan is approved, and the coordinator marks specs `ready` within it ("I don't want to have to approve every step until we
+have a usable e2e demo working that I can test on my projects."). This spec was marked `ready` under that line.
