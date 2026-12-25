@@ -252,7 +252,7 @@ def test_wake_prompt_goes_through_the_skill(src, tmp_path, host):
     hosts = build(src, tmp_path / "out")
     text = (hosts / PKG[host] / SKILL[host]).read_text()
     wake = text.split("## Waking hopper on a schedule", 1)[1]
-    blocks = [b for b in wake.split("```")[1::2] if not b.startswith("toml")]
+    blocks = [b for b in wake.split("```")[1::2] if "[shell_environment_policy]" not in b]
     assert blocks, wake
     for prompt in blocks:
         assert "hopper skill" in prompt, prompt
@@ -364,6 +364,9 @@ def test_codex_recipe_names_the_app_and_its_environment(src, tmp_path):
     for word in ("ChatGPT desktop app", ".codex/config.toml", "[shell_environment_policy]",
                  "trusted"):
         assert word in wake, word
+    (config,) = [b for b in text.split("```")[1::2] if "[shell_environment_policy]" in b]
+    setting = config.split("set =", 1)[1]
+    assert "HOPPER_JIG" in setting and "HOPPER_SERVO" in setting, config
     for host in ("claude", "copilot"):
         other = (hosts / PKG[host] / SKILL[host]).read_text()
         assert ".codex/config.toml" not in other

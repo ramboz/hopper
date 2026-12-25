@@ -74,8 +74,9 @@ desktop app: the Codex CLI has no scheduling tool.
   ```
 
   The paths are this machine's, so keep the file out of commits (for example in
-  `.git/info/exclude`). Add `HOPPER_PASS_ENV` there too if the worker needs a token or
-  proxy passed on.
+  `.git/info/exclude`). If the worker needs a token or proxy passed on, `HOPPER_PASS_ENV`
+  only names the variables: their values must be set there too, which puts a secret in
+  that file, so keep it out of commits and readable only by you.
 - **Prompt**, with its cap:
 
   ```
