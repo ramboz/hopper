@@ -84,6 +84,22 @@ def settings(text, branch="main"):
     return found
 
 
+def review_rules(text):
+    """From servo.json: what a review may cost at most, and who may ask for one."""
+    cap, owners = 0, []
+    with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it
+        rules = json.loads(text)
+        cap = 2 * rules["review"]["max_usd"]  # it asks a second time if it gets no verdict
+        owners = [x.lower() for x in rules["owners"]]
+    return cap, owners
+
+
+def check_limit(wanted, review_cap, branch="main"):
+    if max(wanted["max_usd"], review_cap) > wanted["max_usd_per_day"]:
+        raise Stop(f"hopper.json on {branch}: `max_usd_per_day` has to be at least `max_usd`, and at least twice the `max_usd` "
+                   "of a review in servo.json, as servo may ask twice")
+
+
 class Project:
     def __init__(self):
         common = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
@@ -125,10 +141,7 @@ class Project:
         servo = texts.pop("servo.json")
         if '"hopper/' not in servo:
             raise Stop(f"servo.json on {self.branch}: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
-        self.review_cap, self.owners = 0, []
-        with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it
-            self.review_cap = 2 * json.loads(servo)["review"]["max_usd"]  # it asks a second time if it gets no verdict
-            self.owners = [x.lower() for x in json.loads(servo)["owners"]]
+        self.review_cap, self.owners = review_rules(servo)
         self.slices = [read_slice(path, text) for path, text in texts.items()]
         self.done = {s.id for s in self.slices if "done" in s.status.split()}
 

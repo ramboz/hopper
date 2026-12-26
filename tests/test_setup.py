@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import GIT, HOPPER, ROOT, SERVO, git
+from conftest import GIT, HOPPER, REVIEW, ROOT, SERVO, git
 
 from hopper import project
 
@@ -28,8 +28,11 @@ reasons = [] if rules.get("checks") else ["FAILED    servo.json is not valid"]
 if not reasons and "--static" not in args:
     name = "acceptance/test_999_01.sh"
     command = rules["run_tests"].replace("{files}", name).replace("{report}", "/dev/null")
-    if subprocess.run(command, shell=True, cwd=folder).returncode:
+    if subprocess.run(command, shell=True, cwd=folder, stdout=2).returncode:
         reasons = [f"FAILED    {name} (slice 999-01): 1 of 1 tests failed: a"]
+    for key, command in rules["checks"].items():
+        if (done := subprocess.run(command, shell=True, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)).returncode:
+            reasons += [f"FAILED    check {key}: {done.stdout}"]
 print(json.dumps({"reasons": reasons}))
 print(*reasons, file=sys.stderr)
 sys.exit(1 if reasons else 3 if "--static" in args else 0)
@@ -103,7 +106,7 @@ def test_it_says_what_it_is_doing_and_how_long_each_part_took(prove):
 
 def test_a_command_that_never_ends_is_told_from_one_that_never_ran(prove):
     code, said = prove(servo={"checks": {"unit": 'test -z "$BEHIND_WALLS" || kill -9 $PPID'}})
-    assert code == 1 and "it did not end" in said and "10 minutes" in said and "it did not run" not in said, said
+    assert code == 1 and "No check may look" not in said and "it did not end" in said and "10 minutes" in said and "it did not run" not in said, said
 
 
 @pytest.mark.parametrize("more, reason", [
@@ -112,6 +115,12 @@ def test_a_command_that_never_ends_is_told_from_one_that_never_ran(prove):
     ({"servo": {"workers": []}}, "servo.json names `hopper/**`"),
     ({"servo": {"run_tests": "true {files} {report}"}}, "servo refuses a slice whose acceptance test fails"),
     ({"servo": {"run_tests": "false {files} {report}"}}, "servo passes a finished slice"),
+    ({"servo": {"checks": {"unit": "for test in acceptance/*; do sh $test || exit 1; done"}}}, "No check may look into acceptance/"),
+    ({"hopper": {"max_usd_per_day": 1.5}}, "`max_usd_per_day` has to be at least `max_usd`"),
+    ({"servo": {"review": {**REVIEW, "max_usd": 6}}}, "`max_usd_per_day` has to be at least `max_usd`"),
+    ({"servo": {"owners": ["the login that `gh api user --jq .login` prints"], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
+    ({"servo": {"owners": ["bob", "your-login"], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
+    ({"servo": {"owners": [], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
     ({"hopper": {"setup": "echo no such package >&2; false"}}, "no such package"),
     ({"hopper": {"setup": "mkdir lib && touch lib/x"}}, "?? lib/"),
     ({"servo": {"checks": {"port": "test -z \"$BEHIND_WALLS\" || { echo no port here; false; }"}}}, "| no port here"),

@@ -13,7 +13,7 @@ from time import sleep
 
 from hopper import walls, worker
 from hopper.log import Log, NotStarted, Stop, is_amount, locked
-from hopper.project import CLAIMS, GitHub, Project, last_line, run
+from hopper.project import CLAIMS, GitHub, Project, check_limit, last_line, run
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
@@ -79,10 +79,8 @@ class Hopper:
 
     def prepare(self):
         """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
-        project, limit = self.project, self.project.settings["max_usd_per_day"]
-        if max(project.settings["max_usd"], project.review_cap) > limit:
-            raise Stop(f"hopper.json on {project.branch}: `max_usd_per_day` has to be at least `max_usd`, and at least twice the `max_usd` "
-                       "of a review in servo.json, as servo may ask twice")
+        project = self.project
+        check_limit(project.settings, project.review_cap, project.branch)
         self.plugin = worker.find_plugin()
         if wrong := judge(project, project.main)[2]:
             raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")

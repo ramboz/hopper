@@ -8,12 +8,14 @@ walls that hopper puts around a worker. It costs nothing: a stand-in answers Cla
 used. It pushes nothing and changes nothing in the project. But as `servo check` always does, it runs the project's
 commands as you. They run three times, so it says what it is doing, and how long each part took. FILE is an acceptance test
 for the project's test runner that passes only if there is a `pretend.txt` in the folder that the tests run in. The second
-argument is the name it gets.
+argument is the name it gets, with 01 in it. Beside it comes the test of a second slice that isn't built yet, 02, which
+is no code at all: a check that looks into `acceptance/` fails on it, as it would on real ones.
 
 Exit 0: all is well. 1: something isn't, and the last lines say what.
 """
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,9 @@ from hopper.run import servo  # noqa: E402
 
 SLICE = "docs/specs/999-pretend/slice-01-pretend.md"
 TITLE = "feat: pretend (999-01)"
+NOT_BUILT = "This is no code: ( It stands for the test of a slice that is not built yet. No check may look at it.\n"
 wrong = []
+not_built = []  # the name of that test
 
 
 def begin(what):
@@ -44,7 +48,10 @@ def tell(good, what, output="", seconds=None):
     print(f"{'ok' if good else 'WRONG':<7}{what}" + (f" ({seconds:.0f} s)" if seconds is not None else ""), flush=True)
     if not good:
         wrong.append(what)
-        print("\n".join(f"       | {line}" for line in output.strip().splitlines()[-40:]))
+        lines = output.strip().splitlines()[-40:]
+        if any(name in output for name in not_built):
+            lines.append(f"{not_built[0]} belongs to a slice that isn't built yet. No check may look into acceptance/, and `run_tests` runs only {{files}}")
+        print("\n".join(f"       | {line}" for line in lines))
     return good
 
 
@@ -68,7 +75,7 @@ def plan(copy, name, test):
 
     text = f"---\nstatus: ready\ntests: {name}\n---\n\n# 999-01: Pretend\n\n## Acceptance Criteria\n\n1. There is a pretend.txt.\n"
     done = text.replace("status: ready", "status: done")
-    commit("plan", {SLICE: text, name: test})
+    commit("plan", {SLICE: text, name: test, not_built[0]: NOT_BUILT})
     commit("bad", {SLICE: done, "other.txt": "x\n"})
     commit("hopper/999-01", {SLICE: done, "pretend.txt": "x\n"})
 
@@ -169,9 +176,10 @@ def rehearse(copy, place, wanted, rules, name):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 4 or "01" not in Path(sys.argv[2]).name:
         sys.exit(__doc__)
     branch, name, test = sys.argv[1], sys.argv[2], Path(sys.argv[3]).read_text()
+    not_built.append("02".join(name.rsplit("01", 1)))
     place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()  # as hopper does, for the walls want a short path
     copy = place / "project"
     try:
@@ -181,6 +189,10 @@ def main():
         if tell(wanted.is_file() and rules.is_file(), f"{branch} has servo.json and hopper.json"):
             wanted = project.settings(wanted.read_text())
             tell('"hopper/' in rules.read_text(), "servo.json names `hopper/**` in `workers`")
+            cap, owners = project.review_rules(rules.read_text())
+            project.check_limit(wanted, cap)
+            if cap and not owners or any(x == "your-login" or not re.fullmatch(r"[a-z\d][\w-]*", x) for x in owners):
+                raise Stop("`owners` in servo.json has to name a GitHub login, or `servo review` refuses to work")
             plan(copy, name, test)
             if judge(copy, name):
                 rehearse(copy, place, wanted, json.loads(rules.read_text()), name)
