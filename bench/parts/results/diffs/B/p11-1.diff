@@ -1,0 +1,143 @@
+diff --git a/README.md b/README.md
+index ee5cde6..ca149c1 100644
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,7 @@ that time. The tests run with `pytest`.
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing resize S001 --seats 6 --deck 20` | another boat takes over; either figure can be left out |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -47,7 +48,7 @@ that time. The tests run with `pytest`.
+ 
+ **Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+-joined.
++joined, unless a resize put them there.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+@@ -58,6 +59,10 @@ Only a booking with the status `booked` can be moved or cancelled.
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
++**Another boat.** When a sailing is resized and the bookings no longer fit, the one booked last loses its place, then the next last, until the rest fits. It goes strictly by
++booking time, so a party on foot can lose its place when only the deck is short. These parties get back everything they paid, however close the sailing is, and go to the head of
++the waiting list in the order they had booked. They keep their fare. A party that was checked in has to check in again once it gets a place.
++
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..1a95591 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -47,6 +47,14 @@ def cmd_sailing_delay(data, now, args):
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
++def cmd_sailing_resize(data, now, args):
++    deck = None if args.deck is None else base.parse_length(args.deck, zero=True)
++    s, lost, promoted = desk.resize(data, now, args.sailing, args.seats, deck)
++    return [f"{s['id']} now has {s['seats']} seats and {show_length(s['deck_dm'])} m of deck",
++            *(f"{bid} lost its place, {show_money(cents)} paid back, now {wid}" for bid, cents, wid in lost),
++            *promoted_lines(promoted)]
++
++
+ def cmd_sailing_cancel(data, now, args):
+     count, cents = desk.cancel_sailing(data, now, args.sailing)
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+@@ -191,6 +199,10 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
++    c = add(sailing, "resize", cmd_sailing_resize, changes=True)
++    c.add_argument("sailing")
++    c.add_argument("--seats", type=int)
++    c.add_argument("--deck")
+     for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..408ca47 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -70,10 +70,30 @@ def cancel(data, now, bid):
+     return refund, waitlist.promote(data, booking["sailing"], now)
+ 
+ 
+-def _cancelled(data, now, booking, refund):
++def resize(data, now, sid, seats, deck_dm):
++    """Another boat takes over. Returns the sailing, who lost their place, and who came off the waiting list."""
++    sailing = sailings.resize(data, now, sid, seats, deck_dm)
++    removed = []
++    # The one booked last goes first, until the rest fits.
++    aboard = sorted(bookings.taken(data, sid), key=lambda b: (b["booked_at"], int(b["id"][1:])))
++    while min(bookings.room(data, sailing)) < 0:
++        booking = aboard.pop()
++        removed.insert(0, (booking, bookings.paid(booking)))
++        booking["status"] = "cancelled"
++    head = next(iter(waitlist.waiting(data, sid)), None)
++    lost = []
++    for booking, refund in removed:
++        entry = waitlist.join(data, now, sid, booking["name"], booking["contact"], booking["party"], booking["vehicle"],
++                              booking["rates"], ahead_of=head)
++        _cancelled(data, now, booking, refund, waiting=entry["id"])
++        lost.append((booking["id"], refund, entry["id"]))
++    return sailing, lost, waitlist.promote(data, sid, now)
++
++
++def _cancelled(data, now, booking, refund, **figures):
+     bookings.pay(booking, now, "refund", -refund)
+     booking["status"] = "cancelled"
+-    store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
++    store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund, **figures)
+ 
+ 
+ def cancel_sailing(data, now, sid):
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..da2690d 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -33,6 +33,20 @@ def delay(data, now, sid, minutes):
+     return sailing
+ 
+ 
++def resize(data, now, sid, seats=None, deck_dm=None):
++    """Another boat. A size that isn't given stays. desk.resize sees to who no longer fits."""
++    if seats is None and deck_dm is None:
++        raise BadInput("give --seats, --deck or both")
++    if seats is not None and seats < 1:
++        raise BadInput("a sailing needs at least one seat")
++    sailing = store.find(data["sailings"], sid, "sailing")
++    check_open(sailing)
++    sailing["seats"] = sailing["seats"] if seats is None else seats
++    sailing["deck_dm"] = sailing["deck_dm"] if deck_dm is None else deck_dm
++    store.note(data, now, "resize", sid, seats=sailing["seats"], deck=sailing["deck_dm"])
++    return sailing
++
++
+ def minutes_left(sailing, now):
+     """Minutes until the sailing leaves."""
+     return minutes_between(now, sailing["advertised"])
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..f9294c5 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,10 +10,12 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
+-def join(data, now, sid, name, contact, party, vehicle, rates):
++def join(data, now, sid, name, contact, party, vehicle, rates, ahead_of=None):
++    """At the end of the list, or just ahead of the entry given."""
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+              "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
+-    data["waitlist"].append(entry)
++    place = data["waitlist"].index(ahead_of) if ahead_of else len(data["waitlist"])
++    data["waitlist"].insert(place, entry)
+     store.note(data, now, "wait", entry["id"], sailing=sid, people=bookings.people(party))
+     return entry
+ 

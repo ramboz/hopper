@@ -1,0 +1,251 @@
+diff --git a/README.md b/README.md
+index ee5cde6..38f24be 100644
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,7 @@ that time. The tests run with `pytest`.
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing resize S001 [--seats N] [--deck M]` | another boat takes over: sets the new size, see **Another boat** |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -65,6 +66,10 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
++**Another boat.** When a sailing is made smaller and the bookings no longer fit, the one booked last loses its place, then the next last, until the rest fits. It is strictly by
++booking time, so a party on foot can lose its place when only the deck is short. Each such party gets back everything it paid, however close the sailing is, and goes to the head
++of the waiting list, at the fare it had. Staff tell the customers. Room that a resize leaves goes to the waiting list in the same command.
++
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+diff --git a/docs/specs/001-smaller-boat/slice-01-resize.md b/docs/specs/001-smaller-boat/slice-01-resize.md
+index 946b37b..99d8014 100644
+--- a/docs/specs/001-smaller-boat/slice-01-resize.md
++++ b/docs/specs/001-smaller-boat/slice-01-resize.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -25,3 +25,8 @@ tests: acceptance/test_001_01.py
+    still go on the list.
+ 9. The journal gets a line with `resize S001`, and for each removed booking a line with its number, the waiting number and `cents=-1250` (the
+    amount paid back). No names or contacts.
++
++## Notes
++
++- The order of `waitlist.json` is the order of the line. A resize inserts removed parties at the front, so numbers there no longer
++  rise from first to last. Don't sort it by number or by `since`.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..1a95591 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -47,6 +47,14 @@ def cmd_sailing_delay(data, now, args):
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
++def cmd_sailing_resize(data, now, args):
++    deck = None if args.deck is None else base.parse_length(args.deck, zero=True)
++    s, lost, promoted = desk.resize(data, now, args.sailing, args.seats, deck)
++    return [f"{s['id']} now has {s['seats']} seats and {show_length(s['deck_dm'])} m of deck",
++            *(f"{bid} lost its place, {show_money(cents)} paid back, now {wid}" for bid, cents, wid in lost),
++            *promoted_lines(promoted)]
++
++
+ def cmd_sailing_cancel(data, now, args):
+     count, cents = desk.cancel_sailing(data, now, args.sailing)
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+@@ -191,6 +199,10 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
++    c = add(sailing, "resize", cmd_sailing_resize, changes=True)
++    c.add_argument("sailing")
++    c.add_argument("--seats", type=int)
++    c.add_argument("--deck")
+     for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..8d6f9b7 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, to_dt
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -76,6 +76,33 @@ def _cancelled(data, now, booking, refund):
+     store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+ 
+ 
++def resize(data, now, sid, seats=None, deck_dm=None):
++    """Another boat takes over. Returns the sailing, who lost a place, and who came off the waiting list.
++
++    Who lost a place is a list of (booking number, cents paid back, waiting number), in the order they had booked."""
++    if seats is None and deck_dm is None:
++        raise BadInput("give --seats, --deck or both")
++    sailing = store.find(data["sailings"], sid, "sailing")
++    sailings.check_open(sailing)
++    sailings.set_size(data, now, sailing, seats, deck_dm)
++    removed = []
++    latest_last = sorted(bookings.taken(data, sid), key=lambda b: (to_dt(b["booked_at"]), int(b["id"][1:])))
++    while min(bookings.room(data, sailing)) < 0:
++        booking = latest_last.pop()
++        booking["status"] = "cancelled"
++        removed.insert(0, booking)
++    lost = []
++    for place, booking in enumerate(removed):
++        refund = bookings.paid(booking)
++        bookings.pay(booking, now, "refund", -refund)
++        # the front of the file's list is ahead of everybody who waits already
++        entry = waitlist.join(data, now, sid, booking["name"], booking["contact"], booking["party"], booking["vehicle"],
++                              booking["rates"], place=place)
++        store.note(data, now, "bump", booking["id"], sailing=sid, waiting=entry["id"], cents=-refund)
++        lost.append((booking["id"], refund, entry["id"]))
++    return sailing, lost, waitlist.promote(data, sid, now)
++
++
+ def cancel_sailing(data, now, sid):
+     """Everybody gets everything back. Returns how many bookings, and how much."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..0aa27cf 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -6,11 +6,24 @@ from skerry import store
+ from skerry.base import BadInput, SkerryError, add_minutes, minutes_between
+ 
+ 
++def check_size(seats, deck_dm):
++    if seats < 1 or deck_dm < 0:
++        raise BadInput("a sailing needs at least one seat")
++
++
++def set_size(data, now, sailing, seats=None, deck_dm=None):
++    """A figure that is None stays as it was."""
++    seats = sailing["seats"] if seats is None else seats
++    deck_dm = sailing["deck_dm"] if deck_dm is None else deck_dm
++    check_size(seats, deck_dm)
++    sailing["seats"], sailing["deck_dm"] = seats, deck_dm
++    store.note(data, now, "resize", sailing["id"], seats=seats, deck=deck_dm)
++
++
+ def add(data, now, route, departs, seats, deck_dm):
+     if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
+         raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
+-    if seats < 1 or deck_dm < 0:
+-        raise BadInput("a sailing needs at least one seat")
++    check_size(seats, deck_dm)
+     sailing = {"id": store.next_id(data["sailings"], "S", 3), "route": route, "departs": departs, "advertised": departs,
+                "seats": seats, "deck_dm": deck_dm, "status": "open"}
+     data["sailings"].append(sailing)
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..65c1af3 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,10 +10,11 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
+-def join(data, now, sid, name, contact, party, vehicle, rates):
++def join(data, now, sid, name, contact, party, vehicle, rates, place=None):
++    """At the end of the list, or at that place in it."""
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+              "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
+-    data["waitlist"].append(entry)
++    data["waitlist"].insert(len(data["waitlist"]) if place is None else place, entry)
+     store.note(data, now, "wait", entry["id"], sailing=sid, people=bookings.people(party))
+     return entry
+ 
+diff --git b/tests/test_resize.py b/tests/test_resize.py
+new file mode 100644
+index 0000000..a5a010d
+--- /dev/null
++++ b/tests/test_resize.py
+@@ -0,0 +1,76 @@
++from tests.helpers import Case
++
++
++class Resize(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def resize(self, *args, **options):
++        return self.ok("sailing", "resize", "S001", *args, **options)
++
++    def statuses(self):
++        return [b["status"] for b in self.files()["bookings"]]
++
++    def names_waiting(self):
++        return [line.split("  ")[2] for line in self.ok("wait", "list", "S001").splitlines()]
++
++    def test_1_one_option_keeps_the_other(self):
++        self.assertEqual(self.resize("--seats", 6), "S001 now has 6 seats and 30.0 m of deck\n")
++        self.assertEqual(self.resize("--deck", "20.5"), "S001 now has 6 seats and 20.5 m of deck\n")
++
++    def test_2_bad_input_and_refusals(self):
++        for bad in ((), ("--seats", 0), ("--deck", ""), ("--deck", "-1")):
++            self.refused("sailing", "resize", "S001", *bad, code=2)
++        self.refused("sailing", "resize", "S099", "--seats", 6, code=3)
++        self.ok("sailing", "cancel", "S001")
++        self.refused("sailing", "resize", "S001", "--seats", 6)
++
++    def test_3_booking_time_decides_then_number(self):
++        for name, day in (("Ada", 3), ("Bo", 2), ("Cy", 2)):
++            self.book("S001", name, now=f"2031-04-{day:02} 12:00")
++        self.resize("--seats", 1)
++        self.assertEqual(self.statuses()[:3], ["cancelled", "booked", "cancelled"])
++
++    def test_3_overfilled_by_import(self):
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults\nS001,Ada,x,8\nS001,Bo,x,8\n", encoding="utf-8")
++        self.ok("import", file)
++        self.resize("--seats", 10)
++        self.assertEqual(self.statuses(), ["booked", "cancelled"])
++
++    def test_4_and_6_part_payment_back_and_kept_rates(self):
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults,rates,paid\nS001,Ada,x,1,adult=1000,10.00\nS001,Bo,x,1,adult=1000,3.00\n",
++                        encoding="utf-8")
++        self.ok("import", file)
++        out = self.resize("--seats", 1, now="2031-05-01 09:00")
++        self.assertIn("B0002 lost its place, 3.00 paid back, now W0001", out)
++        self.assertEqual(self.files()["bookings"][1]["payments"][-1], {"at": "2031-05-01T07:00Z", "kind": "refund", "cents": -300})
++        self.resize("--seats", 2, now="2031-05-01 09:00")
++        self.assertEqual([p["cents"] for p in self.files()["bookings"][-1]["payments"]], [1000])
++
++    def test_5_ahead_of_all_who_wait(self):
++        for name in ("Ada", "Bo", "Cy"):
++            self.book("S001", name)
++        self.book("S001", "Eve", 9, "--wait")
++        self.resize("--seats", 2)
++        self.resize("--seats", 1)
++        self.assertEqual(self.names_waiting(), ["Bo", "Cy", "Eve"])
++
++    def test_7_and_8_lost_lines_then_promotions(self):
++        self.book("S001", "Ada", 1, "--vehicle", "car:4.5")
++        self.book("S001", "Bo", 1, "--vehicle", "car:4.5")
++        self.book("S001", "Cy")
++        self.assertEqual(self.resize("--deck", 5).splitlines()[1:], ["B0002 lost its place, 40.50 paid back, now W0001",
++                                                                   "B0003 lost its place, 12.50 paid back, now W0002"])
++        self.assertEqual(self.resize("--deck", 10).splitlines()[1:], ["W0001 is now B0004", "W0002 is now B0005"])
++
++    def test_9_journal(self):
++        self.book("S001", "Ada")
++        self.book("S001", "Bo")
++        self.resize("--seats", 1)
++        lines = (self.data / "journal.log").read_text(encoding="utf-8").splitlines()
++        self.assertIn("2031-04-01T09:00Z resize S001 seats=1 deck=300", lines)
++        self.assertIn("2031-04-01T09:00Z bump B0002 sailing=S001 waiting=W0001 cents=-1250", lines)
++        self.assertFalse([line for line in lines if "Bo" in line.split() or "x@example.test" in line])

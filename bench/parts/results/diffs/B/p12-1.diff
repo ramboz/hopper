@@ -1,0 +1,451 @@
+diff --git a/README.md b/README.md
+index ee5cde6..e60d538 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,9 @@ that time. The tests run with `pytest`.
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --name N --contact C [party and vehicle as in quote] [--wait] [--account NAME]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place; with `--account`, puts it on an agency's account instead |
++| `account show NAME` | what an agency owes |
++| `account pay NAME 100.00` | takes a payment from an agency |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -55,6 +57,10 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
++**Accounts.** An agency books with `--account NAME` (1 to 30 of `a-z0-9-`, starting with a letter) and pays later. The account exists as soon as a booking or waiting entry
++names it, so check the spelling. Moving and cancelling follow the rules above, but the amount goes on or off the account and no money moves. A payment is more than zero, in
++steps of 0.05 and not more than is owed; it can't be undone. A cancellation after payment can leave the balance below zero, which later bookings use up.
++
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
+@@ -74,13 +80,14 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+-`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
++`sailings.json`, `bookings.json`, `waitlist.json`, `account_payments.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+-read into a folder with the same sailings and no bookings gives the same bookings again.
++read into a folder with the same sailings and no bookings gives the same bookings again. Payments on accounts are not in the export, so the accounts there owe more.
++The columns `account` and `charges` carry account bookings; a line with an `account` and no `rates` is put on the account at today's fare.
+ 
+ ## Older files
+ 
+diff --git b/skerry/accounts.py b/skerry/accounts.py
+new file mode 100644
+index 0000000..2e77a54
+--- /dev/null
++++ b/skerry/accounts.py
+@@ -0,0 +1,34 @@
++"""Agency accounts: bookings are put on them, and the agency pays later."""
++
++import re
++
++from skerry import bookings, store
++from skerry.base import BadInput, NotFound, SkerryError, show_money
++
++
++def check_name(name):
++    if not re.fullmatch(r"[a-z][a-z0-9-]{0,29}", name):
++        raise BadInput(f"not an account name: {name!r} (use a-z, 0-9 and -, starting with a letter, at most 30)")
++    return name
++
++
++def owed(data, name):
++    """What the account owes, below zero if it has paid more. An account exists once a booking or waiting entry names it."""
++    check_name(name)
++    if not any(item.get("account") == name for item in (*data["bookings"], *data["waitlist"])):
++        raise NotFound(f"no account {name}")
++    charged = sum(bookings.charged(b) for b in data["bookings"] if b.get("account") == name)
++    return charged - sum(p["cents"] for p in data["account_payments"] if p["account"] == name)
++
++
++def pay(data, now, name, cents):
++    """Takes a payment. It can't be undone, so never more than is owed."""
++    if cents <= 0 or cents % 5:
++        raise BadInput("a payment is more than zero, in steps of 0.05")
++    owing = owed(data, name)
++    if cents > owing:
++        raise SkerryError(f"{name} owes {show_money(owing)}")
++    payment = {"id": store.next_id(data["account_payments"], "P", 4), "account": name, "at": now, "cents": cents}
++    data["account_payments"].append(payment)
++    store.note(data, now, "pay", payment["id"], cents=cents)
++    return payment
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..e56de5e 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -64,15 +64,33 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def charged(booking):
++    """What a booking has put on its account, less what has come off it."""
++    return sum(c["cents"] for c in booking.get("charges", ()))
++
++
++def settle(booking, now, kind, cents):
++    """Puts an amount on the booking's account, or else takes it as money. Returns the money that moved."""
++    if "account" not in booking:
++        pay(booking, now, kind, cents)
++        return cents
++    if cents:
++        booking["charges"].append({"at": now, "kind": kind, "cents": cents})
++    return 0
++
++
++def make(data, now, sid, name, contact, party, vehicle, rates, account=None):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+-    pay(booking, now, "fare", fares.total(rates, party))
++    if account is not None:
++        booking["account"], booking["charges"] = account, []
++    settle(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+ 
+ 
+ def refund_now(data, booking, now):
+-    """What the customer would get back by cancelling now."""
++    """What cancelling now would pay back, or take off the account."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    held = charged(booking) if "account" in booking else paid(booking)
++    return percent(held, fares.refund_pct(sailings.minutes_left(sailing, now)))
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..38ab12c 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -4,7 +4,7 @@ import argparse
+ import os
+ import sys
+ 
+-from skerry import base, bookings, desk, exchange, fares, reports, sailings, store, waitlist
++from skerry import accounts, base, bookings, desk, exchange, fares, reports, sailings, store, waitlist
+ from skerry.base import show_length, show_money, show_time
+ 
+ 
+@@ -26,6 +26,12 @@ def to_pay(cents):
+     return f"{show_money(cents)} to pay" if cents > 0 else f"{show_money(-cents)} paid back"
+ 
+ 
++def on_account(cents):
++    if not cents:
++        return "nothing on the account"
++    return f"{show_money(cents)} on the account" if cents > 0 else f"{show_money(-cents)} off the account"
++
++
+ def cmd_sailing_add(data, now, args):
+     s = sailings.add(data, now, args.route, base.parse_time(args.departs), args.seats, base.parse_length(args.deck, zero=True))
+     return [f"{s['id']} added: {s['route']} {show_time(s['departs'])}"]
+@@ -48,8 +54,9 @@ def cmd_sailing_delay(data, now, args):
+ 
+ 
+ def cmd_sailing_cancel(data, now, args):
+-    count, cents = desk.cancel_sailing(data, now, args.sailing)
+-    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
++    count, cents, off = desk.cancel_sailing(data, now, args.sailing)
++    line = f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"
++    return [line if off is None else f"{line}, {show_money(off)} off accounts"]
+ 
+ 
+ def cmd_sailing_close(data, now, args):
+@@ -76,20 +83,24 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait, args.account)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
++    if "account" in item:
++        return [f"{item['id']} booked, {show_money(bookings.charged(item))} on the account"]
+     return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
+ 
+ 
+ def cmd_change(data, now, args):
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+-    return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
++    words = on_account if "account" in store.find(data["bookings"], args.booking, "booking") else to_pay
++    return [f"{args.booking} moved to {args.sailing}, {words(difference)}", *promoted_lines(promoted)]
+ 
+ 
+ def cmd_cancel(data, now, args):
+     refund, promoted = desk.cancel(data, now, args.booking)
+-    return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
++    where = "off the account" if "account" in store.find(data["bookings"], args.booking, "booking") else "paid back"
++    return [f"{args.booking} cancelled, {show_money(refund)} {where}", *promoted_lines(promoted)]
+ 
+ 
+ def cmd_show(data, now, args):
+@@ -99,6 +110,8 @@ def cmd_show(data, now, args):
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+               ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+               ("Paid", show_money(bookings.paid(b)))]
++    if "account" in b:
++        fields[-1:-1] = [("Account", b["account"]), ("Charged", show_money(bookings.charged(b)))]
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+@@ -140,6 +153,16 @@ def cmd_report_cash(data, now, args):
+     return reports.cash(data, base.parse_day(args.day))
+ 
+ 
++def cmd_account_show(data, now, args):
++    return [f"{args.name} owes {show_money(accounts.owed(data, args.name))}"]
++
++
++def cmd_account_pay(data, now, args):
++    accounts.check_name(args.name)
++    payment = accounts.pay(data, now, args.name, base.parse_money(args.amount))
++    return [f"{payment['id']} {show_money(payment['cents'])} taken from {args.name}"]
++
++
+ def cmd_export(data, now, args):
+     return [f"{exchange.write_file(data, args.file)} bookings written"]
+ 
+@@ -209,6 +232,7 @@ def build_parser():
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
++    c.add_argument("--account", help="put it on an agency's account instead of taking money")
+     add_party(c)
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+@@ -224,6 +248,12 @@ def build_parser():
+     add(wait, "list", cmd_wait_list).add_argument("sailing")
+     add(wait, "leave", cmd_wait_leave, changes=True).add_argument("waiting")
+ 
++    account = add_group("account")
++    add(account, "show", cmd_account_show).add_argument("name")
++    c = add(account, "pay", cmd_account_pay, changes=True)
++    c.add_argument("name")
++    c.add_argument("amount")
++
+     add(commands, "manifest", cmd_manifest).add_argument("sailing")
+     report = add_group("report")
+     c = add(report, "load", cmd_report_load)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..8e37eee 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,6 +1,6 @@
+ """What the staff do at the counter and on the pier."""
+ 
+-from skerry import bookings, fares, sailings, store, waitlist
++from skerry import accounts, bookings, fares, sailings, store, waitlist
+ from skerry.base import BadInput, SkerryError
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+@@ -26,10 +26,12 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
++def book(data, now, sid, name, contact, party, vehicle, wait=False, account=None):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
++    if account is not None:
++        accounts.check_name(account)
+     bookings.check_party(party)
+     sailing = store.find(data["sailings"], sid, "sailing")
+     if wait:
+@@ -38,14 +40,14 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+-        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+-    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
++        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates, account)
++    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates, account)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+     return "booking", booking
+ 
+ 
+ def change(data, now, bid, sid):
+-    """Moves a booking to another sailing. Returns what is to pay, and who came off the waiting list."""
++    """Moves a booking to another sailing. Returns the difference of the fares, and who came off the waiting list."""
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     old = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -56,9 +58,9 @@ def change(data, now, bid, sid):
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+-    bookings.pay(booking, now, "change", difference)
++    moved = bookings.settle(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+-    store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
++    store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=moved)
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
+@@ -71,24 +73,30 @@ def cancel(data, now, bid):
+ 
+ 
+ def _cancelled(data, now, booking, refund):
+-    bookings.pay(booking, now, "refund", -refund)
++    moved = bookings.settle(booking, now, "refund", -refund)
+     booking["status"] = "cancelled"
+-    store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
++    store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=moved)
+ 
+ 
+ def cancel_sailing(data, now, sid):
+-    """Everybody gets everything back. Returns how many bookings, and how much."""
++    """Everybody gets everything back. Returns how many bookings, the money paid back, and what came off accounts (None without account bookings)."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+     sailings.check_open(sailing)
+     count = cents = 0
++    off = None
+     for booking in bookings.taken(data, sid):
+-        refund = bookings.paid(booking)
++        if "account" in booking:
++            refund = bookings.charged(booking)
++            off = (off or 0) + refund
++        else:
++            refund = bookings.paid(booking)
++            cents += refund
+         _cancelled(data, now, booking, refund)
+-        count, cents = count + 1, cents + refund
++        count += 1
+     waitlist.lapse(data, now, sid)
+     sailing["status"] = "cancelled"
+     store.note(data, now, "cancel-sailing", sid, bookings=count, cents=-cents)
+-    return count, cents
++    return count, cents, off
+ 
+ 
+ def close_sailing(data, now, sid):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..1506f2d 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,11 +2,11 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import accounts, bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "account", "charges")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+@@ -43,7 +43,8 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"],
++                             b.get("account", ""), payments_text(b.get("charges", []))])
+     return len(rows)
+ 
+ 
+@@ -68,19 +69,28 @@ def _booking(data, now, row):
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+     to_dt(booking["booked_at"])
++    if row.get("account"):
++        booking["account"], booking["charges"] = accounts.check_name(row["account"]), []
++        if row.get("payments") or row.get("paid"):
++            raise SkerryError("money on an account booking")
++    elif row.get("charges"):
++        raise SkerryError("charges without an account")
+     if row.get("rates"):
+         booking["rates"] = parse_rates(row["rates"])
+-        if row.get("payments"):
++        if "account" in booking:
++            booking["charges"] = parse_payments(row.get("charges", ""))
++            booking["payments"] = []
++        elif row.get("payments"):
+             booking["payments"] = parse_payments(row["payments"])
+         elif row.get("paid"):
+             booking["paid"] = parse_money(row["paid"])
+         else:
+             booking["payments"] = []
+-    elif row.get("payments") or row.get("paid"):
++    elif row.get("payments") or row.get("paid") or row.get("charges"):
+         raise SkerryError("money without rates")
+     else:
+         booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+-        bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
++        bookings.settle(booking, now, "fare", fares.total(booking["rates"], party))
+     return store.upgrade_booking(booking)
+ 
+ 
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..b930138 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -30,5 +30,6 @@ def load(data, first, last):
+ def cash(data, day):
+     """The money that moved on a day."""
+     moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    moved += [p["cents"] for p in data["account_payments"] if line_day(p["at"]) == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..69437d3 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ 
+ from skerry.base import NotFound
+ 
+-LISTS = ("sailings", "bookings", "waitlist")
++LISTS = ("sailings", "bookings", "waitlist", "account_payments")
+ 
+ 
+ def upgrade_booking(booking):
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..80d7b71 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,9 +10,11 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
+-def join(data, now, sid, name, contact, party, vehicle, rates):
++def join(data, now, sid, name, contact, party, vehicle, rates, account=None):
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+              "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
++    if account is not None:
++        entry["account"] = account
+     data["waitlist"].append(entry)
+     store.note(data, now, "wait", entry["id"], sailing=sid, people=bookings.people(party))
+     return entry
+@@ -27,7 +29,8 @@ def promote(data, sid, now):
+     for entry in waiting(data, sid):
+         if not bookings.fits(data, sailing, entry["party"], entry["vehicle"]):
+             break
+-        booking = bookings.make(data, now, sid, entry["name"], entry["contact"], entry["party"], entry["vehicle"], entry["rates"])
++        booking = bookings.make(data, now, sid, entry["name"], entry["contact"], entry["party"], entry["vehicle"], entry["rates"],
++                                entry.get("account"))
+         entry["status"], entry["booking"] = "promoted", booking["id"]
+         store.note(data, now, "promote", booking["id"], sailing=sid, **{"from": entry["id"]}, cents=bookings.paid(booking))
+         done.append((entry["id"], booking["id"]))
