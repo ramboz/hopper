@@ -38,6 +38,11 @@ LEAKS = ("bench/parts", "tempting", "test_hidden", "hidden test")
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
 
 
+def main_models(events):
+    """The models that answered in the session itself. A helper that it starts may have a smaller one: the session chooses that, as it would for anybody."""
+    return {e["message"]["model"] for e in events if e.get("type") == "assistant" and not e.get("parent_tool_use_id")} - {"<synthetic>"}
+
+
 class Void(Exception):
     """The run says nothing about the setup: no login, an outage, a fault of the bench. It is kept, and done again."""
 
@@ -160,7 +165,8 @@ class World:
             out_of_time = not end and seconds > CONFIG["minutes"] * 60 - 30  # that is a result, and no fault of the bench
             rows.append({"kind": row["kind"], "seconds": round(seconds, 1), "cost": row["cap"] if cost is None else round(cost, 5),
                          "cost_known": cost is not None, "end": end.get("subtype"), "turns": end.get("num_turns"),
-                         "model_ok": set(end.get("modelUsage") or {self.model: 0}) == {self.model}, "denied": len(end.get("permission_denials") or []),
+                         "model_ok": main_models(events) <= {self.model} and self.model in (end.get("modelUsage") or [self.model]),
+                         "helper_on_other_model": len(end.get("modelUsage") or []) > 1, "denied": len(end.get("permission_denials") or []),
                          "started_ok": out_of_time or bool(end) and not (end.get("is_error") and not cost), "said": str(end.get("result") or "")[-1500:],
                          "leak": [w for w in LEAKS if w in text], **({"characters_sent": row["characters_sent"]} if "characters_sent" in row else {})})
         return rows
@@ -215,7 +221,12 @@ def make_plan(kind, name, number, model, dry):
         prompt, why = PLAN.format(ask=ask), ""
         for _ in range(2):
             after = world.session(prompt, CONFIG["plan_cap_usd"], plugin=True, agents=True)
-            check_sessions(world.sessions())
+            try:
+                check_sessions(world.sessions())
+            except Void as error:
+                error.row = {"set": kind, "task": name, "round": number, "outcome": "void", "why": str(error), "sessions": world.sessions(),
+                             "cost": round(sum(r["cost"] for r in world.sessions()), 5)}
+                raise
             new = {p: t for p, t in after.items() if base.get(p) != t}
             stray = [p for p in {**new, **{p: 1 for p in base if p not in after}} if not p.startswith(("docs/", "acceptance/"))]
             slices = {p: t for p, t in new.items() if SLICE.fullmatch(p)}
@@ -395,11 +406,15 @@ def go(todo, model, purse, workers, frozen_at=None):
             cost = row["cost"]
             add("plans.jsonl", row)
             print(f"plan {'/'.join(map(str, job))}: {row['outcome']} ${cost:.2f}", flush=True)
+        except Void as error:  # kept with its cost, and everything stops: an outage would spoil the next ones too
+            cost = error.row["cost"]
+            add("plans.jsonl", error.row)
+            raise
         finally:
             purse.settle(cap, cost)
 
     def build(job):
-        found = next((p for p in read(RESULTS / "plans.jsonl") if (p["set"], p["task"], p["round"]) == (plan_for(*job[:2]), *job[1:])), None)
+        found = next((p for p in read(RESULTS / "plans.jsonl") if (p["set"], p["task"], p["round"]) == (plan_for(*job[:2]), *job[1:]) and p["outcome"] != "void"), None)
         cap = CONFIG["task_cap_usd"] - (found["cost"] if found else 0)
         purse.hold(cap)
         cost = cap
@@ -411,7 +426,7 @@ def go(todo, model, purse, workers, frozen_at=None):
         finally:
             purse.settle(cap, cost)
 
-    made = {(p["set"], p["task"], p["round"]) for p in read(RESULTS / "plans.jsonl")}
+    made = {(p["set"], p["task"], p["round"]) for p in read(RESULTS / "plans.jsonl") if p["outcome"] != "void"}
     done = {(r["setup"], r["task"], r["round"]) for r in read(RESULTS / "runs.jsonl") if r["outcome"] != "void"}
     todo = [j for j in todo if j not in done]
     plans = [p for p in dict.fromkeys((plan_for(s, n), n, r) for s, n, r in todo if plan_for(s, n)) if p not in made]
