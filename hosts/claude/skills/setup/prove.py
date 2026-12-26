@@ -32,6 +32,7 @@ from hopper import project, walls, worker  # noqa: E402
 from hopper.log import NotStarted, Stop  # noqa: E402
 from hopper.run import servo  # noqa: E402
 
+SPEC = "docs/specs/999-pretend/spec.md"
 SLICE = "docs/specs/999-pretend/slice-01-pretend.md"
 TITLE = "feat: pretend (999-01)"
 NOT_BUILT = "This is no code: ( It stands for the test of a slice that is not built yet. No check may look at it.\n"
@@ -75,7 +76,7 @@ def plan(copy, name, test):
 
     text = f"---\nstatus: ready\ntests: {name}\n---\n\n# 999-01: Pretend\n\n## Acceptance Criteria\n\n1. There is a pretend.txt.\n"
     done = text.replace("status: ready", "status: done")
-    commit("plan", {SLICE: text, name: test, not_built[0]: NOT_BUILT})
+    commit("plan", {SPEC: "---\nstatus: ready\n---\n\n# 999: Pretend\n", SLICE: text, name: test, not_built[0]: NOT_BUILT})
     commit("bad", {SLICE: done, "other.txt": "x\n"})
     commit("hopper/999-01", {SLICE: done, "pretend.txt": "x\n"})
 

@@ -94,6 +94,13 @@ def test_good_settings_pass(prove):
     assert "behind the walls: check unit" in said and "behind the walls: the acceptance test" in said
 
 
+def test_the_pretend_slice_has_a_spec_like_a_real_one(prove):
+    """A project may check its own plans, such as that every folder in docs/specs has a spec.md with a status."""
+    checks = {"plans": 'for d in docs/specs/*/; do grep -q "^status: ready$" "$d/spec.md" || exit 1; done'}
+    code, said = prove(servo={"checks": checks}, hopper={"setup": "true"})
+    assert code == 0, said
+
+
 def test_it_says_what_it_is_doing_and_how_long_each_part_took(prove):
     """The tests run three times, and a slow suite must not look like one that hangs."""
     slow = "behind the walls: check slow"
