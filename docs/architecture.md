@@ -36,6 +36,7 @@ The worker may run any command in its own copy, so what holds it has to be outsi
 |---|---|
 | read your logins, keys or other files | Claude Code's sandbox for commands, and rules that hold the file tools to the clone |
 | reach a host that isn't listed | the sandbox; `hosts` in `hopper.json` is empty by default |
+| reach what listens on this computer, or open a port | the sandbox, unless the project turns on `local_servers`, which opens both, also to the local network |
 | push, or open or merge a pull request | its clone has no remote, and it has no login |
 | run your hooks, servers, connectors or memory | it starts without your settings |
 | change its own rules | the project's own `.claude/` and `.mcp.json` are not loaded, and a change to them is never pushed |
@@ -46,13 +47,13 @@ The other side of the wall is hopper, which runs with your login. It treats the 
 included. The one exception is `setup`, which runs before the worker does, outside the walls and without logins. It works on what main
 holds, the merged work of earlier workers included, so whatever it runs belongs in `owner_files`.
 
-`bench/walls/` tries to break out, with planted secrets. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
+`bench/walls/` tries to break out, with planted secrets, also with `local_servers` on. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
 
 ## Files
 
 | File | Where | What |
 |---|---|---|
-| `hopper.json` | the project's root, read from main | model, cap per try, a stronger model for later tries, limit per day, minutes, hosts, set-up command, merge |
+| `hopper.json` | the project's root, read from main | model, cap per try, a stronger model for later tries, limit per day, minutes, hosts, local servers, set-up command, merge |
 | `servo.json` | the project's root, read from main | servo's rules, the owner's files among them |
 | slices and decisions | as jig writes them | what is ready and what has been decided |
 | hopper's log | the project's shared `.git` folder | one line per event, with its cost. Never committed. gauge reads it |

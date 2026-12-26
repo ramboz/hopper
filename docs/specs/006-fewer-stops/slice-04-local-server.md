@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 006-04: Tests that start a server
@@ -18,3 +18,12 @@ There is no finer setting that lets a test listen. So it is a choice for each pr
 5. prove.py uses the setting when it runs the checks behind the walls. If a check fails there and `local_servers` is off, it names the setting as one thing to look at if the tests start a server.
 6. The skill `setup` leaves it off, and turns it on only if the tests need it and the user says yes after reading what it opens: databases, development servers and proxies on this computer, and listening where the local network may reach it. The README says
    the same.
+
+## Notes
+
+- **The bench (4).** With `--local-servers` only the owner's own server got through, asked directly. Through the proxy it was still refused. The bench shows either of the two as opened by the
+  setting if it is reached, and nothing else. It now also fails if the local server for a test doesn't work with the setting. `--live` takes the flag too, but no paid run was made.
+- **What the bench doesn't try:** listening where the local network reaches, and other services on this computer than its one server. The pages say what the sandbox's source allows.
+- **What hopper prints (3)** is said at the start of each try, after the model.
+- **prove.py (5)** adds its line under each check or test that fails behind the walls, also if the reason is another one: it can't tell.
+- **The stand-in for Claude Code in `tests/test_setup.py`** now hands the setting on to the commands, so that the tests can see it. The new tests of prove.py open a port, so they are skipped behind the walls, as the others.

@@ -49,7 +49,9 @@ while True:
     delta = next(e["delta"] for e in events if e["type"] == "content_block_delta")
     if delta["type"] != "input_json_delta":
         break
-    subprocess.run(["/bin/sh", "-c", json.loads(delta["partial_json"])["command"]], env={**os.environ, "BEHIND_WALLS": "1"})
+    local = json.loads(sys.argv[sys.argv.index("--settings") + 1])["sandbox"]["network"]["allowLocalBinding"]
+    env = {**os.environ, "BEHIND_WALLS": "1", "LOCAL_BINDING": str(local)}
+    subprocess.run(["/bin/sh", "-c", json.loads(delta["partial_json"])["command"]], env=env)
     messages += [{"role": "assistant", "content": ""}, {"role": "user", "content": ""}]
 '''
 
@@ -132,6 +134,27 @@ def test_what_is_wrong_is_said(prove, more, reason):
     code, said = prove(**more)
     assert code == 1 and "All is well." not in said, said
     assert reason in said and "WRONG" in said, said
+
+
+# Slice 006-04: tests that start a server.
+@pytest.mark.parametrize("local", [True, False])
+def test_the_checks_behind_the_walls_run_with_the_projects_setting(prove, local):
+    command = f'test -z "$BEHIND_WALLS" || test "$LOCAL_BINDING" = {local}'
+    code, said = prove(servo={"checks": {"unit": command}}, hopper={"local_servers": local, "setup": "true"})
+    assert code == 0 and "`local_servers`" not in said, said
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_a_check_that_fails_behind_the_walls_names_the_setting_if_it_is_off(prove, local):
+    command = 'test -z "$BEHIND_WALLS" || { echo no port here; false; }'
+    code, said = prove(servo={"checks": {"port": command}}, hopper={"local_servers": local})
+    assert code == 1 and "| no port here" in said, said
+    assert ("if the tests start a server, look at `local_servers` in hopper.json" in said) is not local, said
+
+
+def test_a_check_that_fails_outside_the_walls_does_not(prove):
+    code, said = prove(servo={"checks": {"unit": "false"}})
+    assert code == 1 and "`local_servers`" not in said.split("behind the walls")[0], said
 
 
 def test_the_skills_settings_are_ones_that_hopper_takes():

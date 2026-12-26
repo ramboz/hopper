@@ -67,7 +67,7 @@ def programs(tools):
         yield from (str(p) for p in found if tool in (p.resolve(), *p.resolve().parents))
 
 
-def settings(clone, temp, hosts=(), plugin=None, tools=()):
+def settings(clone, temp, hosts=(), plugin=None, tools=(), local_servers=False):
     """Claude Code's settings for one worker. Paths must be resolved already."""
     home = owner_home()
     secrets = [str(home / name) for name in SECRETS]
@@ -105,7 +105,7 @@ def settings(clone, temp, hosts=(), plugin=None, tools=()):
                 "strictAllowlist": True,
                 "allowUnixSockets": [],
                 "allowAllUnixSockets": False,
-                "allowLocalBinding": False,
+                "allowLocalBinding": local_servers,  # opens all that listens on this computer
                 "allowMachLookup": [],
             },
             "credentials": {"files": [{"path": path, "mode": "deny"} for path in secrets]},
@@ -169,12 +169,12 @@ def check_clone(clone):
         raise WallsError("the clone shares files with another repository: clone with --no-hardlinks")
 
 
-def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=()):
+def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=(), local_servers=False):
     """Return (argv, env) for a worker. Run it in `clone`, with the prompt on stdin.
 
     --restricted keeps the project's hooks, settings and MCP servers out, and with them its CLAUDE.md. A prompt
     that names `@CLAUDE.md` and `@AGENTS.md` brings the text back. `tools` are folders in the owner's home whose
-    programs the worker's commands may run, and can't change.
+    programs the worker's commands may run, and can't change. With `local_servers` they may listen on any address, and reach this computer's.
     """
     clone, temp = Path(clone).resolve(), Path(temp).resolve()
     plugin = Path(plugin).resolve() if plugin else None
@@ -203,7 +203,7 @@ def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=()):
         keychains.symlink_to(owner_home() / "Library/Keychains")
     argv = [claude, "-p", "--restricted", "--setting-sources", "", "--strict-mcp-config", "--no-chrome",
             "--no-session-persistence", "--permission-mode", "dontAsk", "--tools", ",".join(TOOLS),
-            "--settings", json.dumps(settings(clone, temp, hosts, plugin, tools)),
+            "--settings", json.dumps(settings(clone, temp, hosts, plugin, tools, local_servers)),
             "--model", model, "--max-budget-usd", f"{cap_usd:.2f}",
             "--output-format", "stream-json", "--verbose"]
     if plugin:

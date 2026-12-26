@@ -275,10 +275,11 @@ class Hopper:
         place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()  # the walls want a short path
         try:
             clone, temp = worker.make_clone(project, place, piece.id, state.base, start)
-            argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"])
+            argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"], wanted["local_servers"])
             if piece.id not in project.claims and not project.claim(piece.id, state.base):
                 return self.log.add("lost", piece.id, reason="claimed by another computer")
-            say(f"{piece.id}: try {number} starts, with {model}")
+            opens = ". The worker can reach what listens on this computer" * wanted["local_servers"]
+            say(f"{piece.id}: try {number} starts, with {model}{opens}")
             run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place), model)
             try:
                 done = worker.supervise(argv, clone, env, minutes, self.prompt(piece, state, clone, start), clone)

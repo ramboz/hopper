@@ -31,11 +31,15 @@ Say it plainly, and stop, if the project doesn't fit:
 | no tests that one command runs, or they fail today | nothing holds a worker to what is right |
 | not on github.com, or not on a Mac | servo runs in GitHub Actions, and the walls around a worker were tried on macOS only |
 | several projects in one repo, each with its own specs | hopper reads `docs/specs/` at the top only |
-| most tests need a login, a database, Docker, the internet, or **a server on a local port** | a worker has none of these, a port on `127.0.0.1` included |
+| most tests need a login, a database, Docker or the internet | a worker has none of these |
 | tests that run on a Mac only, or packages that need a login to install | servo's job is on Ubuntu and has no login |
 
 **If only some tests can't run behind the walls**, because they need one of these, `ps`, or `/tmp` itself (`$TMPDIR` works), the user decides. What works: have
 such a test try what it needs, skip itself only where that fails, and say so in the skip's reason. Those that need a port, `ps` or `/tmp` still run in servo's job on GitHub.
+
+**If tests start a server on a local port**, a worker can't run them unless `local_servers` is on. Leave it off. Turn it on only if the tests need it and the user says yes
+after reading what it opens: the worker can then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to
+the internet, and it can listen on any address, also one that the local network reaches. Without it, use the skip above.
 
 Tell the user, but go on: a rule that asks for approvals (the pull requests come from their own login, and nobody can approve their own), and a private
 repo on a free plan (GitHub has no branch rules there, so servo is advice). Slices on main that are `ready` and have `tests:` would be built.
@@ -124,6 +128,7 @@ over it waits for the next day. Tell the user both numbers.
   "max_usd_per_day": 10,
   "minutes": 30,
   "hosts": [],
+  "local_servers": false,
   "setup": "the same as in servo.json",
   "merge": "owner"
 }

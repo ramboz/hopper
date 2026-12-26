@@ -63,6 +63,7 @@ Then merge a `hopper.json` into your main branch:
   "max_usd_per_day": 10.0,
   "minutes": 30,
   "hosts": [],
+  "local_servers": false,
   "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest",
   "merge": "owner"
 }
@@ -75,6 +76,7 @@ Then merge a `hopper.json` into your main branch:
 | `escalate` | a stronger `model` with a `max_usd` of its own, for two more tries if both have failed. Optional. It needs `"rounds": 4` in `review` of `servo.json`, a review for each try |
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
+| `local_servers` | `true` if the tests start a server on this computer. Read [what it opens](#tests-that-start-a-server) first. Optional, `false` without it |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green. What was not reviewed is left to you |
@@ -82,6 +84,12 @@ Then merge a `hopper.json` into your main branch:
 **Whatever `setup` runs belongs in `owner_files` of `servo.json`**: scripts, `package.json`, `pyproject.toml`, `setup.py`, a `Makefile`, the lockfile, and also `.venv` or
 `node_modules`, as a committed one would be run. It runs on your computer, as you, on what main holds, the merged work of earlier workers included. This matters most
 with `"merge": "auto"`, as then nobody has looked at that code. `-I` keeps Python from taking a `venv.py` or `pip.py` of the project for its own.
+
+### Tests that start a server
+
+A worker can't open a port, so tests that start a server on this computer fail behind the walls. `"local_servers": true` turns on Claude Code's one switch for that. It opens
+more than the tests need: the worker may then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to the
+internet, and it may listen on any address, also one that the local network reaches. There is no finer setting. Leave it off unless the tests need it.
 
 ## Commands
 
@@ -113,7 +121,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 ## Honest limits
 
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
-- **A worker can't open a port**, not even on your own computer. Tests that start a server fail behind the walls.
+- **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.

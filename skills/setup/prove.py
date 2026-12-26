@@ -161,7 +161,7 @@ def rehearse(copy, place, wanted, rules, name):
         (out / f"{n}.sh").write_text(command + "\n")
     started = {}
     server = stand_in({what: f"/bin/sh {out}/{n}.sh > {out}/{n}.out 2>&1; echo $? > {out}/{n}.code" for n, what in enumerate(commands)}, started)
-    argv, env = walls.command(clone, temp, wanted["model"], 0.01, wanted["hosts"], worker.find_plugin(), wanted["tools"])
+    argv, env = walls.command(clone, temp, wanted["model"], 0.01, wanted["hosts"], worker.find_plugin(), wanted["tools"], wanted["local_servers"])
     env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", ANTHROPIC_API_KEY="stand-in")
     code, said, errors = worker.supervise(argv, clone, env, wanted["minutes"], "Run the checks.", clone)
     server.shutdown()
@@ -172,7 +172,8 @@ def rehearse(copy, place, wanted, rules, name):
         why = (f"it did not end. One command of a worker may take 10 minutes, and all of them {wanted['minutes']} (`minutes`)" if n in started
                else "it did not run")
         output = (out / f"{n}.out").read_text(errors="replace") if ended else f"{why}. Claude Code: {code}\n{errors}\n{said[-600:]}"
-        tell(ended == "0", f"behind the walls: {what}", output, seconds)
+        if not tell(ended == "0", f"behind the walls: {what}", output, seconds) and not wanted["local_servers"]:
+            print("       | if the tests start a server, look at `local_servers` in hopper.json: it is off, so no port can be opened")
 
 
 def main():

@@ -59,7 +59,7 @@ def _texts(value):
     return isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value)
 
 
-DEFAULTS = {"escalate": None, "minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner"}
+DEFAULTS = {"escalate": None, "minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner", "local_servers": False}
 RULES = {
     "model": (lambda v: isinstance(v, str) and re.search(r"claude-.*\d", v), "a full model name, such as claude-haiku-4-5"),
     "max_usd": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
@@ -68,6 +68,7 @@ RULES = {
     "minutes": (lambda v: is_amount(v) and v > 0, "a number above 0"),
     "hosts": (_texts, "a list of hosts"),
     "tools": (_texts, "a list of folders"),
+    "local_servers": (lambda v: type(v) is bool, "true or false"),
     "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
     "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
 }
