@@ -48,6 +48,9 @@ export HOPPER_SERVO="/path/to/servo/check/servo"
 export HOPPER_JIG="/path/to/jig/v3/lean"
 ```
 
+hopper works for the default branch of your project. For a pilot, `export HOPPER_BRANCH="lean-pilot"` names another: hopper reads the settings and slices there, opens the pull requests
+against it, and never pushes to it.
+
 Then merge a `hopper.json` into your main branch:
 
 ```json

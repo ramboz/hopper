@@ -30,6 +30,7 @@ status: done
   empty, two slices have the same id, or another hopper on this computer has it.
 - hopper reads main in a repository of its own, `hopper/repo.git` in the shared `.git` folder, which takes over the remote and the login from the owner's
   repository. So nothing of the owner's changes. The first run downloads the whole history.
+- `HOPPER_BRANCH` in the environment names a branch that takes the place of main, for a pilot. A branch `hopper/…` is refused, as hopper pushes to those.
 - `servo.json` has to name `hopper/**` in `workers`. Without that, servo doesn't hold a worker to its rules.
 - Before the claim, hopper runs `servo check --static` on main itself and asks GitHub whether the login may push. Both are free, and find a wrong
   `servo.json`, a missing servo or a missing login before anything is spent.

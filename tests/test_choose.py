@@ -60,6 +60,27 @@ def test_the_main_branch_may_have_another_name(world, name):
     assert world.github["pulls"][0]["base"] == name
 
 
+def test_a_pilot_works_for_another_branch(ready):
+    git("push", "-q", "origin", "main:pilot", cwd=ready.seed)
+    ready.plan({"001-01": a_slice("draft"), "hopper.json": {**HOPPER, "merge": "auto"}})  # none of this is on the other one
+    main, pilot = ready.tip(), ready.tip("pilot")
+    ready.act("(here / 'pilot-was').write_text(git('rev-parse', 'pilot'))\nbuild()")
+    ready.run(HOPPER_BRANCH="pilot")
+    pull, = ready.github["pulls"]
+    assert pull["base"] == "pilot" and pull["state"] == "open" and ready.events("ready")
+    assert (ready.bin / "pilot-was").read_text() == pilot and ready.tip("hopper/001-01^") == pilot
+    assert (ready.tip(), ready.tip("pilot")) == (main, pilot)
+    assert "waiting for the owner" in ready.run("status", HOPPER_BRANCH="pilot")
+    assert "nothing to start" in ready.run()  # without it, main counts
+
+
+@pytest.mark.parametrize("name,why", [("nope", "nope"), ("hopper/001-01", "hopper/001-01")])
+def test_a_pilot_needs_a_branch_that_is_there_and_is_no_claim(ready, name, why):
+    git("branch", "hopper/001-01", "main", cwd=ready.bare)
+    assert why in ready.run(code=2, HOPPER_BRANCH=name)
+    assert not ready.lines() and not ready.github["pulls"]
+
+
 def test_it_works_from_a_worktree_with_the_same_log(world):
     world.plan({"001-01": a_slice()})
     git("worktree", "add", "-q", str(world.tmp / "second"), cwd=world.work)

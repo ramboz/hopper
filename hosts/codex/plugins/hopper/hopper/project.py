@@ -102,9 +102,10 @@ class Project:
         with locked(self.home / "repo.lock"):
             found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*").splitlines()]
             self.claims = {name[len(CLAIMS):]: tip for tip, name in found if name.startswith(CLAIMS)}
-            self.branch = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), None)
-            if not self.branch:
-                raise Stop("origin has no default branch")
+            default = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), "")
+            self.branch = os.environ.get("HOPPER_BRANCH") or default  # another one for a pilot
+            if not self.branch or self.branch.startswith("hopper/"):  # those are the claims, and hopper pushes to them
+                raise Stop(f"{self.branch} is a claim, so $HOPPER_BRANCH can't name it" if self.branch else "origin has no default branch")
             self.git("fetch", "-q", "--no-tags", "--no-filter", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
                      "origin", f"+refs/heads/{self.branch}:refs/heads/{self.branch}")
             self.main = self.git("rev-parse", f"refs/heads/{self.branch}").strip()
