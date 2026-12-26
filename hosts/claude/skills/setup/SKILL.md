@@ -41,10 +41,10 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 {
   "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q -e '.[dev]'",
   "checks": {
-    "unit": ".venv/bin/python -m pytest -q tests",
+    "unit": ".venv/bin/pytest -q tests",
     "lint": ".venv/bin/ruff check . --extend-exclude acceptance"
   },
-  "run_tests": ".venv/bin/python -m pytest -q --junitxml={report} {files}",
+  "run_tests": ".venv/bin/pytest -q --junitxml={report} {files}",
   "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "pyproject.toml", "**/conftest.py", "pytest.ini", ".pytest.ini",
     "pytest.toml", ".pytest.toml", "setup.cfg", "setup.py", ".venv", "tox.ini", "sitecustomize.py", "pytest.py", "pytest/**"],
   "docs": ["docs/**", "*.md"],
@@ -62,7 +62,13 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 - **`checks`** are the project's own, by their path (`.venv/bin/…`, `node_modules/.bin/…`): `npx` and `uv run` may go to the network. **None may look at
   `acceptance/`**, as it has tests for what isn't built yet. If the project's plain test command or another workflow would run them, offer to change that.
 - **`run_tests`** runs one file, `{files}`, and writes a JUnit report to `{report}`. The runner's own settings have to find files in `acceptance/`.
-- **`owner_files`** is all that can change how the tests run or what counts. No worker may change these, and nobody together with code.
+- **Run pytest as the program `.venv/bin/pytest`, with pip and with uv, never as `python -m pytest`.** The module form looks in the project's folder first,
+  so a new file `pluggy.py` there is loaded instead of a part of pytest and can report every test as passed. Tests that import the project from its folder
+  then need it installed, which `-e` does, and `uv sync` if there is a `[build-system]`, or `pythonpath = ["."]` under `[tool.pytest.ini_options]` in
+  `pyproject.toml`. Install it if you can: with `pythonpath`, a new file such as `readline.py` in the folder is still loaded instead of Python's own, and
+  can do the same.
+- **`owner_files`** is all that can change how the tests run or what counts, such as `pyproject.toml`, which holds `pythonpath`. No worker may change these,
+  and nobody together with code.
   **Whatever `setup` runs belongs here too**: scripts, `setup.py`, a `Makefile`, the lockfile, `uv.toml`, a build backend in the project, and `.venv`,
   as a committed one would be run. hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers
   included. With `"merge": "auto"` nobody has looked at that code. Tell the user this before they choose `auto`.

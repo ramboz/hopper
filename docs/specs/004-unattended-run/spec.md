@@ -37,6 +37,12 @@ from the working copy:
 
 A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until those are `done` on the default branch.
 
+## Notes
+
+- The skill `setup` writes pytest as the program `.venv/bin/pytest`, never `python -m pytest`, which loads a file of the project folder, such as
+  `pluggy.py`, in place of a part of pytest. It prefers an installed project to `pythonpath = ["."]`: with that, a file such as `readline.py` in the
+  folder still gets through.
+
 ## Words used here
 
 - **main:** the default branch of the remote, whatever its name.

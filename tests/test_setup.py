@@ -146,3 +146,14 @@ def test_the_claude_package_has_all_of_the_skill():
     for name in ("prove.py", "servo.yml", "ruleset.json"):
         assert "${CLAUDE_PLUGIN_ROOT}/skills/setup/" + name in text
         assert Path(package, name).is_file()
+
+
+def test_no_command_the_skill_recommends_runs_pytest_as_a_module():
+    """`python -m pytest` looks in the project's folder first, so a new `pluggy.py` there can report every test as passed."""
+    text = (SKILL / "SKILL.md").read_text()
+    servo = json.loads(text.split("```json\n")[1].split("```")[0])
+    assert all(c.startswith(".venv/bin/") for c in (servo["checks"]["unit"], servo["run_tests"]))
+    blocks = text.split("```")[1::2]
+    cells = [x for line in text.splitlines() if line.startswith("|") for x in line.split("`")[1::2]]
+    assert not [c for c in [*blocks, *cells] if "-m pytest" in c]
+    assert 'pythonpath = ["."]' in text
