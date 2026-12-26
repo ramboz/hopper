@@ -22,3 +22,15 @@ status: ready
 7. A run that ended without a reported cost counts as its cap. Two hoppers that start at the same moment can't both use the last of the limit.
 8. The log is `hopper/log.jsonl` in the repository's shared `.git` folder: one line per event, with time, slice, what, try, cost and reason. It
    is never committed, and a line that can't be read is skipped and counted, not a crash.
+
+## Notes
+
+- Slices are read from `docs/specs/` only, as jig does without a `.jig/projects` file. A repo with several projects isn't supported.
+- Four more reasons to pass a slice over, as each would cost a try or build the wrong thing: main has no file that `tests:` names, `needs:` is there but
+  empty, two slices have the same id, or another hopper on this computer has it.
+- hopper reads main in a repository of its own, `hopper/repo.git` in the shared `.git` folder, which takes over the remote and the login from the owner's
+  repository. So nothing of the owner's changes. The first run downloads the whole history.
+- `servo.json` has to name `hopper/**` in `workers`. Without that, servo doesn't hold a worker to its rules.
+- Before the claim, hopper runs `servo check --static` on main itself and asks GitHub whether the login may push. Both are free, and find a wrong
+  `servo.json`, a missing servo or a missing login before anything is spent.
+- Lines of the log that can't be read are counted and shown. A cost in them is not in the day's sum.

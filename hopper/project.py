@@ -1,0 +1,169 @@
+"""What main says on the remote: the settings, the slices and the claims. Read in a repository of hopper's own."""
+
+import json
+import os
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+from hopper.log import Stop, is_amount, locked
+
+SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
+CLAIMS = "refs/heads/hopper/"
+CLOSED = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+QUIET = [x for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "gc.auto=0", "maintenance.auto=0")
+         for x in ("-c", setting)]
+
+
+def run(*argv, given="", **more):
+    try:
+        return subprocess.run(argv, input=given, capture_output=True, encoding="utf-8", errors="surrogateescape", timeout=900, **more)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Stop(f"{argv[0]} doesn't work: {e}") from None
+
+
+def last_line(text):
+    return (text.strip() or "no reason given").splitlines()[-1]
+
+
+def git(*args, repo=None, closed=False, check=True, **more):
+    """Run git without hooks: as the owner, or with `closed` without any setting of theirs."""
+    env = {k: v for k, v in os.environ.items() if not (closed and k.startswith("GIT_"))}
+    env.update(CLOSED if closed else {"GIT_TERMINAL_PROMPT": "0"})
+    done = run("git", *QUIET, *([f"--git-dir={repo}"] if repo else []), *args, env=env, **more)
+    if check and done.returncode:
+        raise Stop(f"git {args[0]}: {last_line(done.stderr)}")
+    return done.stdout if check else done
+
+
+def names(value):
+    return [x for x in (x.strip(" '\"") for x in value.strip("[]").split(",")) if x]
+
+
+class Slice(NamedTuple):
+    id: str
+    path: str
+    title: str
+    status: str
+    tests: list
+    needs: list
+
+    @classmethod
+    def read(cls, path, text):
+        first, *rest = (line.strip() for line in text.split("\n"))
+        pairs = (x.partition(":") for x in (rest[:rest.index("---")] if first == "---" and "---" in rest else ()))
+        front = {key.strip(): value.strip() for key, _, value in pairs}
+        title = re.search(r"^#\s+(?:\d+-\d+\w*\s*[:\u2014-]\s*)?(\S.*)$", text, re.M)
+        return cls("-".join(SLICE.fullmatch(path).groups()), path, title[1].strip() if title else Path(path).stem,
+                   front.get("status", "").lower(), names(front.get("tests", "")), names(front.get("needs", "[]") or "(nothing named)"))
+
+
+def _texts(value):
+    return isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value)
+
+
+DEFAULTS = {"minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner"}
+RULES = {
+    "model": (lambda v: isinstance(v, str) and re.search(r"claude-.*\d", v), "a full model name, such as claude-haiku-4-5"),
+    "max_usd": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
+    "max_usd_per_day": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
+    "minutes": (lambda v: is_amount(v) and v > 0, "a number above 0"),
+    "hosts": (_texts, "a list of hosts"),
+    "tools": (_texts, "a list of folders"),
+    "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
+    "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
+}
+
+
+def settings(text):
+    try:
+        found = {**DEFAULTS, **json.loads(text)}
+    except (ValueError, TypeError, RecursionError):
+        raise Stop("hopper.json on main is not a JSON object") from None
+    wrong = [f"`{k}` is not a setting" for k in found if k not in RULES]
+    wrong += [f"`{k}` has to be {what}" for k, (good, what) in RULES.items() if not good(found.get(k))]
+    if wrong:
+        raise Stop(f"hopper.json on main: {', '.join(wrong)}")
+    return found
+
+
+class Project:
+    def __init__(self):
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        self.home, self.repo = Path(common, "hopper"), Path(common, "hopper/repo.git")
+        self.home.mkdir(exist_ok=True)
+        with locked(self.home / "repo.lock"):
+            git("init", "-q", "--bare", "--template=", str(self.repo), closed=True)
+            self.git("config", "include.path", f"{common}/config")  # the remote, and how the owner logs in there
+            self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+            self.read()
+
+    def git(self, *args, **more):
+        return git(*args, repo=self.repo, **more)
+
+    def read(self):
+        """Fetch main, and read what it says now."""
+        found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*").splitlines()]
+        self.claims = {name[len(CLAIMS):] for _, name in found if name.startswith(CLAIMS)}
+        self.branch = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), None)
+        if not self.branch:
+            raise Stop("origin has no default branch")
+        ref = f"refs/heads/{self.branch}"
+        self.git("fetch", "-q", "--no-tags", "--no-filter", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
+                 "origin", f"+{ref}:{ref}")
+        self.main = self.git("rev-parse", ref).strip()
+        listed = (x.partition("\t") for x in self.git("ls-tree", "-r", "-z", self.main).split("\0") if x)
+        self.files = {path: about.split()[2] for about, _, path in listed if about.startswith("100")}  # no links
+        wanted = [p for p in self.files if p in ("hopper.json", "servo.json") or SLICE.fullmatch(p)]
+        data = self.git("cat-file", "--batch", given="".join(f"{self.files[p]}\n" for p in wanted)).encode("utf-8", "surrogateescape")
+        texts = {}
+        for path in wanted:
+            about, _, data = data.partition(b"\n")
+            size = int(about.split()[2])
+            texts[path], data = data[:size].decode("utf-8-sig", "replace"), data[size + 1:]
+        for name in ("hopper.json", "servo.json"):
+            if name not in texts:
+                raise Stop(f"not set up: there is no {name} on {self.branch}")
+        self.settings = settings(texts.pop("hopper.json"))
+        if '"hopper/' not in texts.pop("servo.json"):
+            raise Stop("servo.json on main: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
+        self.slices = [Slice.read(path, text) for path, text in texts.items()]
+
+    def choose(self):
+        """The slices that can be started, in order, and why each other ready one can't."""
+        ids, done = Counter(s.id for s in self.slices), {s.id for s in self.slices if "done" in s.status.split()}
+        free, passed = [], {}
+        for s in sorted(self.slices, key=lambda s: (*map(int, re.findall(r"\d+", s.id)), s.id)):
+            why = ["two slices have this id"] * (ids[s.id] > 1) + ["no `tests:`"] * (not s.tests)
+            why += [f"{self.branch} has no {t}" for t in s.tests if t not in self.files]
+            why += [f"waits for {n}" if n in ids else f"needs {n}, which doesn't exist" for n in s.needs if n not in done]
+            why += ["claimed"] * (s.id in self.claims)
+            if s.status == "ready" and why:
+                passed[s.id] = why[0]
+            elif s.status == "ready":
+                free.append(s)
+        return free, passed
+
+    def push(self, what, slice_id, *more):
+        """Push to a slice's branch. Returns git's flag, `*` new, ` ` moved on, `-` gone, `=` as it was, `!` refused, and its words."""
+        ref = CLAIMS + slice_id
+        done = self.git("push", "--porcelain", "--no-follow-tags", *more, "origin", f"{what}:{ref}", check=False)
+        for line in done.stdout.splitlines():
+            if f":{ref}\t" in line:
+                return line[0], line.split("\t")[2]
+        raise Stop(f"can't push hopper/{slice_id}: {last_line(done.stderr)}")
+
+    def claim(self, slice_id):
+        """Create the slice's branch at main. False if somebody else has: the server decides."""
+        flag, words = self.push(self.main, slice_id, f"--force-with-lease={CLAIMS}{slice_id}:")  # it must not exist
+        if flag == "!" and not self.git("ls-remote", "origin", CLAIMS + slice_id):
+            raise Stop(f"can't claim {slice_id}: {words}")
+        return flag == "*"
+
+    def release(self, slice_id, base):
+        """Delete the claim, if it is still where it was made."""
+        flag, words = self.push("", slice_id, f"--force-with-lease={CLAIMS}{slice_id}:{base}")
+        if flag != "-":
+            raise Stop(f"can't take the claim on {slice_id} back: {words}")

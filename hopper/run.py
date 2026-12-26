@@ -1,213 +1,148 @@
-"""hopper run --once: one dispatch pass, then exit.
-
-Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
-until one gives a launch command; claim that slice, run the command as-is in a new
-worktree on the claim branch, publish a passed run as a draft pull request (001-04),
-and record the pass in `.hopper/passes.jsonl` (a `started` line, then its end). A person
-runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
-"""
+"""`hopper run`: the way of a slice."""
 
 import json
 import os
 import re
 import shlex
-import subprocess
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
 
-from hopper import claim, versions
-from hopper.publish import publish
-from hopper.next import NextError, eligible, env_command
+from hopper import walls, worker
+from hopper.github import GitHub
+from hopper.log import Log, NotStarted, Stop, locked
+from hopper.project import Project, last_line, run
 
-HOSTS = ("claude", "copilot", "codex")
-DEFAULT_SERVO = "ready.py"
-RUN_ID = "PEGBOARD_RUN_ID="
-# What a worker gets of the caller's environment: enough to run programs, reach the user's
-# git setup and credential helpers, and agree with `ready.py launch` on servo's ledger and
-# time limits.
-WORKER_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
-              "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "DBUS_SESSION_BUS_ADDRESS",
-              "SERVO_LEDGER", "SERVO_GATE_TIMEOUT", "SERVO_CHECK_TIMEOUT")
-# Where each host keeps its sign-in. No token: the owner names one in $HOPPER_PASS_ENV.
-HOST_ENV = {"claude": ("CLAUDE_CONFIG_DIR",),
-            "copilot": ("COPILOT_HOME", "COPILOT_GH_HOST", "GH_HOST")}
+# Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
+TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
 
 
-def worker_env(host):
-    """The named variables a worker may see, plus those the owner lists in $HOPPER_PASS_ENV.
-    What servo sets in its own `env` prefix comes on top."""
-    extra = os.environ.get("HOPPER_PASS_ENV", "").replace(",", " ").split()
-    # Neither message repeats a word: the value of a token may be there instead of its name.
-    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in extra):
-        raise NextError("$HOPPER_PASS_ENV must list variable names only, such as GH_TOKEN")
-    unset = [str(i) for i, name in enumerate(extra, 1) if name not in os.environ]
-    if unset:
-        say(f"$HOPPER_PASS_ENV: not set, so not passed: name {', '.join(unset)} of "
-            f"{len(extra)}", err=True)
-    names = (*WORKER_ENV, *HOST_ENV.get(host, ()), *extra)
-    return {name: os.environ[name] for name in names if name in os.environ}
+class Failed(Exception):
+    """The try has failed. The reasons are for the next worker, one on each line."""
 
 
-def servo(*args):
-    cmd = env_command("HOPPER_SERVO", DEFAULT_SERVO)
+def say(text):
+    print(f"hopper: {text}", flush=True)
+
+
+def judge(project, head, *more):
+    """Ask `servo check --static`. Returns the claimed slices, whether the worker stopped, and what is wrong: only a clear yes is a yes."""
+    done = run(*shlex.split(os.environ.get("HOPPER_SERVO") or "servo"), "check", "--static", "--json",
+               "--base", project.main, "--head", head, *more, cwd=project.repo)
     try:
-        return subprocess.run([*cmd, *args], capture_output=True, text=True)
-    except OSError as e:
-        raise NextError(f"servo not found ({cmd[0]}): {e.strerror or e}") from None
+        answer = json.loads(done.stdout)
+        wrong = [x.strip() for x in answer["reasons"]]
+        if wrong or (done.returncode, answer["verdict"], answer["static"]) == (3, "pass", True):
+            return answer["claims"]["slices"], bool(answer["stopped"]), wrong
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return [], False, [f"servo gave no clear answer (exit {done.returncode}): {last_line(done.stderr)}"]
 
 
-def refusal(r):
-    lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
-    return lines[-1] if lines else f"ready.py launch exited {r.returncode} with no command"
+class Hopper:
+    def __init__(self):
+        self.project = Project()
+        self.log, self.plugin = Log(self.project.home), worker.find_plugin()
+        # Both are free, and show that servo.json, servo and the login are right before anything is spent.
+        if wrong := judge(self.project, self.project.main)[2]:
+            raise Stop(f"servo check doesn't work on {self.project.branch}: {'; '.join(wrong)}")
+        self.github = GitHub(self.project.git("remote", "get-url", "origin"))
 
+    def run(self):
+        """Take the next slice, and make one try at it."""
+        project, wanted = self.project, self.project.settings
+        free, passed = project.choose()
+        for slice_id, why in passed.items():
+            say(f"{slice_id}: {why}")
+        for piece in free:
+            with locked(project.home / f"{piece.id}.lock", wait=False) as mine:
+                self.log.check_room(wanted["max_usd"], wanted["max_usd_per_day"])
+                if self.log.unreadable:
+                    say(f"{self.log.unreadable} lines of the log can't be read, and any cost in them is not counted")
+                if mine:
+                    self.log.add("claim", piece.id, base=project.main)  # before the push: killed in between, it is still ours
+                    if project.claim(piece.id):
+                        return self.first_try(piece)
+                    self.log.add("lost", piece.id, reason="claimed by another hopper")
+                say(f"{piece.id}: another hopper has it")
+        say("nothing to start")
 
-def run_id(argv):
-    """The run id in servo's `env ... PEGBOARD_RUN_ID=<id>` prefix, or None."""
-    if not argv or argv[0] != "env":
-        return None
-    for word in argv[1:]:
-        if word.startswith(RUN_ID):
-            return word[len(RUN_ID):]
-        if "=" not in word:
-            break
-    return None
+    def first_try(self, piece):
+        say(f"{piece.id}: claimed, building it")
+        try:
+            say(f"{piece.id}: {self.attempt(piece, 1, self.project.main)}")
+        except NotStarted as e:
+            self.project.release(piece.id, self.project.main)
+            self.log.add("released", piece.id, reason=str(e))
+            raise
+        except Failed as e:
+            say(f"{piece.id}: try 1 failed: {e}")
 
+    def attempt(self, piece, number, base, start=None, reasons=None):
+        """One try, from `base` on main, or from `start` on the slice's branch. Returns the address of the pull request."""
+        with worker.workplace() as place:
+            try:
+                cost = self.work(place, piece, number, base, start, reasons)
+                head = worker.take_over(place / "clone", place / "copy.git", self.project.repo, f"hopper/{piece.id}")
+                stopped = self.look(piece, base, start or base, head)
+            except Failed as e:
+                self.log.add("failed", piece.id, number, reason=str(e))
+                raise
+        return self.publish(piece, number, cost, head, stopped)
 
-def release(root, host, rid, record):
-    """Return servo's reservation for a run that will not start (AC 11)."""
-    if rid is None:
-        return
-    unit = "--credits" if host == "copilot" else "--usd"
-    r = servo("spend", "record", "--target", root, "--run", rid, unit, "0")
-    if r.returncode != 0:
-        record["reasons"].append(f"spend release failed: {refusal(r)}")
+    def work(self, place, piece, number, base, start, reasons):
+        wanted, cost, why = self.project.settings, None, None
+        text = (f"Use the `build` skill to build slice {piece.id}, {piece.path}. Its plan is merged. You are alone: nobody answers "
+                "questions, and you can't start another agent. Stay on this branch, and commit there.\n")
+        if reasons:
+            text += f"An earlier try was refused. Its work is {'on this branch' if start else 'gone'}. The reasons:\n{reasons}\n"
+        # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one.
+        named = "".join(f"@{name}\n" for name in ("CLAUDE.md", "AGENTS.md") if name in self.project.files)
+        text = named + text.replace("@", "(at)")
+        try:
+            clone, temp = worker.make_clone(self.project, place, piece.id, base, start or base)
+            argv, env = walls.command(clone, temp, wanted["model"], wanted["max_usd"], wanted["hosts"], self.plugin, wanted["tools"])
+        except (walls.WallsError, Stop) as e:
+            raise NotStarted(e) from None
+        name = self.log.start(piece.id, number, wanted["max_usd"], wanted["minutes"], wanted["max_usd_per_day"])
+        try:
+            cost, why = worker.outcome(*worker.supervise(argv, clone, env, wanted["minutes"], text), wanted["max_usd"])
+        except NotStarted:
+            cost = 0
+            raise
+        finally:
+            self.log.add("end", piece.id, number, cost, why, run=name)
+        if why:
+            raise Failed(why)
+        return cost
 
+    def look(self, piece, base, start, head):
+        """Refuse what must not leave this computer. Returns whether the worker stopped at a decision."""
+        if head == start:
+            raise Failed("nothing was committed")
+        git = self.project.git
+        if not head or git("merge-base", "--is-ancestor", start, head, check=False).returncode:
+            raise Failed("its commits can't be read, or don't build on where it started")
+        changed = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", base, head).split("\0")
+        wrong = [f"changes {path}, which no worker may" for path in changed if TOOL_SETTINGS.fullmatch(path)]
+        claimed, stopped, reasons = judge(self.project, head, "--branch", f"hopper/{piece.id}", "--title", self.title(piece))
+        if not wrong + reasons and not stopped and piece.id not in claimed:
+            wrong = [f"slice {piece.id} is not set to `done`, and no proposed decision says why"]
+        if wrong + reasons:
+            raise Failed("\n".join(wrong + reasons))
+        return stopped
 
-def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def title(self, piece, stopped=False):
+        kind = "stopped at a decision" if stopped else "fix" if re.match(r"fix\b", piece.title, re.I) else "feat"
+        return f"{kind}: {piece.title} ({piece.id})"
 
-
-def write(root, record):
-    """Append one line, stamped with the time it is written (RUN-002 F6)."""
-    path = Path(root) / ".hopper" / "passes.jsonl"
-    path.parent.mkdir(exist_ok=True)
-    with path.open("a") as f:
-        f.write(json.dumps({**record, "at": now()}) + "\n")
-
-
-def say(message, err=False):
-    print(f"hopper: {message}", file=sys.stderr if err else sys.stdout)
-
-
-def main(host, caps, remote):
-    if host not in HOSTS:
-        say(f"--host must be one of {', '.join(HOSTS)}", err=True)
-        return 2
-    try:
-        env = worker_env(host)
-        root = claim.git("rev-parse", "--show-toplevel").strip()
-        slices = eligible(remote)
-    except (claim.GitError, NextError) as e:
-        say(str(e), err=True)
-        return 2
-    record = {"v": 1, "at": now(),
-              "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
-              "branch": None, "run_id": None, "command": None, "exit": None,
-              "publish": None, "pr": None}
-    code, command = 0, None
-    if slices and host != "codex":  # servo refuses Codex anyway (AC 9)
-        refusals, warnings, compared = versions.compare(host, root, remote, env)
-        if refusals:  # the worker would follow other rules than CI checks with (001-05)
-            record.update(outcome="launch-refused", reasons=refusals)
-            write(root, record)
-            for reason in refusals:
-                say(reason, err=True)
-            return 2
-        record["reasons"].extend(warnings)
-        for warning in warnings:
-            say(warning, err=True)
-        if not compared and not warnings:
-            say("versions not compared: the repo pins no jig or servo plugin", err=True)
-    try:
-        for slice_id, _ in slices:
-            r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
-            # The whole of stdout is the command: servo quotes the slice text into the
-            # prompt, so it spans several lines.
-            if r.returncode == 0 and r.stdout.strip():
-                command = r.stdout.strip()
-                break
-            why = refusal(r)
-            record["outcome"] = "launch-refused"
-            record["reasons"].append(f"{slice_id}: {why}")
-            if "(codex_refused)" in why:  # recurs for every slice: stop (AC 9)
-                print(why, file=sys.stderr)
-                record["slice"] = slice_id
-                code = 2
-                break
-    except NextError as e:
-        say(str(e), err=True)
-        record["reasons"].append(str(e))
-        code = 2
-    if command is None:
-        write(root, record)
-        for reason in record["reasons"]:
-            say(reason, err=True)
-        say(record["outcome"])
-        return code
-    branch = f"hopper/{slice_id}"
-    record["slice"] = slice_id
-    try:
-        argv = shlex.split(command)
-    except ValueError as e:  # servo reserved spend for it: give it back (AC 11)
-        rid = next((w[len(RUN_ID):] for w in command.split() if w.startswith(RUN_ID)), None)
-        record.update(outcome="launch-failed", run_id=rid,
-                      reasons=[f"cannot parse servo's launch command: {e}", *record["reasons"]])
-        release(root, host, rid, record)
-        write(root, record)
-        say(f"launch-failed: {slice_id}: cannot parse servo's launch command: {e}", err=True)
-        return 2
-    rid = run_id(argv)
-    record["run_id"] = rid
-    won, detail = claim.take(slice_id, remote)
-    if won != claim.WON:
-        release(root, host, rid, record)
-        if won == claim.CLAIMED:
-            record["outcome"] = "claimed-elsewhere"
-        else:
-            record.update(outcome="claim-failed", reasons=[detail, *record["reasons"]])
-            code = 2
-        write(root, record)
-        say(f"{record['outcome']}: {slice_id}", err=code != 0)
-        return code
-    worktree = Path(root) / ".hopper" / "worktrees" / slice_id
-    try:
-        claim.git("worktree", "add", "--quiet", "-b", branch, str(worktree), detail)
-    except claim.GitError as e:
-        release(root, host, rid, record)
-        record.update(outcome="launch-failed", branch=branch,
-                      reasons=[f"worktree: {e}", *record["reasons"]])
-        write(root, record)
-        say(f"launch-failed: {slice_id}: {e}", err=True)
-        return 2
-    record.update(branch=branch, command=command)
-    write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
-    try:
-        record["exit"] = subprocess.run(argv, cwd=worktree, env=env).returncode
-        record["outcome"] = "launched"
-    except OSError as e:
-        release(root, host, rid, record)
-        record.update(outcome="launch-failed", command=None,
-                      reasons=[f"{argv[0]}: {e.strerror or e}", *record["reasons"]])
-        write(root, record)
-        say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
-        return 2
-    done, pr, why, code = publish(servo, root, remote, worktree, slice_id, branch, detail,
-                                  rid, record["exit"])
-    record.update(publish=done, pr=pr, reasons=[*why, *record["reasons"]])
-    write(root, record)
-    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}: {done}"
-        + (f" {pr}" if pr else ""))
-    for reason in why if code else []:
-        say(reason, err=True)
-    return code
+    def publish(self, piece, number, cost, head, stopped):
+        flag, words = self.project.push(head, piece.id)
+        if flag not in " *":
+            raise Stop(f"can't push hopper/{piece.id}: {words}")
+        self.log.add("pushed", piece.id, number, head=head)
+        body = (f"Slice {piece.id}, `{piece.path}`: try {number}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
+                + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
+                + "Built by hopper with nobody present. No person has looked at it yet.")
+        pull = self.github.draft(f"hopper/{piece.id}", self.project.branch, self.title(piece, stopped), body)
+        if stopped:
+            self.github.api("POST", f"/issues/{pull['number']}/labels", labels=["decision"])
+        self.log.add("pr", piece.id, number, pr=pull["html_url"], pull=pull["number"], stopped=stopped)
+        return pull["html_url"]

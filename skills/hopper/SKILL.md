@@ -1,63 +1,34 @@
 ---
 name: hopper
-description: Run one hopper dispatch pass (choose, claim, launch, record, exit) and set up this host's schedule to wake hopper. Use when the user says "claim this slice", "run a hopper pass", or "wake hopper on a schedule".
+description: Have the next approved slice of this project built with nobody present, or set up this host's schedule to wake hopper. Use when the user says "run hopper", "build the next slice while I'm away", or "wake hopper on a schedule".
 ---
 
-# hopper: one dispatch pass
+# hopper: build the next slice
 
-hopper takes one ready jig v3 slice per pass: it asks servo whether the slice may run
-unattended, claims it with a branch push, launches the command servo prints, records the
-outcome, and exits. It never runs the agent loop, judges outcomes, changes a slice's
-`status:`, approves or merges anything, or runs as a daemon.
-
-Run the CLI from inside a clone of the target repository. It finds jig with
-`$HOPPER_JIG` (default `jig`) and servo's `ready.py` with `$HOPPER_SERVO` (default
-`ready.py` on `PATH`).
+hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
+Claude Code build it in a walled-off clone, and opens a draft pull request. It never merges, and never changes the user's checkout.
 
 ```sh
-{{HOPPER}} next --verbose                                  # which slice a pass would take
-{{HOPPER}} run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
-{{HOPPER}} claim <NNN-MM>                                  # claim one slice by hand
-{{HOPPER}} claims                                         # claim branches and what each holds
-{{HOPPER}} release <NNN-MM>                                # delete a claim that holds nothing
+{{HOPPER}} run    # one slice, one try, then exit
 ```
 {{CLI_NOTE}}
 
-- `run --once` takes ready, unclaimed slices in jig's order and asks
-  `ready.py launch` for each until one gives a command. A person must already have run
-  `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
-  unapproved slice is refused and the pass moves on.
-- Before asking servo, it compares the jig and servo plugins the worker will load (the
-  host's `plugin list --json`) with the versions the repo pins in `.claude/settings.json`
-  on its default branch. If one differs, or a pinned one is not installed, the pass stops
-  with exit 2 and nothing is claimed: update the plugin, or the pin. With no pin, or a
-  version it cannot read, it says so and goes on.
-- It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
-  servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
-- If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
-  on the claim branch, it pushes the claim branch (a normal push) and opens one draft
-  pull request through GitHub's REST API (`gh api`), using the login `gh` already has
-  (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
-  appends the pass's final line, with `publish` and `pr`.
-- If the slice's status on the claim branch is not `done`, or cannot be read, it still
-  publishes: the draft says so at the top, and so do the final line's `reasons`. CI may
-  have skipped that slice's checks, so do not read a green draft as finished work.
-- The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,
-  locale, `TMPDIR`, `SSH_AUTH_SOCK` and the like) and where its host keeps its sign-in. To
-  pass more, such as a token or a proxy setting, list the names, never the values, in
-  `$HOPPER_PASS_ENV`: `HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY"`.
-- Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
-  ready, nothing to publish); exit 2 for a failed push or draft, a jig or servo plugin that differs from the
-  repo's pins, a bad host, servo's
-  Codex refusal, a failed claim or launch, or a
-  jig, git or servo error.
-- `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
-  or 2 with nothing claimed.
-- `claims` lists each claim as `empty`, `work (N commits)` or `pr <url>` with the
-  slice's jig status, and changes nothing. `release` deletes only an `empty` claim with
-  no open pull request, so the slice can be taken again; it refuses work or a PR with
-  exit 1. Releasing is a person's call: a pass never releases a claim.
+- **It costs money.** Each run may cost up to `max_usd`, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
+  user asks for it, or a schedule that they set up does.
+- **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
+  them unless the user asks.
+- **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
+  another command for servo, and `$HOPPER_JIG` another folder for the plugin.
+- It takes a while: up to `minutes` for the worker, and the same again for `setup`. Wait for it, and don't start the work yourself.
+- It says why each other ready slice is passed over. "nothing to start" is a normal end.
+- **Exit code 0:** it did what it could. That can be a draft, a try that failed, nothing to start, or the day's limit. **2:** it couldn't work, and the last line says why.
+- Tell the user what it printed. A draft has not been looked at by anyone: don't call it finished, and don't merge it.
+- What happened and what it cost is in `hopper/log.jsonl` in the project's `.git` folder. A failed try keeps its claim, and the user can
+  delete the branch `hopper/<slice id>` on the remote to have the slice taken again.
 
 ## Waking hopper on a schedule
 
 {{WAKE}}
+
+The worker is always Claude Code on this computer, whatever wakes hopper. One wake is one slice. Overlapping wakes are safe: a second run
+that reaches the same slice finds it claimed, and takes the next.

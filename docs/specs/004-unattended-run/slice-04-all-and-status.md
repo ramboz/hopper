@@ -17,4 +17,4 @@ status: ready
    what will happen next; then the next slice; then what is used of the day's limit.
 7. `hopper status --json` has the same as data, for gauge, and also the slices in this log that are merged or finished, with their tries and cost.
 8. Exit codes: 0 when hopper did what it could, also with a slice stuck; 2 when it couldn't work (not set up, no login, no network).
-9. `hopper/` has at most 700 lines of Python.
+9. `hopper/` has at most 900 lines of Python, without empty lines.

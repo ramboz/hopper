@@ -29,3 +29,18 @@ status: ready
    `decision`. It is not tried again, not merged and not reviewed.
 9. The clone is removed after its commits are taken over. The log has the start, the end, the cost and the pull request.
 10. No line that hopper writes to GitHub holds a path of this computer.
+
+## Notes
+
+- **Stopping the worker (3).** Claude Code starts commands in process groups of their own. hopper follows the family tree while the worker runs, and at the
+  end also stops what works in the clone. A program that cuts all ties within a moment *and* moves to another folder isn't found. It stays in the sandbox.
+- **Taking over (4).** git never runs in the clone. Only plain files with objects, and the slice's branch, are copied into a new repository, none through a link.
+  The fetch from there checks each object. After `setup`, the clone's git config and hooks are put back as they were, as tools like husky change them.
+- **Not set to done.** If servo refuses nothing, but the slice isn't `done` and no decision is proposed, the try has failed. Merging it would have the
+  slice built again.
+- **`.claude/` and `.mcp.json`** are refused in every folder, and in any letter case.
+- **A worker that never began** (no login, no sandbox, no such model) is not a try: it costs nothing, and the claim is taken back. If it was killed before
+  it said anything, its cost isn't known and counts as the cap.
+- **At signs.** Claude Code itself reads a file that a prompt names with `@`, so in text that isn't hopper's own it becomes `(at)`.
+- **After a failed try** the claim stays, and the reasons are in the log. The second try is slice 03.
+- If the push worked and the draft didn't, hopper says so and exits 2. Going on from there is slice 04.

@@ -61,7 +61,7 @@ def test_each_package_holds_cli_skill_and_license(src, tmp_path, host):
     hosts = build(src, tmp_path / "out")
     pkg = hosts / PKG[host]
     assert json.loads((pkg / MANIFEST[host]).read_text())["name"] == "hopper"
-    assert (pkg / "hopper" / "cli.py").is_file() and (pkg / "hopper" / "claim.py").is_file()
+    assert (pkg / "hopper" / "cli.py").is_file() and (pkg / "hopper" / "walls.py").is_file()
     assert os.access(pkg / "bin" / "hopper", os.X_OK)
     assert (pkg / SKILL[host]).is_file()
     assert (pkg / "LICENSE").is_file()
@@ -111,11 +111,11 @@ def test_check_names_a_changed_source_file(src):
 
 
 def test_check_names_a_changed_package_file(src):
-    target = src / "hosts" / "copilot" / "hopper" / "claim.py"
+    target = src / "hosts" / "copilot" / "hopper" / "log.py"
     target.write_text(target.read_text() + "# edited by hand\n")
     r = run(BUILD, "--source-root", src, "--hosts-root", src / "hosts", "--check")
     assert r.returncode == 1, r
-    assert "hosts/copilot/hopper/claim.py" in r.stdout
+    assert "hosts/copilot/hopper/log.py" in r.stdout
 
 
 def test_check_names_an_extra_package_file(src):
@@ -167,7 +167,7 @@ def test_validate_names_a_wrong_marketplace_source(src):
     assert ".agents/plugins/marketplace.json" in r.stderr and "source" in r.stderr
 
 
-# AC 6: each package's CLI entry runs `hopper claim --help` from a copy outside the repo.
+# AC 6: each package's CLI entry runs `hopper run --help` from a copy outside the repo.
 @pytest.mark.parametrize("host", HOSTS)
 def test_cli_entry_runs_from_a_copy_outside_the_repo(src, tmp_path, host):
     hosts = build(src, tmp_path / "out")
@@ -176,14 +176,14 @@ def test_cli_entry_runs_from_a_copy_outside_the_repo(src, tmp_path, host):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    r = subprocess.run([sys.executable, str(copy / "bin" / "hopper"), "claim", "--help"],
+    r = subprocess.run([sys.executable, str(copy / "bin" / "hopper"), "run", "--help"],
                        cwd=elsewhere, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r
-    assert "NNN-MM" in r.stdout
+    assert "usage: hopper run" in r.stdout
 
 
-# AC 7: each skill names its host's wake recipe; Codex's states the v0 worker limit.
-RECIPES = {"claude": ("Routine", "/loop"), "copilot": ("/every",),
+# AC 7: each skill names its host's wake recipe; and says who the worker is.
+RECIPES = {"claude": ("/loop",), "copilot": ("/every",),
            "codex": ("automation",)}
 
 
@@ -198,8 +198,7 @@ def test_skill_names_the_hosts_wake_recipe(src, tmp_path, host):
     others = [w for h, ws in RECIPES.items() if h != host for w in ws
               if w not in RECIPES[host]]
     assert not [w for w in others if w in text], others
-    assert ("cannot launch a Codex worker" in text) == (host == "codex")
-    assert ("--allow-codex" in text) == (host == "codex")
+    assert "worker is always Claude Code" in text
     assert "bin/hopper" in text
 
 
@@ -226,22 +225,16 @@ def test_check_names_a_package_file_whose_mode_changed(src):
     assert "hosts/claude/bin/hopper" in r.stdout
 
 
-# 003-03 AC 1-2: each recipe gives the folder, environment, exact capped command,
-# one pass per wake, and why overlapping wakes are safe.
-CAPPED = {"claude": "run --once --host claude --budget-usd",
-          "copilot": "run --once --host copilot --credits",
-          "codex": "run --once --host claude --budget-usd"}
-
-
+# 003-03 AC 1-2: each recipe gives the folder, the environment, a prompt, one slice per wake,
+# and why overlapping wakes are safe.
 @pytest.mark.parametrize("host", HOSTS)
 def test_wake_recipe_is_complete(src, tmp_path, host):
     hosts = build(src, tmp_path / "out")
     text = (hosts / PKG[host] / SKILL[host]).read_text()
     wake = " ".join(text.split("## Waking hopper on a schedule", 1)[1].split())
-    for word in ("clone of the target repository", "HOPPER_JIG", "HOPPER_SERVO",
-                 "One wake is one pass", "Overlapping wakes are safe", "finds it claimed"):
+    for word in ("clone of the project", "HOPPER_JIG", "HOPPER_SERVO", "One wake is one slice",
+                 "Overlapping wakes are safe", "finds it claimed", "run hopper once in this folder"):
         assert word in wake, word
-    assert f"hopper {CAPPED[host]}" in wake, wake
 
 
 # B-wake-recipe-plugin-root: a prompt pasted into a scheduler reaches the shell as typed,
@@ -272,9 +265,9 @@ INSTALLED = [
 
 
 def skill_command(text, args):
-    """The shell command the skill gives for `next`, with other arguments."""
-    line = next(x for x in text.splitlines() if " next --verbose" in x)
-    return line.split(" next --verbose")[0] + " " + args
+    """The shell command the skill gives for `run`, with other arguments."""
+    line = next(x for x in text.splitlines() if " run    #" in x)
+    return line.split(" run    #")[0] + " " + args
 
 
 def run_skill_command(text, args, home, shell="sh"):
@@ -293,9 +286,9 @@ def test_skill_command_finds_the_installed_cli(src, tmp_path, host, where, shell
     pkg = build(src, tmp_path / "out") / PKG[host]
     home = tmp_path / "a home"
     shutil.copytree(pkg, home / where)
-    r = run_skill_command((pkg / SKILL[host]).read_text(), "claim --help", home, shell)
+    r = run_skill_command((pkg / SKILL[host]).read_text(), "run --help", home, shell)
     assert r.returncode == 0, r
-    assert "NNN-MM" in r.stdout
+    assert "usage: hopper run" in r.stdout
 
 
 def test_skill_command_takes_the_newest_codex_version(src, tmp_path):
@@ -309,8 +302,7 @@ def test_skill_command_takes_the_newest_codex_version(src, tmp_path):
     assert r.stdout.strip() == "0.10.0", r
 
 
-# `python3 ""` runs the target repo's own __main__.py, or exits 1, which `claim` uses for
-# "someone holds it". With no hopper installed the command must exit 2 and run nothing.
+# `python3 ""` runs the target repo's own __main__.py. With no hopper installed the command must exit 2 and run nothing.
 @pytest.mark.parametrize("folder_exists", (True, False))
 @pytest.mark.parametrize("host,root", [("codex", ".codex/plugins/cache"),
                                        ("copilot", ".copilot/installed-plugins")])
@@ -320,7 +312,7 @@ def test_skill_command_exits_2_when_nothing_is_installed(src, tmp_path, host, ro
     home = tmp_path / "home"
     (home / root if folder_exists else home).mkdir(parents=True)
     (home / "__main__.py").write_text("print('the target repo ran')\n")
-    r = run_skill_command(text, "claim 001-02", home)
+    r = run_skill_command(text, "run", home)
     assert r.returncode == 2 and r.stdout == "", r
     assert "hopper-not-installed" in r.stderr, r
 
@@ -331,7 +323,7 @@ def test_skill_command_follows_a_symlinked_plugin_folder(src, tmp_path):
     shutil.copytree(pkg, real / "hopper" / "hopper")
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "installed-plugins").symlink_to(real)
-    r = run_skill_command((pkg / SKILL["copilot"]).read_text(), "claim --help", home)
+    r = run_skill_command((pkg / SKILL["copilot"]).read_text(), "run --help", home)
     assert r.returncode == 0, r
 
 
