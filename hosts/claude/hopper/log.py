@@ -3,7 +3,8 @@
 `what` is, in the order of a slice's way: `claim` (with `base`), or then `lost`; for each worker and review `start` (with `run`, `job`,
 `cap`, `until`, and for a worker `place` and `model`) and `end`; `taken` (with `head`, and with `base` if
 it is main that was merged in), and `failed` if it can't go on; `pr` or `stopped` (with `pr`, `pull`); `checked`;
-`reviewed`; and at last `ready`, `merged`, `closed` or `stuck`. `waits` says why it didn't go on. `ended` has no slice: it says why a whole
+`reviewed`; and at last `ready`, `merged`, `closed` or `stuck`. A line that is there again, with `rerun`, says that GitHub was asked to
+run a commit's job once more: {commit: job}, with 0 for the job once hopper doesn't wait for a new one. `waits` says why it didn't go on. `ended` has no slice: it says why a whole
 run did. What a line lacks is None.
 """
 
@@ -108,7 +109,8 @@ class Log:
         for e in (e for e in (self.read() if events is None else events) if e["slice"] == slice_id):
             what = e["what"]
             if what == "claim":
-                s = SimpleNamespace(step=what, base=e["base"], heads=[e["base"]], models=[], failed=[], taken=None, reason=None, pr=None, pull=None)
+                s = SimpleNamespace(step=what, base=e["base"], heads=[e["base"]], models=[], failed=[], reruns={}, taken=None, reason=None,
+                                    pr=None, pull=None)
             elif not s or what == "lost":
                 s = None
             elif what == "start" and e["job"] == "worker":
@@ -116,6 +118,7 @@ class Log:
             elif what == "end" and e["void"]:  # it didn't start
                 s.models, s.step = s.models[:-1], s.before
             elif what not in ("start", "end", "waits"):
+                s.reruns.update(e["rerun"] or {})
                 s.step, s.reason, s.pr, s.pull = what, e["reason"], e["pr"] or s.pr, e["pull"] or s.pull
                 if what == "taken":
                     s.taken, s.heads, s.base = e, [*s.heads, e["head"]], e["base"] or s.base

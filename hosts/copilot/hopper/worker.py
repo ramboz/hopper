@@ -24,7 +24,8 @@ def find_plugin():
     folder = os.environ.get("HOPPER_JIG")
     if not folder:
         with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
-            plugins = json.loads((Path.home() / ".claude/plugins/installed_plugins.json").read_text())["plugins"]
+            config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            plugins = json.loads((config / "plugins/installed_plugins.json").read_text())["plugins"]
             found = [x for name, entries in plugins.items() if name.startswith("jig-lean@") for x in entries]
             folder = max(found, key=lambda x: x["lastUpdated"])["installPath"]
     if not folder or not Path(folder, ".claude-plugin/plugin.json").is_file():

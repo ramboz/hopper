@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 from collections import Counter
@@ -24,6 +25,7 @@ PREFIX = re.compile(r"(feat|fix|perf|docs|chore|refactor|test|build|ci|style|rev
 LONGEST_TITLE = 256  # GitHub refuses a longer one
 FOREIGN = "somebody else has pushed to its branch"
 AGAIN = "start it again on GitHub, then `hopper run`"
+NO_VERDICT = ("cancelled", "timed_out", "startup_failure", "stale")  # GitHub ended the job, not servo
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 
 
@@ -88,6 +90,8 @@ class Hopper:
         """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
         project = self.project
         check_limit(project.settings, project.review_cap, project.rounds, project.branch)
+        if gone := self.missing():
+            raise Stop(gone[0])
         self.plugin = worker.find_plugin()
         if wrong := judge(project, project.main)[2]:
             raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")
@@ -367,20 +371,28 @@ class Hopper:
         self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
 
     def check(self, piece, state):
-        ended = trouble = None
+        job = ended = trouble = None
+        head = state.heads[-1]
+        old = state.reruns.get(head)  # the job that hopper asked GitHub to run again
         for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
             sleep(PAUSE * bool(n))
             with suppress(Stop):  # GitHub may be back in a moment
-                job, ended = self.github.check(state.heads[-1])
+                job, ended = self.github.check(head)
+                ended = None if job == old else ended  # for a moment GitHub shows only the old run
                 trouble = None if job else self.github.pull(state.pull)[1]
             if ended or trouble == "dirty":
                 break
             if trouble == "behind" and self.update(piece.id, state):
                 return
+        if not ended and old and job == old:
+            self.rerun(piece, state, 0)
+            raise Stop(f"GitHub hasn't started the job `servo` again: {AGAIN}")
         if not ended:
             why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
             raise Stop(f"the job `servo` hasn't ended, or there is none: {why}")
-        if ended not in ("success", "failure"):  # cancelled, say. GitHub does nothing more by itself
+        if ended in NO_VERDICT and old is None:
+            return self.restart(piece, state, job, ended)
+        if ended not in ("success", "failure"):  # again, or skipped, say. GitHub does nothing more by itself
             raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict: {AGAIN}")
         if ended == "success":
             return state.step == "reviewed" or self.done("checked", piece, state.tries, "the check has passed")
@@ -389,6 +401,20 @@ class Hopper:
             reasons = self.github.refusals(job)
         self.failed(piece, state.tries, reasons or "the check `servo` has failed, and its reasons can't be read. Run all that servo.json "
                     "names, and compare the work with the slice again")
+
+    def restart(self, piece, state, job, ended):
+        """Ask GitHub to run the job again, once for a commit. `drive` then waits for the new run."""
+        self.rerun(piece, state, job)  # first: a hopper that is killed here mustn't ask a second time
+        try:
+            self.github.gh("api", "-X", "POST", f"{self.github.root}/actions/jobs/{job}/rerun")
+        except Stop as e:
+            self.rerun(piece, state, 0)
+            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict, and it can't be run again ({e}): {AGAIN}") from None
+        say(f"{piece.id}: the job `servo` ended as `{ended}`, which is no verdict: GitHub is asked to run it again")
+
+    def rerun(self, piece, state, job):
+        """In the log as the last line once more, so that it stays the step, for gauge too."""
+        self.log.add(state.step, piece.id, state.tries, reason=state.reason, pr=state.pr, pull=state.pull, rerun={state.heads[-1]: job})
 
     def review(self, piece, state):
         cost, cap, limit = None, self.project.review_cap, self.project.settings["max_usd_per_day"]
@@ -497,16 +523,29 @@ class Hopper:
         return "the next `hopper run` brings it up to date, and has it checked and reviewed again" if first else (
             "hopper brings it up to date when no other one waits that can be merged")
 
+    def missing(self):
+        """What `run` misses on this computer, in the words that it stops with. Nothing is run for it."""
+        wrong, name = [], servo()[0]
+        try:
+            worker.find_plugin()
+        except Stop as e:
+            wrong.append(str(e))
+        if not shutil.which(name):
+            wrong.append(f"the command {name} is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO")
+        return wrong
+
     def status(self, as_json):
         self.project.read()
         rows, free = self.rows(), self.project.choose()[0]
         used, limit = round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
         if as_json:
             return print(json.dumps({"slices": rows, "next": free[0].id if free else None, "used_today_usd": used, "max_usd_per_day": limit,
-                                     "unreadable_lines": self.log.unreadable}, indent=2))
+                                     "unreadable_lines": self.log.unreadable, "missing": self.missing()}, indent=2))
         for row in rows:
             if row["state"] != "merged":
                 print(clean(line(row) + f"\n  next: {row['next']}" * bool(row["next"])))
+        for words in self.missing():
+            print(clean(words))
         print(clean(f"next slice: {f'{free[0].id}, {free[0].title}' if free else 'none'}") + f"\nused today: ${used:.2f} of ${limit:.2f}")
 
 

@@ -48,6 +48,8 @@ export HOPPER_SERVO="/path/to/servo/check/servo"
 export HOPPER_JIG="/path/to/jig/v3/lean"
 ```
 
+It looks for the plugin in `~/.claude`, or where `CLAUDE_CONFIG_DIR` points if that is set.
+
 hopper works for the default branch of your project. For a pilot, `export HOPPER_BRANCH="lean-pilot"` names another: hopper reads the settings and slices there, opens the pull requests
 against it, and never pushes to it.
 
@@ -89,7 +91,7 @@ Run them in your clone of the project. The command is `hosts/claude/bin/hopper` 
 |---|---|
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, and what was spent today. `--json` has the same as data |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and whether `servo` or `jig-lean` isn't found. `--json` has the same as data |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
 
@@ -101,7 +103,8 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 - **If GitHub says that a pull request is behind main**, hopper merges main into its branch, without running anything of your project, and has it checked and reviewed again. Of
   those that wait for you, each run does that for one, the first, and only if you can't merge another one yet: each merge puts the others behind again, and each review costs money.
   It leaves alone what you have pushed to, what is stuck or stopped, and what you accepted without a review.
-- **If a check ended without a verdict**, because it was cancelled, say, hopper doesn't wait for it. Start it again on GitHub, then `hopper run`.
+- **If GitHub ended a check without a verdict**, as `cancelled`, `timed_out`, `startup_failure` or `stale`, hopper asks it once to run the job again, and waits for
+  that. If there is still no verdict, GitHub refuses, or the job ended in another way without one, such as `skipped`, the pull request waits: start it again on GitHub, then `hopper run`.
 - **If a check is started again** after it passed, hopper waits for it again. It merges nothing whose check isn't green at that moment.
 - **If the whole run ends early**, by the day's limit or because something is wrong, it names each slice that it kept back, and why. The log has a line
   `ended` with the reason.

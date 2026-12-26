@@ -354,6 +354,8 @@ def test_the_status(busy):
         "001-03: not started. waits for 001-01",
         "001-04: claimed by another computer",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
+        "the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it",
+        "the command /no/servo is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO",
         "next slice: 001-05, The next one",
         "used today: $0.85 of $10.00"]
 
@@ -363,7 +365,7 @@ def test_the_status_as_data(busy):
     git("update-ref", "-d", "refs/heads/hopper/001-02", cwd=busy.bare)  # as the owner merges it
     data = json.loads(busy.run("status", "--json"))
     rows = {row["slice"]: row for row in data.pop("slices")}
-    assert data == {"next": "001-05", "used_today_usd": 0.85, "max_usd_per_day": 10.0, "unreadable_lines": 0}
+    assert data == {"next": "001-05", "used_today_usd": 0.85, "max_usd_per_day": 10.0, "unreadable_lines": 0, "missing": []}
     assert rows["001-02"] == {"slice": "001-02", "state": "merged", "tries": 1, "cost_usd": 0.35, "cost_known": True,
                               "pr": "https://github.example/pull/1", "reason": None, "next": None}
     assert rows["001-01"]["state"] == "stuck" and rows["001-01"]["reason"] and rows["001-01"]["pr"] is None

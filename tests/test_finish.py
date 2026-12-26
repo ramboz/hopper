@@ -438,7 +438,7 @@ ENDINGS = ["cancelled", "timed_out", "action_required", "startup_failure", "skip
 
 @pytest.mark.parametrize("how", ENDINGS)
 def test_a_job_that_ended_without_a_verdict_is_not_waited_for(ready, how):
-    ready.gh("if 'check-runs' in path: " + RED % how)
+    ready.gh("if 'check-runs' in path: " + RED % how + "\nif path.endswith('/rerun'): refuse('no')")  # some are asked to run again (006-03)
     out = ready.run()
     assert f"the job `servo` ended as `{how}`" in out and "start it again on GitHub, then `hopper run`" in out and "30 minutes" not in out
     assert sum("check-runs" in c[1] for c in ready.github["calls"]) == 1

@@ -11,6 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.pop("HOPPER_BRANCH", None)  # that of whoever runs a pilot, and the tests
+os.environ.pop("CLAUDE_CONFIG_DIR", None)  # or their plugins would be found
 MODEL = "claude-haiku-4-5"
 HOPPER = {"model": MODEL, "max_usd": 2.0, "max_usd_per_day": 10.0}
 SERVO = {"checks": {"unit": "true"}, "run_tests": "true {report} {files}", "owner_files": ["servo.json", "acceptance/**"],

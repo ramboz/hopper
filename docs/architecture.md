@@ -22,7 +22,9 @@ has the picture of all four. What has been tried for real is in
 Each step ends with a line in the log, and the next step is found from there. So a run goes on where a killed one was, on the same computer. A claim that the
 log doesn't know is another computer's, and is left alone.
 
-Before the review and right before the merge, hopper asks for the check `servo` again, as somebody may have started it once more. The review holds the lock of its slice, so
+Before the review and right before the merge, hopper asks for the check `servo` again, as somebody may have started it once more. If GitHub ended its job without a
+verdict (`cancelled`, `timed_out`, `startup_failure` or `stale`), hopper asks it once for each commit to run the job again, and notes that in the log before it asks, so that a kill
+doesn't have it ask twice. The review holds the lock of its slice, so
 if hopper is killed, no other hopper pays for a second one beside it. If GitHub says that the pull request is behind main, hopper merges main into it, in a repository without settings,
 so that no merge driver or hook runs, and goes back to step 6. The log then has a line `taken` with `base`, main's commit: what came from there isn't the worker's work. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
 

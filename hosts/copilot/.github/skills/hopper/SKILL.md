@@ -15,7 +15,7 @@ python3 "$(find -L "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" -maxdepth
 ```
 
 In place of `run`: `run --all` takes one slice after the other until none can be started. `status` costs nothing and changes nothing: what is claimed,
-stopped or stuck and why, what is next, and what was spent today.
+stopped or stuck and why, what is next, what was spent today, and whether `servo` or the plugin isn't found.
 
 
 These commands run the installed hopper. If this skill came from a `--plugin-dir` folder, or
@@ -29,6 +29,7 @@ folder this skill was loaded from.
 - **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
   another command for servo, and `$HOPPER_JIG` another folder for the plugin.
 - It first looks after pull requests that wait for the user: if none can be merged and one is behind main, it merges main into the first one and pays for a new review.
+- If GitHub ends the check without a verdict (cancelled, say), hopper asks it once to run it again, and waits.
 - It takes a while: for each try up to `minutes` for the worker, the same again for `setup`, and then the check and the review. Wait for it in the
   background, and don't start the work yourself. If it was stopped, run it again: it goes on where it was.
 - It says why each other ready slice is passed over. "nothing to start" is a normal end.
