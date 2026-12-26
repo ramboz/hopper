@@ -1,0 +1,188 @@
+diff --git a/README.md b/README.md
+index b2f7819..8cdcdbc 100644
+--- a/README.md
++++ b/README.md
+@@ -25,6 +25,7 @@ that time. The tests run with `pytest`.
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
++| `fare raise BRN-ULS 4` | raises every fare set for the route by 1 to 100 percent |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+@@ -45,7 +46,7 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
++**Fares.** Fares go in steps of 0.05. `fare raise` takes the percentage of each fare and rounds that rise. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+diff --git a/docs/specs/001-fare-raise/slice-01-fare-raise.md b/docs/specs/001-fare-raise/slice-01-fare-raise.md
+index f3852ef..0871682 100644
+--- a/docs/specs/001-fare-raise/slice-01-fare-raise.md
++++ b/docs/specs/001-fare-raise/slice-01-fare-raise.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -19,3 +19,9 @@ tests: acceptance/test_001_01.py
+ 7. A refused command changes no fare and writes nothing to the journal.
+ 8. The journal gets the new fares in cents under `fare BRN-ULS`, such as `adult=1300`.
+ 9. Bookings and waiting entries made before the raise keep their fare (ADR-0005). Quotes and bookings made after it use the raised fares.
++
++## Notes
++
++- `fare set` takes any text as a route. ADR-0006 keeps free text out of the journal, so `fare raise` writes `fare ? …` for a route that
++  is not in the form `BRN-ULS`. The fares are raised and printed as usual.
++- `fare set` itself still writes such a route into the journal. That is older than this slice and was left as it is.
+diff --git a/skerry/base.py b/skerry/base.py
+index 97ee3c8..f5b223a 100644
+--- a/skerry/base.py
++++ b/skerry/base.py
+@@ -35,6 +35,11 @@ def to_dt(stamp):
+     return datetime.strptime(stamp, STAMP)
+ 
+ 
++def is_route(text):
++    """Whether it has the form of a route code, such as BRN-ULS."""
++    return re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", text) is not None
++
++
+ def parse_time(text):
+     """Line time as typed, to a stamp."""
+     try:
+@@ -85,6 +90,14 @@ def percent(cents, pct):
+     return ((2 * cents * pct + 500) // 1000) * 5
+ 
+ 
++def parse_raise(text):
++    """A whole percentage from 1 to 100."""
++    match = re.fullmatch(r"0*([0-9]{1,3})", text.strip())
++    if not match or not 1 <= int(match.group(1)) <= 100:
++        raise BadInput(f"not a percentage: {text!r} (use a whole number from 1 to 100)")
++    return int(match.group(1))
++
++
+ def parse_length(text, zero=False):
+     """4.5 metres to 45 decimetres."""
+     match = re.fullmatch(r"(\d+)(?:\.(\d))?", text.strip())
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..1b3e9a9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -63,6 +63,11 @@ def cmd_fare_set(data, now, args):
+     return [f"{args.route} {args.kind} {show_money(cents)}"]
+ 
+ 
++def cmd_fare_raise(data, now, args):
++    new = fares.raise_fares(data, now, args.route, base.parse_raise(args.percent))
++    return [f"{args.route} {kind} {show_money(cents)}" for kind, cents in new.items()]
++
++
+ def cmd_fare_list(data, now, args):
+     return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+             for kind in fares.KINDS if kind in table]
+@@ -199,6 +204,9 @@ def build_parser():
+     c.add_argument("route")
+     c.add_argument("kind")
+     c.add_argument("amount")
++    c = add(fare, "raise", cmd_fare_raise, changes=True)
++    c.add_argument("route")
++    c.add_argument("percent")
+     add(fare, "list", cmd_fare_list)
+ 
+     c = add(commands, "quote", cmd_quote)
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..9296ec8 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -3,7 +3,7 @@
+ from datetime import date
+ 
+ from skerry import store
+-from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
++from skerry.base import BadInput, NotFound, SkerryError, is_route, line_day, percent
+ 
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+@@ -19,6 +19,18 @@ def set_fare(data, now, route, kind, cents):
+     store.note(data, now, "fare", route, **{kind: cents})
+ 
+ 
++def raise_fares(data, now, route, pct):
++    """Raises every fare set for a route. The new fares, in the order of the kinds."""
++    table = data["fares"].get(route)
++    if table is None:
++        raise NotFound(f"no fares for {route}")
++    new = {kind: table[kind] + percent(table[kind], pct) for kind in KINDS if kind in table}
++    table.update(new)
++    # fare set takes any text as a route, and the journal takes codes only (ADR-0006)
++    store.note(data, now, "fare", route if is_route(route) else "?", **new)
++    return new
++
++
+ def rates_for(data, sailing, vehicle):
+     """Today's rates for a sailing. A booking keeps them."""
+     route = sailing["route"]
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..22147f8 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -1,13 +1,11 @@
+ """Sailings: adding, delaying, listing."""
+ 
+-import re
+-
+ from skerry import store
+-from skerry.base import BadInput, SkerryError, add_minutes, minutes_between
++from skerry.base import BadInput, SkerryError, add_minutes, is_route, minutes_between
+ 
+ 
+ def add(data, now, route, departs, seats, deck_dm):
+-    if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
++    if not is_route(route):
+         raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
+     if seats < 1 or deck_dm < 0:
+         raise BadInput("a sailing needs at least one seat")
+diff --git b/tests/test_fare_raise.py b/tests/test_fare_raise.py
+new file mode 100644
+index 0000000..7757902
+--- /dev/null
++++ b/tests/test_fare_raise.py
+@@ -0,0 +1,31 @@
++from tests.helpers import Case
++
++
++class FareRaise(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_raises_set_fares_rounding_the_rise_halves_up(self):
++        self.ok("fare", "set", "AAA-BBB", "van", "2.50")
++        self.ok("fare", "set", "AAA-BBB", "adult", "12.50")
++        other = self.files()["fares"]["BRN-ULS"]
++        out = self.ok("fare", "raise", "AAA-BBB", "1")
++        self.assertEqual(out, "AAA-BBB adult 12.65\nAAA-BBB van 2.55\n")
++        self.assertEqual(self.files()["fares"]["AAA-BBB"], {"adult": 1265, "van": 255})
++        self.assertEqual(self.files()["fares"]["BRN-ULS"], other)
++        self.assertIn(" fare AAA-BBB adult=1265 van=255\n", (self.data / "journal.log").read_text(encoding="utf-8"))
++
++    def test_refuses_what_is_not_1_to_100(self):
++        before = self.files()
++        for typed in ("0", "101", "-4", "+4", "4.5", "4%", "four", "", "٤", "1_0", "9" * 5000):
++            with self.subTest(typed=typed[:8]):
++                self.refused("fare", "raise", "BRN-ULS", typed, code=2)
++        self.assertEqual(self.files(), before)
++
++    def test_keeps_free_text_out_of_the_journal(self):
++        self.ok("fare", "set", "Ada Holm", "adult", "10.00")
++        before = len((self.data / "journal.log").read_text(encoding="utf-8").splitlines())
++        self.assertEqual(self.ok("fare", "raise", "Ada Holm", "10"), "Ada Holm adult 11.00\n")
++        new = (self.data / "journal.log").read_text(encoding="utf-8").splitlines()[before:]
++        self.assertEqual([line.split(" ", 1)[1] for line in new], ["fare ? adult=1100"])

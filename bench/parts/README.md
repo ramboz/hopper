@@ -71,7 +71,7 @@ Real: the plugin with its hook, hopper's walls and its two tries, `servo check`,
 python3 bench/parts/grade.py                      # proves the hidden tests; free
 python3 bench/parts/run.py --dry                  # everything with a stand-in for the model; free
 python3 bench/parts/estimate.py                   # what the stages would cost; free
-PARTS_MODEL=… python3 bench/parts/run.py --stage pilot --budget 10    # paid; the budget can't be passed
+PARTS_MODEL=… python3 bench/parts/run.py --stage pilot --budget 10    # paid; the budget is for all calls together and can't be passed
 ```
 
 It needs Linux with `bubblewrap`, `socat`, `ripgrep` and `pytest`, and the jig and servo repositories beside this one (or `PARTS_JIG` and `PARTS_SERVO`). Interrupted runs go on where they stopped.

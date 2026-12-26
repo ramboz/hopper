@@ -1,0 +1,105 @@
+diff --git a/README.md b/README.md
+index b2f7819..d8f1cf0 100644
+--- a/README.md
++++ b/README.md
+@@ -25,6 +25,7 @@ that time. The tests run with `pytest`.
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
++| `fare raise BRN-ULS 4` | raises every fare of the route by that many percent |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+@@ -45,7 +46,7 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
++**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. `fare raise` takes a whole percentage above 0 and rounds each fare of the table this way. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..58a8939 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -63,6 +63,11 @@ def cmd_fare_set(data, now, args):
+     return [f"{args.route} {args.kind} {show_money(cents)}"]
+ 
+ 
++def cmd_fare_raise(data, now, args):
++    table = fares.raise_fares(data, now, args.route, args.percent)
++    return [f"{args.route} {kind} {show_money(table[kind])}" for kind in fares.KINDS if kind in table]
++
++
+ def cmd_fare_list(data, now, args):
+     return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+             for kind in fares.KINDS if kind in table]
+@@ -199,6 +204,9 @@ def build_parser():
+     c.add_argument("route")
+     c.add_argument("kind")
+     c.add_argument("amount")
++    c = add(fare, "raise", cmd_fare_raise, changes=True)
++    c.add_argument("route")
++    c.add_argument("percent", type=int)
+     add(fare, "list", cmd_fare_list)
+ 
+     c = add(commands, "quote", cmd_quote)
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..7de46ac 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -19,6 +19,19 @@ def set_fare(data, now, route, kind, cents):
+     store.note(data, now, "fare", route, **{kind: cents})
+ 
+ 
++def raise_fares(data, now, route, pct):
++    """Puts every fare of a route up by pct percent. Returns the new table."""
++    if pct <= 0:
++        raise BadInput("a raise is a whole percentage above 0")
++    table = data["fares"].get(route)
++    if table is None:
++        raise NotFound(f"no fares for {route}")
++    for kind, cents in table.items():
++        table[kind] = cents + percent(cents, pct)
++    store.note(data, now, "raise", route, pct=pct, **table)
++    return table
++
++
+ def rates_for(data, sailing, vehicle):
+     """Today's rates for a sailing. A booking keeps them."""
+     route = sailing["route"]
+diff --git b/tests/test_fares.py b/tests/test_fares.py
+new file mode 100644
+index 0000000..3854c63
+--- /dev/null
++++ b/tests/test_fares.py
+@@ -0,0 +1,28 @@
++from tests.helpers import Case
++
++
++class Raise(Case):
++    def test_raises_every_fare_of_the_route_only(self):
++        self.world()
++        other = self.files()["fares"]["BRN-TRV"]
++        out = self.ok("fare", "raise", "BRN-ULS", 4)
++        self.assertEqual(out.splitlines(), [
++            "BRN-ULS adult 13.00", "BRN-ULS child 6.50", "BRN-ULS bike 3.10", "BRN-ULS car 29.10", "BRN-ULS van 40.55"])
++        self.assertEqual(self.files()["fares"]["BRN-ULS"], {"adult": 1300, "child": 650, "bike": 310, "car": 2910, "van": 4055})
++        self.assertEqual(self.files()["fares"]["BRN-TRV"], other)
++        self.assertIn("raise BRN-ULS pct=4 adult=1300", self.ok("journal", "--last", 1))
++
++    def test_a_booking_keeps_its_fare(self):
++        self.world()
++        self.book("S001", "Ada")
++        self.ok("fare", "raise", "BRN-ULS", 4)
++        self.assertEqual(self.files()["bookings"][0]["rates"]["adult"], 1250)
++
++    def test_refusals_change_nothing(self):
++        self.world()
++        before = self.files()["fares"]
++        for pct in ("0", "-4", "2.5", "x"):
++            self.run_("fare", "raise", "BRN-ULS", pct)
++            self.assertEqual(self.files()["fares"], before)
++        self.refused("fare", "raise", "BRN-ULS", 0, code=2)
++        self.refused("fare", "raise", "BRN-XXX", 4, code=3)

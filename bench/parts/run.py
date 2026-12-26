@@ -43,20 +43,24 @@ class Void(Exception):
 
 
 class Purse:
-    """What may be spent. A session holds its whole cap before it starts, so the limit can't be passed."""
+    """What may be spent in all, with what earlier calls spent. A session holds its whole cap before it starts, so the limit can't be passed. If that
+    doesn't fit now, it waits until a running one has settled."""
 
-    def __init__(self, limit):
-        self.limit, self.spent, self.held, self.lock = limit, 0.0, 0.0, threading.Lock()
+    def __init__(self, limit, spent=0.0):
+        self.limit, self.spent, self.held, self.turn = limit, spent, 0.0, threading.Condition()
 
     def hold(self, cap):
-        with self.lock:
-            if round(self.spent + self.held + cap, 6) > self.limit:
-                raise SystemExit(f"the budget is used: ${self.spent:.2f} spent and ${self.held:.2f} held of ${self.limit:.2f}")
-            self.held += cap
+        with self.turn:
+            while round(self.spent + self.held + cap, 6) > self.limit:
+                if not self.held:
+                    raise SystemExit(f"the budget is used: ${self.spent:.2f} spent of ${self.limit:.2f}")
+                self.turn.wait()
+            self.held = round(self.held + cap, 6)
 
     def settle(self, cap, cost):
-        with self.lock:
-            self.held, self.spent = self.held - cap, self.spent + cost
+        with self.turn:
+            self.held, self.spent = round(self.held - cap, 6), self.spent + cost
+            self.turn.notify_all()
 
 
 def task(name):
@@ -507,7 +511,7 @@ def main():
     parser.add_argument("--setups", help="names with commas in between, instead of those of the stage")
     parser.add_argument("--tasks", help="only these, for a pilot or a dry run")
     parser.add_argument("--rounds", type=int, help="for a pilot")
-    parser.add_argument("--budget", type=float, help="dollars that this call may spend at most")
+    parser.add_argument("--budget", type=float, help="dollars that all paid runs together may cost, with those of earlier calls")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     only = args.tasks.split(",") if args.tasks else None
@@ -525,7 +529,9 @@ def main():
     todo = [j for j in jobs(args.stage, setups, args.rounds or (None if args.stage != "pilot" else 3)) if not only or j[1] in only]
     if args.stage == "2" and not summary.c_beats_a():
         parser.error("stage 2 runs only if stage 1 is complete and C beats A")
-    go(todo, os.environ["PARTS_MODEL"], Purse(args.budget), args.workers, frozen() if args.stage != "pilot" else None)
+    spent = sum(p["cost"] for p in read(RESULTS / "plans.jsonl")) + sum(r["own_cost"] for r in read(RESULTS / "runs.jsonl"))
+    print(f"${spent:.2f} spent before this call")
+    go(todo, os.environ["PARTS_MODEL"], Purse(args.budget, spent), args.workers, frozen() if args.stage != "pilot" else None)
     return 0
 
 
