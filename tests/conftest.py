@@ -177,7 +177,8 @@ NEEDS_MORE = {
     "test_a_stopped_hopper_stops_its_worker_and_counts_the_cap", "test_a_second_signal_does_not_save_the_worker",
     "test_a_signal_as_the_time_is_up_does_not_save_the_worker", "test_the_time_goes_on_while_the_computer_sleeps",
     # prove.py opens a port
-    "test_good_settings_pass", "test_what_is_wrong_is_said"}
+    "test_good_settings_pass", "test_what_is_wrong_is_said", "test_it_says_what_it_is_doing_and_how_long_each_part_took",
+    "test_a_command_that_never_ends_is_told_from_one_that_never_ran"}
 
 
 def _walled():

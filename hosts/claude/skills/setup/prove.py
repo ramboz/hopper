@@ -6,8 +6,9 @@
 A pretend slice is planned and built in copies of the project, judged by `servo check`, and its commands are run behind the
 walls that hopper puts around a worker. It costs nothing: a stand-in answers Claude Code in place of a model, and no login is
 used. It pushes nothing and changes nothing in the project. But as `servo check` always does, it runs the project's
-commands as you. FILE is an acceptance test for the project's test runner that passes only if there is a `pretend.txt` in the
-folder that the tests run in. The second argument is the name it gets.
+commands as you. They run three times, so it says what it is doing, and how long each part took. FILE is an acceptance test
+for the project's test runner that passes only if there is a `pretend.txt` in the folder that the tests run in. The second
+argument is the name it gets.
 
 Exit 0: all is well. 1: something isn't, and the last lines say what.
 """
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,8 +35,13 @@ TITLE = "feat: pretend (999-01)"
 wrong = []
 
 
-def tell(good, what, output=""):
-    print(f"{'ok' if good else 'WRONG':<7}{what}", flush=True)
+def begin(what):
+    print(f"{'...':<7}{what}", flush=True)
+    return time.time()
+
+
+def tell(good, what, output="", seconds=None):
+    print(f"{'ok' if good else 'WRONG':<7}{what}" + (f" ({seconds:.0f} s)" if seconds is not None else ""), flush=True)
     if not good:
         wrong.append(what)
         print("\n".join(f"       | {line}" for line in output.strip().splitlines()[-40:]))
@@ -79,16 +86,18 @@ def judge(copy, name):
     code, _, said = check(copy, "--static", "--head", "plan")
     if not tell(code == 3, "servo can work with servo.json", said):
         return False
+    began = begin("servo judges a finished slice: setup, checks and its acceptance test")
     code, _, said = check(copy, "--head", "hopper/999-01", "--title", TITLE)
-    tell(code == 0, "servo passes a finished slice: setup, checks and its acceptance test", said)
+    tell(code == 0, "servo passes a finished slice: setup, checks and its acceptance test", said, time.time() - began)
+    began = begin("servo judges a slice whose acceptance test has to fail: all of it again")
     code, reasons, said = check(copy, "--head", "bad", "--branch", "hopper/999-01", "--title", TITLE)
     caught = code == 1 and any(name in line and "tests failed" in line for line in reasons)
-    tell(caught, "servo refuses a slice whose acceptance test fails", said)
+    tell(caught, "servo refuses a slice whose acceptance test fails", said, time.time() - began)
     return True
 
 
-def stand_in(commands):
-    """Answers in place of the model, and has Claude Code run each command, one after another."""
+def stand_in(commands, started):
+    """Answers in place of the model, and has Claude Code run each command, one after another. `started` gets the time of each."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -102,8 +111,10 @@ def stand_in(commands):
             turn = sum(m["role"] == "assistant" for m in asked.get("messages", []))
             block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "done"}, "end_turn"
             if asked.get("tools") and turn < len(commands):
+                if turn not in started:
+                    started[turn] = begin(f"behind the walls: {list(commands)[turn]}")
                 block, stop = {"type": "tool_use", "id": f"toolu_{turn}", "name": "Bash", "input": {}}, "tool_use"
-                delta = {"type": "input_json_delta", "partial_json": json.dumps({"command": commands[turn], "timeout": 600000})}
+                delta = {"type": "input_json_delta", "partial_json": json.dumps({"command": list(commands.values())[turn], "timeout": 600000})}
             events = [
                 {"type": "message_start", "message": {
                     "id": f"msg_{turn}", "type": "message", "role": "assistant", "model": asked.get("model"), "content": [],
@@ -125,12 +136,14 @@ def stand_in(commands):
 
 def rehearse(copy, place, wanted, rules, name):
     """hopper's own steps for a try, up to the worker, and then the project's commands in the worker's place."""
+    setup = "`setup` of hopper.json, in the worker's environment"
     base, head = (git("rev-parse", branch, cwd=copy) for branch in ("plan", "hopper/999-01"))
+    began = begin(setup)
     try:
         clone, temp = worker.make_clone(SimpleNamespace(settings=wanted, branch="plan", repo=copy / ".git"), place, "999-01", base, head)
     except NotStarted as e:
-        return tell(False, "`setup` of hopper.json, in the worker's environment", str(e))
-    tell(True, "`setup` of hopper.json, in the worker's environment")
+        return tell(False, setup, str(e), time.time() - began)
+    tell(True, setup, seconds=time.time() - began)
     left = git("status", "--porcelain", cwd=clone)
     tell(not left, "what `setup` makes is in .gitignore, so no worker commits it", left)
 
@@ -139,15 +152,20 @@ def rehearse(copy, place, wanted, rules, name):
     commands["the acceptance test"] = rules["run_tests"].replace("{report}", str(out / "report.xml")).replace("{files}", name)
     for n, command in enumerate(commands.values()):
         (out / f"{n}.sh").write_text(command + "\n")
-    server = stand_in([f"/bin/sh {out}/{n}.sh > {out}/{n}.out 2>&1; echo $? > {out}/{n}.code" for n in range(len(commands))])
+    started = {}
+    server = stand_in({what: f"/bin/sh {out}/{n}.sh > {out}/{n}.out 2>&1; echo $? > {out}/{n}.code" for n, what in enumerate(commands)}, started)
     argv, env = walls.command(clone, temp, wanted["model"], 0.01, wanted["hosts"], worker.find_plugin(), wanted["tools"])
     env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", ANTHROPIC_API_KEY="stand-in")
     code, said, errors = worker.supervise(argv, clone, env, wanted["minutes"], "Run the checks.", clone)
     server.shutdown()
     for n, what in enumerate(commands):
-        ended = (out / f"{n}.code").read_text().strip() if (out / f"{n}.code").exists() else None
-        output = (out / f"{n}.out").read_text(errors="replace") if ended else f"it did not run. Claude Code: {code}\n{errors}\n{said[-600:]}"
-        tell(ended == "0", f"behind the walls: {what}", output)
+        last = out / f"{n}.code"
+        ended = last.read_text().strip() if last.exists() else None
+        seconds = last.stat().st_mtime - started[n] if ended and n in started else None
+        why = (f"it did not end. One command of a worker may take 10 minutes, and all of them {wanted['minutes']} (`minutes`)" if n in started
+               else "it did not run")
+        output = (out / f"{n}.out").read_text(errors="replace") if ended else f"{why}. Claude Code: {code}\n{errors}\n{said[-600:]}"
+        tell(ended == "0", f"behind the walls: {what}", output, seconds)
 
 
 def main():

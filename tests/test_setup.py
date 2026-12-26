@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -62,7 +63,9 @@ def prove(tmp_path):
     (tmp_path / "plugin/.claude-plugin").mkdir(parents=True)
     (tmp_path / "plugin/.claude-plugin/plugin.json").write_text("{}")
     (tmp_path / "pretend.sh").write_text(TEST)
-    git("init", "-q", "-b", "main", str(top), cwd=tmp_path)
+    git("init", "-q", "-b", "trunk", str(top), cwd=tmp_path)  # not every default branch is called main
+    git("commit", "-q", "--allow-empty", "-m", "the project", cwd=top)
+    git("checkout", "-q", "-b", "setup/hopper", cwd=top)
     env = {**os.environ, **GIT, "PATH": f"{bin_}:{os.environ['PATH']}", "HOPPER_SERVO": str(bin_ / "servo"), "HOPPER_JIG": str(tmp_path / "plugin")}
 
     def run(servo=None, hopper=None):
@@ -72,7 +75,7 @@ def prove(tmp_path):
         git("add", "-A", cwd=top)
         git("commit", "-qm", "set up", cwd=top)
         before = git("for-each-ref", cwd=top)
-        done = subprocess.run([sys.executable, str(SKILL / "prove.py"), "main", "acceptance/test_999_01.sh", str(tmp_path / "pretend.sh")],
+        done = subprocess.run([sys.executable, str(SKILL / "prove.py"), "setup/hopper", "acceptance/test_999_01.sh", str(tmp_path / "pretend.sh")],
                               cwd=top, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         assert "Traceback" not in done.stdout, done.stdout
         assert (git("for-each-ref", cwd=top), git("status", "--porcelain", cwd=top)) == (before, "")  # the project is as it was
@@ -84,6 +87,23 @@ def test_good_settings_pass(prove):
     code, said = prove(hopper={"setup": "true"})
     assert code == 0 and "All is well." in said and "WRONG" not in said, said
     assert "behind the walls: check unit" in said and "behind the walls: the acceptance test" in said
+
+
+def test_it_says_what_it_is_doing_and_how_long_each_part_took(prove):
+    """The tests run three times, and a slow suite must not look like one that hangs."""
+    slow = "behind the walls: check slow"
+    code, said = prove(servo={"checks": {"slow": 'test -z "$BEHIND_WALLS" || sleep 2', "quick": "true"}}, hopper={"setup": "true"})
+    assert code == 0, said
+    lines = said.splitlines()
+    ends = [n for n, line in enumerate(lines) if line.startswith("ok") and re.search(r"\(\d+ s\)$", line)]
+    assert len(ends) == 6 and all(lines[n - 1].startswith("...") for n in ends[:3]), said  # servo twice, `setup`, two checks, the acceptance test
+    took = next(line for line in lines if line.startswith("ok") and slow in line)
+    assert 2 <= int(took.split("(")[1].split()[0]) < 10 and lines.index(f"...    {slow}") < lines.index(took), said
+
+
+def test_a_command_that_never_ends_is_told_from_one_that_never_ran(prove):
+    code, said = prove(servo={"checks": {"unit": 'test -z "$BEHIND_WALLS" || kill -9 $PPID'}})
+    assert code == 1 and "it did not end" in said and "10 minutes" in said and "it did not run" not in said, said
 
 
 @pytest.mark.parametrize("more, reason", [
@@ -135,6 +155,7 @@ def test_a_late_event_for_an_old_commit_doesnt_cancel_the_check_of_the_new_one()
 def test_the_branch_rules_let_nobody_around_them():
     rules = json.loads((SKILL / "ruleset.json").read_text())
     checks = next(r["parameters"] for r in rules["rules"] if r["type"] == "required_status_checks")
+    assert rules["conditions"]["ref_name"]["include"] == ["~DEFAULT_BRANCH"]  # whatever its name
     assert rules["bypass_actors"] == [] and checks["strict_required_status_checks_policy"]
     assert [c["context"] for c in checks["required_status_checks"]] == ["servo", "servo-review"]
 
@@ -157,3 +178,10 @@ def test_no_command_the_skill_recommends_runs_pytest_as_a_module():
     cells = [x for line in text.splitlines() if line.startswith("|") for x in line.split("`")[1::2]]
     assert not [c for c in [*blocks, *cells] if "-m pytest" in c]
     assert 'pythonpath = ["."]' in text
+
+
+def test_no_command_of_the_skill_takes_the_default_branch_for_main():
+    text = (SKILL / "SKILL.md").read_text()
+    code = [*text.split("```")[1::2], *re.sub(r"```.*?```", "", text, flags=re.S).split("`")[1::2]]
+    assert not [c for c in code if re.search(r"\bmain\b", c)] and "branches/MAIN/protection" in text
+    assert not re.search(r"\bmain\b", (SKILL / "servo.yml").read_text())
