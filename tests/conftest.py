@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -162,8 +163,44 @@ sys.exit(code)
 '''
 
 
+# hopper itself runs these tests too, when it has a worker build a slice. The walls around that worker close /tmp, `ps` and every port. There,
+# hopper gets another folder and a `ps` that sees nothing, and the tests in NEEDS_MORE are skipped. servo runs all of them on GitHub.
+BEHIND_WALLS = """import os, tempfile
+from hopper import walls
+tempfile.mkdtemp = (lambda make: lambda suffix=None, prefix=None, dir=None: make(suffix, prefix, dir if dir != "/tmp" else None))(tempfile.mkdtemp)
+walls.LONGEST_TMP = len(os.path.realpath(tempfile.gettempdir())) + 20
+"""
+NEEDS_MORE = {
+    # hopper has to see the processes that a worker left
+    "test_a_worker_that_is_left_over_is_stopped_and_counts", "test_a_worker_that_is_left_over_is_stopped_though_the_pull_request_is_closed",
+    "test_out_of_time_stops_everything_that_the_worker_started", "test_what_still_runs_after_a_good_end_is_stopped_too",
+    "test_a_stopped_hopper_stops_its_worker_and_counts_the_cap", "test_a_second_signal_does_not_save_the_worker",
+    "test_a_signal_as_the_time_is_up_does_not_save_the_worker", "test_the_time_goes_on_while_the_computer_sleeps",
+    # prove.py opens a port
+    "test_good_settings_pass", "test_what_is_wrong_is_said"}
+
+
+def _walled():
+    try:
+        os.rmdir(tempfile.mkdtemp(dir="/tmp"))
+    except PermissionError:
+        return True
+    return False
+
+
+WALLED = _walled()
+if WALLED:
+    exec(BEHIND_WALLS)
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if WALLED and item.originalname in NEEDS_MORE:
+            item.add_marker(pytest.mark.skip(reason="needs more than the walls around a worker let through"))
+
+
 # hopper, but without the pauses between its questions to GitHub.
-QUICK = """import sys
+QUICK = BEHIND_WALLS * WALLED + """import sys
 import hopper.run
 from hopper.cli import main
 hopper.run.PAUSE, hopper.run.POLLS = 0, 3
@@ -190,6 +227,8 @@ class World:
             (self.bin / name).write_text(f"#!{sys.executable}\n{text}")
             (self.bin / name).chmod(0o755)
         (self.bin / "lsof").symlink_to("/usr/bin/true")  # the real one takes long, and only one test needs it
+        if WALLED:
+            (self.bin / "ps").symlink_to("/usr/bin/true")
         self.act("build()")
         self.plugin = tmp / "plugin"
         (self.plugin / ".claude-plugin").mkdir(parents=True)
