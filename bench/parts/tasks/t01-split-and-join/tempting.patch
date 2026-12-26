@@ -1,0 +1,126 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f6b973f 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,8 @@ that time. The tests run with `pytest`.
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
++| `split B0001 --name N --contact C [--adults N] [--children N] [--infants N]` | gives those people a booking of their own on the same sailing |
++| `join B0001 B0002` | puts the second booking into the first |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..8265c87 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -92,6 +92,16 @@ def cmd_cancel(data, now, args):
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+ 
+ 
++def cmd_split(data, now, args):
++    new = desk.split(data, now, args.booking, args.name, args.contact, get_party(args))
++    return [f"{new['id']} split off {args.booking}"]
++
++
++def cmd_join(data, now, args):
++    desk.join(data, now, args.booking, args.other)
++    return [f"{args.other} joined to {args.booking}"]
++
++
+ def cmd_show(data, now, args):
+     b = store.find(data["bookings"], args.booking, "booking")
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+@@ -213,6 +223,16 @@ def build_parser():
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
++    c = add(commands, "split", cmd_split, changes=True)
++    c.add_argument("booking")
++    c.add_argument("--name", required=True)
++    c.add_argument("--contact", required=True)
++    c.add_argument("--adults", type=int, default=1)
++    c.add_argument("--children", type=int, default=0)
++    c.add_argument("--infants", type=int, default=0)
++    c = add(commands, "join", cmd_join, changes=True)
++    c.add_argument("booking")
++    c.add_argument("other")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..e61dfe1 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -62,6 +62,50 @@ def change(data, now, bid, sid):
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
++def split(data, now, bid, name, contact, party):
++    """Gives some of the people a booking of their own. Returns the new booking."""
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking)
++    sailings.check_open(store.find(data["sailings"], booking["sailing"], "sailing"))
++    if not name.strip():
++        raise BadInput("a booking needs a name")
++    bookings.check_party(party)
++    rest = {kind: count - party[kind] for kind, count in booking["party"].items()}
++    if min(rest.values()) < 0:
++        raise SkerryError(f"{bid} has not that many people")
++    bookings.check_party(rest)
++    rates = {**booking["rates"], "vehicle": 0}
++    share = fares.total(rates, party)
++    new = bookings.make(data, now, booking["sailing"], name, contact, party, None, rates)
++    booking["party"] = rest
++    bookings.pay(booking, now, "split", -share)
++    store.note(data, now, "split", bid, to=new["id"], people=bookings.people(party), cents=share)
++    return new
++
++
++def join(data, now, bid, other_id):
++    """Puts the second booking into the first."""
++    booking = store.find(data["bookings"], bid, "booking")
++    other = store.find(data["bookings"], other_id, "booking")
++    check_status(booking)
++    check_status(other)
++    if booking is other or booking["sailing"] != other["sailing"]:
++        raise SkerryError(f"{bid} and {other_id} can't be joined")
++    sailings.check_open(store.find(data["sailings"], booking["sailing"], "sailing"))
++    if booking["vehicle"] and other["vehicle"]:
++        raise SkerryError("a booking has only one vehicle")
++    booking["party"] = {kind: count + other["party"][kind] for kind, count in booking["party"].items()}
++    if other["vehicle"]:
++        booking["vehicle"] = other["vehicle"]
++        booking["rates"]["vehicle"] = other["rates"]["vehicle"]
++    money = bookings.paid(other)
++    bookings.pay(other, now, "join", -money)
++    bookings.pay(booking, now, "join", money)
++    other["status"] = "cancelled"
++    store.note(data, now, "join", bid, **{"from": other_id}, people=bookings.people(other["party"]), cents=money)
++    return booking
++
++
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..2d20eed 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -38,6 +38,15 @@ class Booking(Case):
+             self.book("S001", "Ada Holm")
+             self.assertIn(f"{back} paid back", self.ok("cancel", f"B000{number}", now=now))
+ 
++    def test_split_and_join(self):
++        self.book("S001", "Ada Holm", 3, "--children", 1)
++        self.ok("split", "B0001", "--children", 1, "--name", "Bo Lund", "--contact", "x")
++        self.assertIn("Paid      25.00", self.ok("show", "B0001"))
++        self.assertIn("Paid      18.75", self.ok("show", "B0002"))
++        self.ok("join", "B0001", "B0002")
++        self.assertIn("Paid      43.75", self.ok("show", "B0001"))
++        self.assertIn("1 bookings, 4 people", self.ok("manifest", "S001"))
++
+     def test_checkin_window(self):
+         self.book("S001", "Ada Holm")
+         self.refused("checkin", "B0001", now="2031-05-01 06:59")

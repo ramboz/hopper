@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index b2f7819..53c844d 100644
+index ee5cde6..69902d9 100644
 --- a/README.md
 +++ b/README.md
 @@ -22,7 +22,7 @@ that time. The tests run with `pytest`.
@@ -7,42 +7,45 @@ index b2f7819..53c844d 100644
  | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
  | `sailing delay S001 180` | it leaves that many minutes later |
 -| `sailing cancel S001` | cancels it and refunds everybody |
-+| `sailing cancel S001 [--move-to S002]` | cancels it and refunds everybody; with `--move-to`, whoever fits goes to that sailing instead |
++| `sailing cancel S001 [--move-to S002 S003]` | cancels it and refunds everybody; with `--move-to`, moves them to the first of these sailings with room and refunds the others |
  | `sailing close S001` | closes it and prints who is aboard |
  | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
  | `fare list` | the fare table |
-@@ -49,10 +49,11 @@ that time. The tests run with `pytest`.
- Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
- joined.
- 
--**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
--A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
--advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
--you add `--all`.
-+**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two
-+fares. A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours
-+count to the advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. With `--move-to`, whoever fits goes to that sailing
-+first, by number, at the fare they have, and checks in again there; nobody is moved to a sailing that has a waiting list. Cancelled bookings stay in the file; `bookings` leaves
-+them out unless you add `--all`.
+@@ -54,6 +54,8 @@ A customer who cancels gets back, of what they paid: all of it 48 hours or more
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
++With `sailing cancel --move-to` we move people instead, in the order they booked, each to the first of the sailings that has room and no waiting list. They keep the fare they
++have, with nothing to pay and nothing back, and have to check in again. Whoever fits nowhere gets everything back. If one of the sailings takes no more bookings, the command is refused.
  
  **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
  0.5 m. A booking needs at least one adult.
+@@ -63,7 +65,7 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ 
+ **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+-frees them.
++frees them. When `sailing cancel --move-to` cancels a sailing, whoever waits for it goes to the end of the list of the first sailing named, at the fare they joined at.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
 diff --git a/skerry/cli.py b/skerry/cli.py
-index 0106f33..e460101 100644
+index 0106f33..8f8a53c 100644
 --- a/skerry/cli.py
 +++ b/skerry/cli.py
-@@ -48,8 +48,8 @@ def cmd_sailing_delay(data, now, args):
+@@ -48,8 +48,9 @@ def cmd_sailing_delay(data, now, args):
  
  
  def cmd_sailing_cancel(data, now, args):
 -    count, cents = desk.cancel_sailing(data, now, args.sailing)
 -    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
-+    moved, count, cents = desk.cancel_sailing(data, now, args.sailing, args.move_to)
-+    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back", *(f"{bid} moved to {args.move_to}" for bid in moved)]
++    count, cents, moved, promoted = desk.cancel_sailing(data, now, args.sailing, args.move_to)
++    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back",
++            *(f"{bid} moved to {sid}" for bid, sid in moved), *promoted_lines(promoted)]
  
  
  def cmd_sailing_close(data, now, args):
-@@ -191,8 +191,10 @@ def build_parser():
+@@ -191,8 +192,10 @@ def build_parser():
      c = add(sailing, "delay", cmd_sailing_delay, changes=True)
      c.add_argument("sailing")
      c.add_argument("minutes", type=int)
@@ -50,69 +53,164 @@ index 0106f33..e460101 100644
 -        add(sailing, name, run, changes=True).add_argument("sailing")
 +    c = add(sailing, "cancel", cmd_sailing_cancel, changes=True)
 +    c.add_argument("sailing")
-+    c.add_argument("--move-to", metavar="SAILING")
++    c.add_argument("--move-to", nargs="+", default=[], metavar="SAILING")
 +    add(sailing, "close", cmd_sailing_close, changes=True).add_argument("sailing")
  
      fare = add_group("fare")
      c = add(fare, "set", cmd_fare_set, changes=True)
 diff --git a/skerry/desk.py b/skerry/desk.py
-index ab9425b..f6374ff 100644
+index ab9425b..dbe4fe2 100644
 --- a/skerry/desk.py
 +++ b/skerry/desk.py
-@@ -76,19 +76,32 @@ def _cancelled(data, now, booking, refund):
+@@ -12,6 +12,11 @@ def check_bookable(sailing, now):
+         raise SkerryError(f"booking for {sailing['id']} has ended")
+ 
+ 
++def has_space(data, sailing, party, vehicle):
++    """While anybody waits, the free places are not for others."""
++    return not waitlist.waiting(data, sailing["id"]) and bookings.fits(data, sailing, party, vehicle)
++
++
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
+@@ -76,19 +81,37 @@ def _cancelled(data, now, booking, refund):
      store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
  
  
 -def cancel_sailing(data, now, sid):
 -    """Everybody gets everything back. Returns how many bookings, and how much."""
-+def cancel_sailing(data, now, sid, target=None):
-+    """Whoever fits on the target goes there at the fare they have, everybody else gets everything back.
++def cancel_sailing(data, now, sid, targets=()):
++    """Moves everybody to the first of the targets with room, and gives the others everything back.
 +
-+    Returns the numbers that moved, how many bookings were refunded, and how much.
-+    """
++    Returns how many bookings were refunded, how much, who moved where, and who came off the waiting list of the first target."""
      sailing = store.find(data["sailings"], sid, "sailing")
      sailings.check_open(sailing)
--    count = cents = 0
-+    new = store.find(data["sailings"], target, "sailing") if target else None
-+    if new is sailing:
-+        raise SkerryError(f"{sid} is the sailing to cancel")
-+    if new:
-+        check_bookable(new, now)
-+    moved, count, cents = [], 0, 0
-     for booking in bookings.taken(data, sid):
-+        if new and not waitlist.waiting(data, target) and bookings.fits(data, new, booking["party"], booking["vehicle"]):
-+            booking["sailing"], booking["status"] = target, "booked"
-+            store.note(data, now, "move", booking["id"], **{"from": sid}, to=target)
-+            moved.append(booking["id"])
-+            continue
-         refund = bookings.paid(booking)
-         _cancelled(data, now, booking, refund)
-         count, cents = count + 1, cents + refund
-     waitlist.lapse(data, now, sid)
++    others = [store.find(data["sailings"], target, "sailing") for target in targets]
++    for other in others:
++        if other is sailing:
++            raise BadInput(f"{sid} can't take its own bookings")
++        check_bookable(other, now)
+     count = cents = 0
+-    for booking in bookings.taken(data, sid):
+-        refund = bookings.paid(booking)
+-        _cancelled(data, now, booking, refund)
+-        count, cents = count + 1, cents + refund
+-    waitlist.lapse(data, now, sid)
++    moved, promoted = [], []
++    for booking in sorted(bookings.taken(data, sid), key=lambda b: (b["booked_at"], b["id"])):
++        new = next((s for s in others if has_space(data, s, booking["party"], booking["vehicle"])), None)
++        if new:
++            booking["sailing"], booking["status"] = new["id"], "booked"  # the rates stay, as nobody asked for this move
++            store.note(data, now, "change", booking["id"], **{"from": sid}, to=new["id"], cents=0)
++            moved.append((booking["id"], new["id"]))
++        else:
++            refund = bookings.paid(booking)
++            _cancelled(data, now, booking, refund)
++            count, cents = count + 1, cents + refund
++    if others:
++        waitlist.move(data, now, sid, targets[0])
++        promoted = waitlist.promote(data, targets[0], now)
++    else:
++        waitlist.lapse(data, now, sid)
      sailing["status"] = "cancelled"
      store.note(data, now, "cancel-sailing", sid, bookings=count, cents=-cents)
 -    return count, cents
-+    return moved, count, cents
++    return count, cents, moved, promoted
  
  
  def close_sailing(data, now, sid):
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..a188d01 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -43,6 +43,15 @@ def leave(data, now, wid):
+     return promote(data, entry["sailing"], now)
+ 
+ 
++def move(data, now, sid, new):
++    """Puts everybody who waits for a sailing at the end of the list of another. The order is that of the file."""
++    for entry in waiting(data, sid):
++        data["waitlist"].remove(entry)
++        data["waitlist"].append(entry)
++        entry["sailing"] = new
++        store.note(data, now, "wait-move", entry["id"], **{"from": sid}, to=new)
++
++
+ def lapse(data, now, sid):
+     for entry in waiting(data, sid):
+         entry["status"] = "lapsed"
 diff --git a/tests/test_desk.py b/tests/test_desk.py
-index bb38231..43e0dce 100644
+index bb38231..219bfe9 100644
 --- a/tests/test_desk.py
 +++ b/tests/test_desk.py
-@@ -92,3 +92,15 @@ class Waiting(Case):
-         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
-         self.ok("cancel", "B0002")
-         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
-+
-+
-+class MovingPeople(Case):
-+    def test_sailing_cancel_moves_who_fits(self):
+@@ -65,6 +65,69 @@ class Booking(Case):
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
+ 
++class MoveTo(Case):
++    def setUp(self):
++        super().setUp()
 +        self.world()
-+        self.book("S001", "Ada Holm", 3)
-+        self.book("S001", "Bo Lund", 5)
-+        self.book("S002", "Cleo Strand", 6)
++
++    def booking(self, name):
++        return next(b for b in self.files()["bookings"] if b["name"] == name)
++
++    def places(self):
++        return {b["name"]: (b["sailing"], b["status"]) for b in self.files()["bookings"]}
++
++    def test_first_with_room_then_refund(self):
++        self.book("S002", "Eva Moor", 6)
++        self.book("S003", "Finn Dahl", 5)
++        for name, adults in (("Ada Holm", 3), ("Bo Lund", 5), ("Cleo Strand", 2)):
++            self.book("S001", name, adults)
++        out = self.ok("sailing", "cancel", "S001", "--move-to", "S002", "S003")
++        self.assertEqual(out.splitlines(), ["S001 cancelled: 1 bookings refunded, 25.00 paid back", "B0003 moved to S002", "B0004 moved to S003"])
++        self.assertEqual(self.places(), {"Eva Moor": ("S002", "booked"), "Finn Dahl": ("S003", "booked"), "Ada Holm": ("S002", "booked"),
++                                         "Bo Lund": ("S003", "booked"), "Cleo Strand": ("S001", "cancelled")})
++        self.assertEqual([p["cents"] for p in self.booking("Bo Lund")["payments"]], [6250])
++        self.assertEqual(self.booking("Bo Lund")["rates"]["weekend"], 0)
++
++    def test_checked_in_party_checks_in_again(self):
++        self.book("S001", "Ada Holm")
++        self.ok("checkin", "B0001", now="2031-05-01 08:30")
++        self.ok("sailing", "cancel", "S001", "--move-to", "S002", now="2031-05-01 08:45")
++        self.ok("checkin", "B0001", now="2031-05-02 08:30")
++
++    def test_who_booked_first_goes_first(self):
++        self.book("S002", "Eva Moor", 9)
++        self.book("S001", "Ada Holm")
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults,booked_at\nS001,Bo Lund,x,1,2031-03-20T09:00Z\n")
++        self.ok("import", file)
 +        self.ok("sailing", "cancel", "S001", "--move-to", "S002")
-+        ada, bo, _ = self.files()["bookings"]
-+        self.assertEqual((ada["sailing"], ada["status"], sum(p["cents"] for p in ada["payments"])), ("S002", "booked", 3750))
-+        self.assertEqual((bo["status"], sum(p["cents"] for p in bo["payments"])), ("cancelled", 0))
++        self.assertEqual((self.places()["Bo Lund"], self.places()["Ada Holm"]), (("S002", "booked"), ("S001", "cancelled")))
++
++    def test_waiting_parties_go_to_the_end_of_the_first_list(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 2, "--wait")
++        self.book("S002", "Eva Moor", 9)
++        self.book("S002", "Gil Rask", 2, "--wait")
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        self.ok("sailing", "cancel", "S001", "--move-to", "S002")
++        self.assertEqual([line.split()[1] for line in self.ok("wait", "list", "S002").splitlines()], ["W0002", "W0001", "W0003"])
++        self.assertEqual(self.places()["Ada Holm"], ("S001", "cancelled"))
++
++    def test_waiting_parties_get_free_places_at_once(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 2, "--wait")
++        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
++        self.assertIn("W0001 is now B0002", self.ok("sailing", "cancel", "S001", "--move-to", "S004"))
++        self.assertEqual([p["cents"] for p in self.booking("Bo Lund")["payments"]], [2500])
++
++    def test_wrong_targets(self):
++        self.book("S002", "Ada Holm")
++        self.refused("sailing", "cancel", "S002", "--move-to", "S003", "S009", code=3)
++        self.refused("sailing", "cancel", "S002", "--move-to", "S002", code=2)
++        self.refused("sailing", "cancel", "S002", "--move-to", "S001", now="2031-05-01 09:50")
++        self.assertEqual(self.places(), {"Ada Holm": ("S002", "booked")})
++
++
+ class Waiting(Case):
+     def setUp(self):
+         super().setUp()

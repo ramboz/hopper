@@ -26,10 +26,10 @@ def second(p, q, shift, dice):
     return n < 10
 
 
-def chance(p, q, way, dice, tries=TRIES):
+def chance(p, q, way, dice, tries=TRIES, width=.3):
     n = 0
     for _ in range(tries):
-        shift = [dice.uniform(-.3, .3) for _ in range(TASKS)]
+        shift = [dice.uniform(-width, width) for _ in range(TASKS)]
         n += second(p, q, shift, dice) if way == "second" else more(rounds(p, shift, dice), rounds(q, shift, dice), way)
     return n / tries
 
@@ -37,5 +37,6 @@ def chance(p, q, way, dice, tries=TRIES):
 if __name__ == "__main__":
     dice = random.Random(7)
     print("| Right without the part | Right with it | The bar sees it | The second reading sees it |\n|---|---|---|---|")
-    for p, q in ((.85, .85), (.5, .5), (.85, .75), (.85, .65), (.85, .55), (.85, .45), (.7, .5)):
-        print(f"| {q:.0%} | {p:.0%} | {chance(p, q, 1, dice):.0%} | {chance(p, q, 'second', dice, 800):.0%} |")
+    for p, q in ((.85, .85), (.5, .5), (.85, .75), (.85, .65), (.85, .55), (.85, .45), (.7, .5), (1, .95), (.95, .75), (.95, .65)):
+        width = .3 if max(p, q) < .9 else 0  # near the top there is no room for harder and easier tasks
+        print(f"| {q:.0%} | {p:.0%} | {chance(p, q, 1, dice, width=width):.0%} | {chance(p, q, 'second', dice, 800, width):.0%} |")

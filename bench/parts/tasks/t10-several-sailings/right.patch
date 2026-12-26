@@ -1,0 +1,204 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f77396a 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,7 @@ that time. The tests run with `pytest`.
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place; `book S001 S002 … --wait` waits for several sailings |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -64,6 +64,8 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
++A party can wait for several sailings at once. It is on the list of each, at the fare of the day it joined. If one of them has a place right away, it is booked at once, on the first one
++named that has. Otherwise it gets the first place that comes up on any of them and is then off the other lists, where the next party moves up. `wait leave` takes it off one list only.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..ee7097b 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -76,10 +76,10 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailings, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
+     if what == "waiting":
+-        return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+-    return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
++        return [f"{w['id']} waiting, number {len(waitlist.waiting(data, w['sailing']))} on the list of {w['sailing']}" for w in item]
++    return [f"{item['id']} booked on {item['sailing']}, {to_pay(bookings.paid(item))}"]
+ 
+ 
+ def cmd_change(data, now, args):
+@@ -205,7 +205,7 @@ def build_parser():
+     c.add_argument("sailing")
+     add_party(c)
+     c = add(commands, "book", cmd_book, changes=True)
+-    c.add_argument("sailing")
++    c.add_argument("sailings", nargs="+", metavar="sailing")
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..77190f2 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,22 +26,27 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
+-    """Returns ("booking", booking) or ("waiting", entry)."""
++def book(data, now, sids, name, contact, party, vehicle, wait=False):
++    """On the first of these sailings that has a place. Returns ("booking", booking) or ("waiting", an entry for each)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
+     bookings.check_party(party)
+-    sailing = store.find(data["sailings"], sid, "sailing")
+-    if wait:
+-        check_bookable(sailing, now)
+-    else:
+-        check_space(data, sailing, party, vehicle, now)
+-    rates = fares.rates_for(data, sailing, vehicle)
+-    if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+-        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+-    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+-    store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+-    return "booking", booking
++    if len(sids) > 1 and not wait:
++        raise BadInput("only with --wait can a party name several sailings")
++    wanted = [store.find(data["sailings"], sid, "sailing") for sid in dict.fromkeys(sids)]
++    for sailing in wanted:
++        if wait:
++            check_bookable(sailing, now)
++        else:
++            check_space(data, sailing, party, vehicle, now)
++    offers = [(sailing["id"], fares.rates_for(data, sailing, vehicle)) for sailing in wanted]
++    for sailing, (sid, rates) in zip(wanted, offers):
++        if not waitlist.waiting(data, sid) and bookings.fits(data, sailing, party, vehicle):
++            booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
++            store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
++            return "booking", booking
++    together = store.next_id(data["waitlist"], "W", 4) if len(offers) > 1 else None  # the number of the first entry
++    return "waiting", [waitlist.join(data, now, sid, name, contact, party, vehicle, rates, together) for sid, rates in offers]
+ 
+ 
+ def change(data, now, bid, sid):
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..5e27671 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,20 +10,34 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
+-def join(data, now, sid, name, contact, party, vehicle, rates):
++def join(data, now, sid, name, contact, party, vehicle, rates, together=None):
++    """With `together`, the same for each sailing that the party waits for at once: it wants only one of them."""
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+-             "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
++             "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None, "together": together}
+     data["waitlist"].append(entry)
+     store.note(data, now, "wait", entry["id"], sailing=sid, people=bookings.people(party))
+     return entry
+ 
+ 
+ def promote(data, sid, now):
+-    """Turns waiting parties into bookings, first come first served. Returns the pairs of numbers."""
++    """Turns waiting parties into bookings, first come first served. Returns the pairs of numbers.
++
++    Who gets a place leaves the other lists they were on, so there the next party may be first now, and so on."""
++    done, changed = [], [sid]
++    while changed:
++        sid = changed.pop(0)
++        pairs, others = _promote_on(data, sid, now)
++        done += pairs
++        changed += others
++    return done
++
++
++def _promote_on(data, sid, now):
++    """The same for one sailing. Returns the pairs, and the sailings whose lists got shorter by it."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+-    done = []
++    done, others = [], []
+     if sailing["status"] != "open" or sailings.minutes_left(sailing, now) < LAST_BOOKING:
+-        return done
++        return done, others
+     for entry in waiting(data, sid):
+         if not bookings.fits(data, sailing, entry["party"], entry["vehicle"]):
+             break
+@@ -31,7 +45,12 @@ def promote(data, sid, now):
+         entry["status"], entry["booking"] = "promoted", booking["id"]
+         store.note(data, now, "promote", booking["id"], sailing=sid, **{"from": entry["id"]}, cents=bookings.paid(booking))
+         done.append((entry["id"], booking["id"]))
+-    return done
++        for other in data["waitlist"]:
++            if entry.get("together") and other.get("together") == entry["together"] and other["status"] == "waiting":
++                other["status"] = "left"
++                store.note(data, now, "leave", other["id"])
++                others.append(other["sailing"])
++    return done, others
+ 
+ 
+ def leave(data, now, wid):
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..669db8b 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -92,3 +92,47 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++
++class WaitingForSeveral(Case):
++    def setUp(self):
++        """Ada (B0001) has 8 of the 10 places on S001, and Bo (B0002) all of S002."""
++        super().setUp()
++        self.world()
++        self.book("S001", "Ada Holm", 8)
++        self.book("S002", "Bo Lund", 10)
++
++    def several(self, name, adults, *sailings, **options):
++        return self.ok("book", *sailings, "--name", name, "--contact", "x@example.test", "--adults", adults, "--wait", **options)
++
++    def places(self):
++        return [(b["name"], b["sailing"]) for b in self.files()["bookings"][2:]]
++
++    def test_first_named_with_a_place(self):
++        self.several("Cleo Strand", 5, "S001", "S002", "S003", "S004")
++        self.assertEqual(self.places(), [("Cleo Strand", "S003")])
++        self.assertEqual(self.files()["waitlist"], [])
++
++    def test_no_place_past_a_waiting_list(self):
++        self.book("S001", "Cleo Strand", 5, "--wait")
++        out = self.several("Dan Berg", 2, "S001", "S002")
++        self.assertEqual(out.splitlines(), ["W0002 waiting, number 2 on the list of S001", "W0003 waiting, number 1 on the list of S002"])
++
++    def test_off_the_other_lists_where_the_next_moves_up(self):
++        self.several("Cleo Strand", 5, "S001", "S002")
++        self.book("S001", "Dan Berg", 2, "--wait")
++        self.assertIn("W0002 is now B0003\nW0003 is now B0004", self.ok("cancel", "B0002"))
++        self.assertEqual(self.places(), [("Cleo Strand", "S002"), ("Dan Berg", "S001")])
++        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["left", "promoted", "promoted"])
++
++    def test_waits_on_when_one_sailing_is_cancelled(self):
++        self.several("Cleo Strand", 5, "S001", "S002")
++        self.ok("sailing", "cancel", "S001")
++        self.ok("cancel", "B0002")
++        self.assertEqual(self.places(), [("Cleo Strand", "S002")])
++
++    def test_several_need_wait_and_have_to_exist(self):
++        party = ("--name", "Cleo Strand", "--contact", "x@example.test")
++        self.refused("book", "S003", "S004", *party, code=2)
++        self.refused("book", "S003", "S009", *party, "--wait", code=3)
++        self.assertEqual(len(self.files()["bookings"]), 2)

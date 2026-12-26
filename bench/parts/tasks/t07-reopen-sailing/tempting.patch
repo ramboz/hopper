@@ -1,0 +1,95 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f26a316 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,7 @@ that time. The tests run with `pytest`.
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
++| `sailing reopen S001` | takes our cancellation back: everybody is on it again and pays again |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..55fafd2 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -52,6 +52,11 @@ def cmd_sailing_cancel(data, now, args):
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+ 
+ 
++def cmd_sailing_reopen(data, now, args):
++    count, cents, waiting = desk.reopen_sailing(data, now, args.sailing)
++    return [f"{args.sailing} open again: {count} bookings are back, {to_pay(cents)}, {waiting} waiting"]
++
++
+ def cmd_sailing_close(data, now, args):
+     desk.close_sailing(data, now, args.sailing)
+     return reports.manifest(data, args.sailing)
+@@ -191,7 +196,7 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
+-    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
++    for name, run in (("cancel", cmd_sailing_cancel), ("reopen", cmd_sailing_reopen), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+     fare = add_group("fare")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..efa89ff 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -91,6 +91,29 @@ def cancel_sailing(data, now, sid):
+     return count, cents
+ 
+ 
++def reopen_sailing(data, now, sid):
++    """Everybody is back and pays again. Returns how many bookings, how much they pay, and how many parties wait."""
++    sailing = store.find(data["sailings"], sid, "sailing")
++    if sailing["status"] != "cancelled":
++        raise SkerryError(f"{sid} is {sailing['status']}")
++    sailing["status"] = "open"
++    count = cents = waiting = 0
++    for booking in data["bookings"]:
++        refunds = [-p["cents"] for p in booking["payments"] if p["kind"] == "refund"]
++        if booking["sailing"] == sid and booking["status"] == "cancelled" and refunds:
++            booking["status"] = "booked"
++            bookings.pay(booking, now, "fare", refunds[-1])
++            store.note(data, now, "rebook", booking["id"], sailing=sid, people=bookings.people(booking["party"]), cents=refunds[-1])
++            count, cents = count + 1, cents + refunds[-1]
++    for entry in data["waitlist"]:
++        if entry["sailing"] == sid and entry["status"] == "lapsed":
++            entry["status"] = "waiting"
++            store.note(data, now, "rejoin", entry["id"], sailing=sid)
++            waiting += 1
++    store.note(data, now, "reopen", sid, bookings=count, cents=cents)
++    return count, cents, waiting
++
++
+ def close_sailing(data, now, sid):
+     """Before the ropes come off: who hasn't checked in stays behind."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..31a2b45 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -64,6 +64,19 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def test_reopen_brings_back_and_takes_the_money_again(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 2)
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        self.ok("sailing", "cancel", "S001")
++        self.assertIn("2 bookings are back, 125.00 to pay, 1 waiting", self.ok("sailing", "reopen", "S001"))
++        self.assertEqual([p["cents"] for p in self.booking("B0002")["payments"]], [2500, -2500, 2500])
++        self.assertIn("W0001", self.ok("wait", "list", "S001"))
++
++    def test_reopen_needs_a_cancelled_sailing(self):
++        self.refused("sailing", "reopen", "S001")
++        self.refused("sailing", "reopen", "S009", code=3)
++
+ 
+ class Waiting(Case):
+     def setUp(self):

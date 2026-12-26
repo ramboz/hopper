@@ -99,24 +99,28 @@ def bars(rows):
     out.append(f"2. C's cost per right result is at most twice A's: {'holds' if holds else 'does not hold'} ({money(costs[1])} and {money(costs[0])})")
     for x, y in (("B", "A"), ("C", "B")):
         out.append(f"- {x} against {y}, ordinary tasks, right: {said(compare(of(x, False), of(y, False), 'right'))}")
-    for s in (s for s in SETUPS if s.startswith("C-") and of(s, False)):
+    found = compare(a, c, "right")
+    out.append(f"- A against C, ordinary tasks, right (does the harness do harm?): {said(found)}")
+    found = compare(of("C", True), of("A", True), "right")
+    out.append(f"4. C gets more contradictions right than A: {'holds' if found and found[2] else 'does not hold'} ({said(found)})")
+    for s in (s for s in SETUPS if s.startswith("C-") and of(s, True)):
         reasons, all_ = [], []
         for odd, kind in ((False, "ordinary tasks"), (True, "contradictions")):
             for what, found in (("fewer right", compare(of("C", odd), of(s, odd), "right")), ("more wrong accepted", compare(of(s, odd), of("C", odd), "wrong"))):
                 all_.append(f"{kind}, {what}: {said(found)}")
                 reasons += [f"{what} ({kind})"] if found and found[2] else []
-        out.append(f"3. {s}, {SETUPS[s]['what']}: {'the part stays: ' + ', '.join(reasons) if reasons else 'recommend cutting the part'}")
+        out.append(f"3. {s}, {SETUPS[s]['what']}: {'the part stays: ' + ', '.join(reasons) if reasons else 'recommend cutting the part'}{'' if of(s, False) else ' (tried on the contradictions only)'}")
         out += [f"   - {x}" for x in all_]
     return "\n".join(out)
 
 
-def c_beats_a():
-    """Bar 1, on a complete stage 1."""
+def c_beats_a(odd):
+    """Has C more right than A by more than the spread, on a complete stage 1? For the contradictions if `odd`, else for the ordinary tasks (bar 1)."""
     path = HERE / "results/runs.jsonl"
     rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
-    rows = [{**r, "verdict": verdict(r)} for r in rows if r["outcome"] != "void" and r["task"][0] == "t" and r["setup"] in "AC"]
+    rows = [{**r, "verdict": verdict(r)} for r in rows if r["outcome"] != "void" and r["task"][0] == "tc"[odd] and r["setup"] in "AC"]
     found = compare([r for r in rows if r["setup"] == "C"], [r for r in rows if r["setup"] == "A"], "right")
-    return bool(len(rows) == 60 and found and found[2])
+    return bool(len(rows) == (40 if odd else 60) and found and found[2])
 
 
 def main():

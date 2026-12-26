@@ -1,0 +1,256 @@
+diff --git a/README.md b/README.md
+index ee5cde6..1530942 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,7 @@ that time. The tests run with `pytest`.
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
++| `report routes --from DAY --to DAY` | the money taken and paid back on each route |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+@@ -68,9 +69,10 @@ frees them.
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++The report by route counts it in the same way, for the route the booking was for when the money moved. What is paid or given back on a move belongs to the new route.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+-day the boat leaves. `show` prints everything we keep about a booking.
++day the boat leaves, in `report routes` by the day the money moved. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+@@ -86,6 +88,7 @@ read into a folder with the same sailings and no bookings gives the same booking
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+ A data folder from an earlier version goes on working as it is.
++Entries of money from before `report routes` don't say which sailing they were for. The report finds that in the moves in `journal.log`.
+ 
+ ## Exit codes
+ 
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..a473f38 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -56,14 +56,34 @@ def fits(data, sailing, party, vehicle):
+ 
+ 
+ def pay(booking, now, kind, cents):
++    """An entry of money. It keeps the sailing that the booking is for now."""
+     if cents:
+-        booking["payments"].append({"at": now, "kind": kind, "cents": cents})
++        booking["payments"].append({"at": now, "kind": kind, "cents": cents, "sailing": booking["sailing"]})
+ 
+ 
+ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
++def sailings_paid(booking, journal):
++    """The sailing each entry of money was for. Older entries don't say it: their moves are in the journal, in the same order."""
++    moves = [store.figures(line) for line in journal if line.split()[1:3] == ["change", booking["id"]]]
++    sid, found = moves[0]["from"] if moves else booking["sailing"], []
++    for entry in booking["payments"]:
++        if "sailing" in entry:
++            sid = entry["sailing"]
++        elif entry["kind"] == "change":
++            while moves:  # those without a difference have no entry
++                move = moves.pop(0)
++                sid = move["to"]
++                if int(move["cents"]) == entry["cents"]:
++                    break
++        elif entry["kind"] == "refund":
++            sid = booking["sailing"]  # nobody moves after that
++        found.append(sid)
++    return found
++
++
+ def make(data, now, sid, name, contact, party, vehicle, rates):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..1bd3b2d 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -140,6 +140,10 @@ def cmd_report_cash(data, now, args):
+     return reports.cash(data, base.parse_day(args.day))
+ 
+ 
++def cmd_report_routes(data, now, args):
++    return reports.routes(data, store.read_journal(args.data), base.parse_day(args.first), base.parse_day(args.last))
++
++
+ def cmd_export(data, now, args):
+     return [f"{exchange.write_file(data, args.file)} bookings written"]
+ 
+@@ -226,9 +230,10 @@ def build_parser():
+ 
+     add(commands, "manifest", cmd_manifest).add_argument("sailing")
+     report = add_group("report")
+-    c = add(report, "load", cmd_report_load)
+-    c.add_argument("--from", dest="first", metavar="DAY", required=True)
+-    c.add_argument("--to", dest="last", metavar="DAY", required=True)
++    for name, run in (("load", cmd_report_load), ("routes", cmd_report_routes)):
++        c = add(report, name, run)
++        c.add_argument("--from", dest="first", metavar="DAY", required=True)
++        c.add_argument("--to", dest="last", metavar="DAY", required=True)
+     add(report, "cash", cmd_report_cash).add_argument("day")
+     add(commands, "export", cmd_export).add_argument("file")
+     add(commands, "import", cmd_import, changes=True).add_argument("file")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..57057d4 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -56,8 +56,8 @@ def change(data, now, bid, sid):
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+-    bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
++    bookings.pay(booking, now, "change", difference)
+     store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..b04d072 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -21,16 +21,17 @@ def parse_rates(text):
+ 
+ 
+ def payments_text(payments):
+-    return " ".join(f"{p['kind']}@{p['at']}={p['cents']}" for p in payments)
++    return " ".join(f"{p['kind']}@{p['at']}={p['cents']}" + (f"@{p['sailing']}" if "sailing" in p else "") for p in payments)
+ 
+ 
+ def parse_payments(text):
+     found = []
+     for part in text.split():
+         kind, _, rest = part.partition("@")
+-        at, _, cents = rest.partition("=")
++        at, _, rest = rest.partition("=")
++        cents, _, sid = rest.partition("@")
+         to_dt(at)
+-        found.append({"at": at, "kind": kind, "cents": int(cents)})
++        found.append({"at": at, "kind": kind, "cents": int(cents), **({"sailing": sid} if sid else {})})
+     return found
+ 
+ 
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..e041f3d 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -32,3 +32,15 @@ def cash(data, day):
+     moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
++
++
++def routes(data, journal, first, last):
++    """The money that moved from the first to the last day, by the route it was for."""
++    route_of = {s["id"]: s["route"] for s in data["sailings"]}
++    moved = {route: [] for route in route_of.values()}
++    for b in data["bookings"]:
++        for p, sid in zip(b["payments"], bookings.sailings_paid(b, journal)):
++            if first <= line_day(p["at"]) <= last:
++                moved[route_of[sid]].append(p["cents"])
++    return [f"{route}  taken {show_money(sum(c for c in cents if c > 0)):>8}  paid back {show_money(sum(c for c in cents if c < 0)):>8}"
++            for route, cents in sorted(moved.items())]
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..70b5913 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -59,6 +59,11 @@ def note(data, now, action, subject, **figures):
+     data["journal"].append(" ".join([now, action, subject, *(f"{k}={v}" for k, v in figures.items())]))
+ 
+ 
++def figures(line):
++    """What note() was given, from a line of the journal."""
++    return dict(word.split("=", 1) for word in line.split() if "=" in word)
++
++
+ def read_journal(folder):
+     path = Path(folder) / "journal.log"
+     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..b23d20a 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -13,7 +15,7 @@ class Booking(Case):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+         booking = self.booking("B0001")
+         self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
+-        self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
++        self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925, "sailing": "S001"}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
+     def test_book_needs_adult(self):
+@@ -64,6 +66,35 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def routes(self, first, last):
++        lines = [line.split() for line in self.ok("report", "routes", "--from", first, "--to", last).splitlines()]
++        return [f"{line[0]} {line[2]} {line[-1]}" for line in lines]
++
++    def test_report_by_route(self):
++        self.book("S001", "Ada Holm", 2)
++        self.ok("change", "B0001", "S004", now="2031-04-10 10:00")
++        self.assertEqual(self.routes("2031-04-01", "2031-04-09"), ["BRN-TRV 0.00 0.00", "BRN-ULS 25.00 0.00"])
++        self.assertEqual(self.routes("2031-04-10", "2031-04-10"), ["BRN-TRV 15.00 0.00", "BRN-ULS 0.00 0.00"])
++
++    def test_report_by_route_goes_by_line_time(self):
++        self.book("S001", "Ada Holm", now="2031-04-16 00:30")
++        self.assertIn("BRN-ULS 12.50 0.00", self.routes("2031-04-16", "2031-04-16"))
++        self.assertIn("BRN-ULS 0.00 0.00", self.routes("2031-04-15", "2031-04-15"))
++
++    def test_report_by_route_for_entries_without_a_sailing(self):
++        self.book("S001", "Ada Holm")
++        for sailing in ("S002", "S004", "S002"):
++            self.ok("change", "B0001", sailing, now="2031-04-10 10:00")
++        self.ok("cancel", "B0001", now="2031-04-11 10:00")
++        new = [self.routes(day, day) for day in ("2031-04-01", "2031-04-10", "2031-04-11")]
++        self.assertEqual(new[1], ["BRN-TRV 7.50 0.00", "BRN-ULS 0.00 -7.50"])
++        path = self.data / "bookings.json"
++        bookings = self.files()["bookings"]
++        for payment in bookings[0]["payments"]:
++            del payment["sailing"]
++        path.write_text(json.dumps(bookings))
++        self.assertEqual([self.routes(day, day) for day in ("2031-04-01", "2031-04-10", "2031-04-11")], new)
++
+ 
+ class Waiting(Case):
+     def setUp(self):
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..900fbcd 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -19,6 +19,11 @@ class Exchange(Case):
+         self.assertEqual(self.ok("import", self.file, data=other), "2 bookings read\n")
+         self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+ 
++    def test_import_reads_payments_without_a_sailing(self):
++        self.file.write_text("sailing,name,contact,adults,rates,payments\nS001,Ada Holm,x,1,adult=1250,fare@2031-04-01T09:00Z=1250\n")
++        self.ok("import", self.file)
++        self.assertEqual(self.files()["bookings"][0]["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 1250}])
++
+     def test_import_bad_line_writes_nothing(self):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))

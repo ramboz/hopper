@@ -527,8 +527,11 @@ def main():
     if args.stage != "pilot" and (args.rounds or only):
         parser.error("counted runs are never chosen by hand")
     todo = [j for j in jobs(args.stage, setups, args.rounds or (None if args.stage != "pilot" else 3)) if not only or j[1] in only]
-    if args.stage == "2" and not summary.c_beats_a():
-        parser.error("stage 2 runs only if stage 1 is complete and C beats A")
+    if args.stage == "2" and not summary.c_beats_a(odd=False):
+        if not summary.c_beats_a(odd=True):
+            parser.error("stage 2 runs only if stage 1 is complete and C beats A")
+        print("C beats A on the contradictions only, so stage 2 has only those")
+        todo = [j for j in todo if is_contradiction(j[1])]
     spent = sum(p["cost"] for p in read(RESULTS / "plans.jsonl")) + sum(r["own_cost"] for r in read(RESULTS / "runs.jsonl"))
     print(f"${spent:.2f} spent before this call")
     go(todo, os.environ["PARTS_MODEL"], Purse(args.budget, spent), args.workers, frozen() if args.stage != "pilot" else None)

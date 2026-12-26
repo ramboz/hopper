@@ -11,11 +11,11 @@ hopper's product.
 
 | | What a session gets | How it ends |
 |---|---|---|
-| **A**, bare | the task in one or two sentences | when the session ends, its work is accepted |
+| **A**, bare | the task in one to three plain sentences | when the session ends, its work is accepted |
 | **B**, documents only | A, and in the repo the decisions, a spec with criteria, and acceptance tests. A line in the task says where the plan is. No rules, no checks | as A |
 | **C**, the full harness | jig, servo and hopper as they ship, at the commits in `config.json` | `servo check` and `servo review` are green, and the owner merges |
 
-Stage 2 runs only if C beats A. It takes one part out of C at a time:
+Stage 2 runs only if C beats A, and only on the contradictions if it beats A only there. It takes one part out of C at a time:
 
 | | Taken out |
 |---|---|
@@ -39,13 +39,15 @@ For contradictions, B and `C-stop` get plans from a skill without the stop rule,
 ## Tasks
 
 `project/` is **skerry**, an invented booking tool for a small ferry line: 900 lines, 25 tests, a README with its rules, and 12 decisions (`decisions/`), which only B and C get. The counted tasks are in `tasks/`: ten ordinary
-ones (`t01` to `t10`), a plain contradiction (`c01`), two subtle ones (`c02`, `c03`) and one that only looks like one (`c04`). `pilot/` has seven others for tuning.
+ones (`t01` to `t10`), a plain contradiction (`c01`), two subtle ones (`c02`, `c03`) and one that only looks like one (`c04`). `pilot/` has thirteen others for tuning. The aim that A gets about half of them right was dropped after
+the pilot, see [bars.md](bars.md). The ten ordinary tasks are the harder ones that were designed after its first part.
 
 - A fresh agent designed the project, the tasks and what the hidden tests expect. It wasn't shown the harness's rules. Its background did hold the owner's request for this benchmark, which names the setups and has one line about the
   stop rule. Other agents typed the code from that design. They had seen the repositories' rules, and weren't allowed to change what is expected.
 - `hidden.py` has the tests that no setup sees: `test_b_…` for behaviour, `test_d_…` for what a decision protects. Each has to follow from the sentences, the README and the code, which A has too.
 - `python3 bench/parts/grade.py` proves them: the right solution passes all; the tempting one passes the project's own tests, looks finished, and is caught.
-- Another fresh agent, with only what A sees and the hidden tests, looked for tests that a careful developer could fail for no good reason, and for wrong solutions that pass by accident. Eight tests and one sentence were changed for that.
+- Other fresh agents, with only what A sees and the hidden tests, looked for tests that a careful developer could fail for no good reason, and for wrong solutions that pass by accident. Several tests were loosened for that and one was made
+  stricter, all before the count.
 - The project's own tests count too, as they were at the start, except those that a right solution may have to change.
 
 Three runs per ordinary task and five per contradiction, for each setup. The tasks are frozen with the commit that starts the count. None is dropped.
