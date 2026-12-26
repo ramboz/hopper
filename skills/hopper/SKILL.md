@@ -1,34 +1,40 @@
 ---
 name: hopper
-description: Have the next approved slice of this project built with nobody present, or set up this host's schedule to wake hopper. Use when the user says "run hopper", "build the next slice while I'm away", or "wake hopper on a schedule".
+description: Have the approved slices of this project built with nobody present, show how that stands, or set up this host's schedule to wake hopper. Use when the user says "run hopper", "build the slices while I'm away", "what is hopper doing", or "wake hopper on a schedule".
 ---
 
-# hopper: build the next slice
+# hopper: build approved slices
 
 hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
-Claude Code build it in a walled-off clone, and opens a draft pull request. It never merges, and never changes the user's checkout.
+Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo`, and then has servo review it. If one of
+them fails, a second worker gets the reasons. It merges only if `hopper.json` on main says so, and never changes the user's checkout.
 
 ```sh
-{{HOPPER}} run    # one slice, one try, then exit
+{{HOPPER}} run    # one slice
 ```
+
+In place of `run`: `run --all` takes one slice after the other until none can be started. `status` costs nothing and changes nothing: what is claimed,
+stopped or stuck and why, what is next, and what was spent today.
+
 {{CLI_NOTE}}
 
-- **It costs money.** Each run may cost up to `max_usd`, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
+- **It costs money.** Each try may cost up to `max_usd`, a slice has at most two, each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
   user asks for it, or a schedule that they set up does.
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
   them unless the user asks.
 - **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
   another command for servo, and `$HOPPER_JIG` another folder for the plugin.
-- It takes a while: up to `minutes` for the worker, and the same again for `setup`. Wait for it, and don't start the work yourself.
+- It takes a while: for each try up to `minutes` for the worker, the same again for `setup`, and then the check and the review. Wait for it in the
+  background, and don't start the work yourself. If it was stopped, run it again: it goes on where it was.
 - It says why each other ready slice is passed over. "nothing to start" is a normal end.
-- **Exit code 0:** it did what it could. That can be a draft, a try that failed, nothing to start, or the day's limit. **2:** it couldn't work, and the last line says why.
-- Tell the user what it printed. A draft has not been looked at by anyone: don't call it finished, and don't merge it.
-- What happened and what it cost is in `hopper/log.jsonl` in the project's `.git` folder. A failed try keeps its claim, and the user can
-  delete the branch `hopper/<slice id>` on the remote to have the slice taken again.
+- **Exit code 0:** it did what it could. That can be a pull request that is ready, a slice that is stuck or has to wait, nothing to start, or the day's limit.
+  **2:** it couldn't work, and the last line says why.
+- Tell the user what it printed. A pull request that is ready has been checked and reviewed by programs, not by a person. Don't merge it.
+- A slice keeps its claim. The user can close its pull request and delete the branch `hopper/<slice id>` on the remote to have it tried again.
 
 ## Waking hopper on a schedule
 
 {{WAKE}}
 
-The worker is always Claude Code on this computer, whatever wakes hopper. One wake is one slice. Overlapping wakes are safe: a second run
-that reaches the same slice finds it claimed, and takes the next.
+The worker is always Claude Code on this computer, whatever wakes hopper. One wake is one slice, or what was left of an
+earlier one. Overlapping wakes are safe: a second run that reaches the same slice finds it claimed, and takes the next.

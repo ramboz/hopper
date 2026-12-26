@@ -3,10 +3,11 @@
 import json
 import os
 import re
+import shlex
 import subprocess
-from collections import Counter
+from collections import Counter, namedtuple
+from contextlib import suppress
 from pathlib import Path
-from typing import NamedTuple
 
 from hopper.log import Stop, is_amount, locked
 
@@ -17,9 +18,9 @@ QUIET = [x for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "
          for x in ("-c", setting)]
 
 
-def run(*argv, given="", **more):
+def run(*argv, given="", errors="replace", **more):
     try:
-        return subprocess.run(argv, input=given, capture_output=True, encoding="utf-8", errors="surrogateescape", timeout=900, **more)
+        return subprocess.run(argv, input=given, capture_output=True, encoding="utf-8", errors=errors, timeout=900, **more)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Stop(f"{argv[0]} doesn't work: {e}") from None
 
@@ -32,7 +33,7 @@ def git(*args, repo=None, closed=False, check=True, **more):
     """Run git without hooks: as the owner, or with `closed` without any setting of theirs."""
     env = {k: v for k, v in os.environ.items() if not (closed and k.startswith("GIT_"))}
     env.update(CLOSED if closed else {"GIT_TERMINAL_PROMPT": "0"})
-    done = run("git", *QUIET, *([f"--git-dir={repo}"] if repo else []), *args, env=env, **more)
+    done = run("git", *QUIET, *(["-c", "core.bare=true", f"--git-dir={repo}"] if repo else []), *args, env=env, **more)
     if check and done.returncode:
         raise Stop(f"git {args[0]}: {last_line(done.stderr)}")
     return done.stdout if check else done
@@ -42,22 +43,16 @@ def names(value):
     return [x for x in (x.strip(" '\"") for x in value.strip("[]").split(",")) if x]
 
 
-class Slice(NamedTuple):
-    id: str
-    path: str
-    title: str
-    status: str
-    tests: list
-    needs: list
+Slice = namedtuple("Slice", "id path title status tests needs")
 
-    @classmethod
-    def read(cls, path, text):
-        first, *rest = (line.strip() for line in text.split("\n"))
-        pairs = (x.partition(":") for x in (rest[:rest.index("---")] if first == "---" and "---" in rest else ()))
-        front = {key.strip(): value.strip() for key, _, value in pairs}
-        title = re.search(r"^#\s+(?:\d+-\d+\w*\s*[:\u2014-]\s*)?(\S.*)$", text, re.M)
-        return cls("-".join(SLICE.fullmatch(path).groups()), path, title[1].strip() if title else Path(path).stem,
-                   front.get("status", "").lower(), names(front.get("tests", "")), names(front.get("needs", "[]") or "(nothing named)"))
+
+def read_slice(path, text):
+    first, *rest = (line.strip() for line in text.split("\n"))
+    pairs = (x.partition(":") for x in (rest[:rest.index("---")] if first == "---" and "---" in rest else ()))
+    front = {key.strip(): value.strip() for key, _, value in pairs}
+    title = re.search(r"^#\s+(?:\d+-\d+\w*\s*[:\u2014-]\s*)?(\S.*)$", text, re.M)
+    return Slice("-".join(SLICE.fullmatch(path).groups()), path, title[1].strip() if title else Path(path).stem,
+                 front.get("status", "").lower(), names(front.get("tests", "")), names(front.get("needs", "[]") or "(nothing named)"))
 
 
 def _texts(value):
@@ -98,47 +93,52 @@ class Project:
             git("init", "-q", "--bare", "--template=", str(self.repo), closed=True)
             self.git("config", "include.path", f"{common}/config")  # the remote, and how the owner logs in there
             self.git("config", "uploadpack.allowAnySHA1InWant", "true")
-            self.read()
+        self.read()
 
     def git(self, *args, **more):
         return git(*args, repo=self.repo, **more)
 
     def read(self):
-        """Fetch main, and read what it says now."""
-        found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*").splitlines()]
-        self.claims = {name[len(CLAIMS):] for _, name in found if name.startswith(CLAIMS)}
-        self.branch = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), None)
-        if not self.branch:
-            raise Stop("origin has no default branch")
-        ref = f"refs/heads/{self.branch}"
-        self.git("fetch", "-q", "--no-tags", "--no-filter", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
-                 "origin", f"+{ref}:{ref}")
-        self.main = self.git("rev-parse", ref).strip()
+        with locked(self.home / "repo.lock"):
+            found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*").splitlines()]
+            self.claims = {name[len(CLAIMS):]: tip for tip, name in found if name.startswith(CLAIMS)}
+            self.branch = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), None)
+            if not self.branch:
+                raise Stop("origin has no default branch")
+            self.git("fetch", "-q", "--no-tags", "--no-filter", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
+                     "origin", f"+refs/heads/{self.branch}:refs/heads/{self.branch}")
+            self.main = self.git("rev-parse", f"refs/heads/{self.branch}").strip()
         listed = (x.partition("\t") for x in self.git("ls-tree", "-r", "-z", self.main).split("\0") if x)
         self.files = {path: about.split()[2] for about, _, path in listed if about.startswith("100")}  # no links
         wanted = [p for p in self.files if p in ("hopper.json", "servo.json") or SLICE.fullmatch(p)]
-        data = self.git("cat-file", "--batch", given="".join(f"{self.files[p]}\n" for p in wanted)).encode("utf-8", "surrogateescape")
+        data = self.git("cat-file", "--batch", given="".join(f"{self.files[p]}\n" for p in wanted),
+                        errors="surrogateescape").encode("utf-8", "surrogateescape")
         texts = {}
         for path in wanted:
             about, _, data = data.partition(b"\n")
             size = int(about.split()[2])
             texts[path], data = data[:size].decode("utf-8-sig", "replace"), data[size + 1:]
-        for name in ("hopper.json", "servo.json"):
-            if name not in texts:
-                raise Stop(f"not set up: there is no {name} on {self.branch}")
+        if missing := {"hopper.json", "servo.json"} - texts.keys():
+            raise Stop(f"not set up: there is no {' and no '.join(sorted(missing))} on {self.branch}")
         self.settings = settings(texts.pop("hopper.json"))
-        if '"hopper/' not in texts.pop("servo.json"):
+        servo = texts.pop("servo.json")
+        if '"hopper/' not in servo:
             raise Stop("servo.json on main: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
-        self.slices = [Slice.read(path, text) for path, text in texts.items()]
+        self.review_cap, self.owners = 0, []
+        with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it
+            self.review_cap = 2 * json.loads(servo)["review"]["max_usd"]  # it asks a second time if it gets no verdict
+            self.owners = [x.lower() for x in json.loads(servo)["owners"]]
+        self.slices = [read_slice(path, text) for path, text in texts.items()]
+        self.done = {s.id for s in self.slices if "done" in s.status.split()}
 
     def choose(self):
         """The slices that can be started, in order, and why each other ready one can't."""
-        ids, done = Counter(s.id for s in self.slices), {s.id for s in self.slices if "done" in s.status.split()}
+        ids = Counter(s.id for s in self.slices)
         free, passed = [], {}
         for s in sorted(self.slices, key=lambda s: (*map(int, re.findall(r"\d+", s.id)), s.id)):
             why = ["two slices have this id"] * (ids[s.id] > 1) + ["no `tests:`"] * (not s.tests)
             why += [f"{self.branch} has no {t}" for t in s.tests if t not in self.files]
-            why += [f"waits for {n}" if n in ids else f"needs {n}, which doesn't exist" for n in s.needs if n not in done]
+            why += [f"waits for {n}" if n in ids else f"needs {n}, which doesn't exist" for n in s.needs if n not in self.done]
             why += ["claimed"] * (s.id in self.claims)
             if s.status == "ready" and why:
                 passed[s.id] = why[0]
@@ -152,18 +152,47 @@ class Project:
         done = self.git("push", "--porcelain", "--no-follow-tags", *more, "origin", f"{what}:{ref}", check=False)
         for line in done.stdout.splitlines():
             if f":{ref}\t" in line:
+                self.claims.update({slice_id: what} if what and line[0] != "!" else {})
                 return line[0], line.split("\t")[2]
         raise Stop(f"can't push hopper/{slice_id}: {last_line(done.stderr)}")
 
-    def claim(self, slice_id):
-        """Create the slice's branch at main. False if somebody else has: the server decides."""
-        flag, words = self.push(self.main, slice_id, f"--force-with-lease={CLAIMS}{slice_id}:")  # it must not exist
+    def claim(self, slice_id, base):
+        """Create the slice's branch. False if somebody else has: the server decides."""
+        flag, words = self.push(base, slice_id, f"--force-with-lease={CLAIMS}{slice_id}:")  # it must not exist
         if flag == "!" and not self.git("ls-remote", "origin", CLAIMS + slice_id):
             raise Stop(f"can't claim {slice_id}: {words}")
         return flag == "*"
 
-    def release(self, slice_id, base):
-        """Delete the claim, if it is still where it was made."""
-        flag, words = self.push("", slice_id, f"--force-with-lease={CLAIMS}{slice_id}:{base}")
-        if flag != "-":
-            raise Stop(f"can't take the claim on {slice_id} back: {words}")
+
+class GitHub:
+    """Pull requests, through the REST API with the owner's `gh`."""
+    def __init__(self, url):
+        found = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
+        self.owner, name = found.groups() if found else ("{owner}", "{repo}")  # gh fills these in, for an ssh alias say
+        self.root = f"repos/{self.owner}/{name}"
+        if not (self.api("GET").get("permissions") or {}).get("push"):
+            raise Stop("the login of `gh` may not push to this repository")
+
+    def gh(self, *args, **more):
+        done = run(*shlex.split(os.environ.get("HOPPER_GH") or "gh"), *args, **more)
+        if done.returncode:
+            raise Stop(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
+        return done.stdout
+
+    def api(self, method, path="", **data):
+        return json.loads(self.gh("api", "-X", method, self.root + path, *(["--input", "-"] if data else []), given=json.dumps(data)))
+
+    def check(self, commit):
+        """The last run of the job `servo` for this commit, and how it ended: success, failure, or None for all else."""
+        found = self.api("GET", f"/commits/{commit}/check-runs?check_name=servo&per_page=100")["check_runs"]
+        last = max((x for x in found if x["app"]["slug"] == "github-actions"), key=lambda x: x["id"], default={})
+        return last.get("id"), last["conclusion"] if last.get("conclusion") in ("success", "failure") else None
+
+    def refusals(self, job):
+        """What servo refused, from the log of its job."""
+        lines, taken = [], False
+        for line in self.gh("api", f"{self.root}/actions/jobs/{job}/logs").split("\n"):
+            line = re.sub(r"^\ufeff?\S+Z ", "", line)  # the time
+            taken = line.startswith(("FAILED ", "NOT KNOWN ")) or (taken and line.startswith("  | "))
+            lines += [line] if taken else []
+        return "\n".join(lines[:40])

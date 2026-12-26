@@ -49,13 +49,15 @@ def test_main_on_the_remote_counts_and_nothing_else(world):
     assert not (world.work / ".git/FETCH_HEAD").exists()
 
 
-def test_the_main_branch_may_have_another_name(world):
+@pytest.mark.parametrize("name", ["trunk", "master"])
+def test_the_main_branch_may_have_another_name(world, name):
     world.plan({"001-01": a_slice()})
-    git("branch", "-m", "main", "trunk", cwd=world.bare)
-    world.act("(here / 'main-was').write_text(git('rev-parse', 'trunk'))\nbuild()")
+    git("branch", "-m", "main", name, cwd=world.bare)
+    world.act(f"(here / 'main-was').write_text(git('rev-parse', {name!r}))\nbuild()")
     world.run()
-    assert (world.bin / "main-was").read_text() == world.tip("trunk")
-    assert world.github["pulls"][0]["base"] == "trunk"
+    world.run()
+    assert (world.bin / "main-was").read_text() == world.tip(name)
+    assert world.github["pulls"][0]["base"] == name
 
 
 def test_it_works_from_a_worktree_with_the_same_log(world):
@@ -113,7 +115,7 @@ def test_servo_has_to_know_the_branches_of_workers(world):
 
 def test_no_remote_is_no_crash(world):
     world.bare.rename(world.tmp / "gone")
-    assert "hopper: " in world.run(code=2)
+    assert "hopper stops: git ls-remote" in world.run(code=2)
 
 
 # 3 and 4. Which one is next, and why the others are not.
@@ -142,18 +144,18 @@ def test_the_order_and_the_reasons(world, inside):
 def test_run_says_why_and_ends(world):
     world.plan({"001-01": a_slice("draft"), "001-02": a_slice(needs="001-01")})
     out = world.run()
-    assert "001-02: waits for 001-01" in out and "001-01:" not in out and "nothing to start" in out
+    assert "001-02: not started. waits for 001-01" in out and "001-01:" not in out and "nothing to start" in out
 
 
 # 5. The claim.
 def test_a_claim_only_creates(world, inside):
     project = Project()
-    assert project.claim("001-01") is True
+    assert project.claim("001-01", project.main) is True
     assert world.tip("hopper/001-01") == world.tip()
-    assert project.claim("001-01") is False
+    assert project.claim("001-01", project.main) is False
     world.plan({"x": "x"})
     git("push", "-q", "origin", "main:hopper/001-02", cwd=world.seed)
-    assert project.claim("001-02") is False  # it is at another commit
+    assert project.claim("001-02", project.main) is False  # it is at another commit
     assert world.tip("hopper/001-02") == world.tip()
 
 
@@ -163,7 +165,7 @@ def test_a_claim_that_the_server_refuses_is_not_someone_elses(world, inside):
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
     with pytest.raises(Stop, match="001-01"):
-        Project().claim("001-01")
+        Project().claim("001-01", world.tip())
 
 
 def test_two_hoppers_at_once_take_two_slices(world):
@@ -203,7 +205,14 @@ def test_no_cost_counts_as_the_cap(tmp_path):
     assert limit(tmp_path, start) == 2.0  # it died, or it still runs
     assert limit(tmp_path, start + line("end", run="a")) == 2.0
     assert limit(tmp_path, start + line("end", run="a", cost=0.5)) == 0.5
-    assert limit(tmp_path, start + line("end", run="b", cost=0.5)) == 2.0
+    assert limit(tmp_path, start + line("end", run="b", cost=0.5)) == 2.5
+
+
+def test_what_is_missing_in_the_log_counts_at_its_worst(tmp_path):
+    bare = json.dumps({"time": stamp(), "slice": "009-01", "what": "start", "run": "a", "cap": 2.0, "until": 0}) + "\n"
+    assert limit(tmp_path, bare) == 2.0
+    assert limit(tmp_path, '{"time": "2026\n' + line("end", run="a", cost=9.9)) == 9.9
+    assert limit(tmp_path, '{"time": "2026\n' + line("end", run="a", cap=2.0)) == 2.0
 
 
 def test_what_started_yesterday_and_still_runs_counts(tmp_path):
@@ -218,7 +227,7 @@ def test_two_at_the_same_moment_cannot_both_use_the_last_of_it(tmp_path):
 
     def start(n):
         try:
-            Log(tmp_path).start(f"001-0{n}", 1, 2.0, 30, 3.0)
+            Log(tmp_path).start(f"001-0{n}", 1, "worker", 2.0, 30, 3.0)
             won.append(n)
         except Stop as e:
             assert e.code == 0
@@ -237,7 +246,7 @@ def test_a_line_that_cannot_be_read_is_counted(world):
     assert "6 lines" in world.run()
     assert len(world.lines()) == 1
     events = Log(world.log_path.parent)
-    events.check_room(8.75, 10)
+    events.check_room(8.65, 10)
     assert events.unreadable == 6
 
 
@@ -247,6 +256,6 @@ def test_what_a_line_has(world):
     for event in world.log:
         assert {"time", "slice", "what", "try", "cost", "reason"} <= set(event)
         assert datetime.fromisoformat(event["time"]).tzinfo
-    assert [e["what"] for e in world.log] == ["claim", "start", "end", "pushed", "pr"]
+    assert [e["what"] for e in world.log] == ["claim", "start", "end", "taken", "pr", "checked", "start", "end", "reviewed", "ready"]
     assert git("status", "--porcelain", cwd=world.work) == ""
     assert os.path.dirname(world.log_path).endswith(".git/hopper")

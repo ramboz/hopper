@@ -26,7 +26,7 @@ servo judges pull requests, hopper runs workers, gauge reports.
 | [docs/lean/decisions.md](docs/lean/decisions.md) | Which earlier decisions still hold |
 | [Spec 004](docs/specs/004-unattended-run/spec.md) | The exact rules, slice by slice |
 
-These, the [README](README.md) and the [vision](docs/product-vision.md) are current. **Specs 001 to 003, `docs/releases/`, `docs/runs/`, `skills/hopper/` and
+These, the [README](README.md) and the [vision](docs/product-vision.md) are current. **Specs 001 to 003, `docs/releases/`, `docs/runs/` and
 `CHANGELOG.md` describe v0.** Don't follow them, and don't correct them.
 
 ## How to work here

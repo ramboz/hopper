@@ -19,3 +19,18 @@ status: ready
 8. A job that hasn't ended after 30 minutes, or no job at all, is not a pass and not a failure: hopper leaves the pull request, says so, and the
    next `hopper run` goes on from there.
 9. A review that ends without a verdict twice is not a failed try of the worker. The pull request waits, and the reason is shown.
+
+## Notes
+
+- **The day's limit and the review.** `servo review` asks a second time by itself when it gets no verdict, so twice its `max_usd` is kept free. If that doesn't
+  fit in the day, the pull request waits for the next day. This second time is also what "twice" means in criterion 9: after one call without a verdict, hopper goes on
+  to other slices, and the next run asks again.
+- **Reasons (2)** are the lines `FAILED` and `NOT KNOWN` of the job's log, with their details, at most 40. If they can't be read, the second worker is told that.
+- **What GitHub refuses to take** (a push rule, its own search for secrets) is a failed try too. The second worker starts from what is on GitHub.
+- **A pass without a review** (servo's `round` is 0: main has no `review`, nothing is claimed, or an owner accepted it) is never merged by hopper. It is left to the
+  owner, with servo's reason.
+- **Merging (6).** hopper merges by squash, and first asks GitHub whether it would let anybody merge, as GitHub also lets some admins merge what the rules forbid. It
+  tries for about a minute, since GitHub needs a moment to see a status. A refused merge is tried again by the next run.
+- **A pull request that the owner closed** gets no second one.
+- **No path of this computer** is in the comment, and nobody is called by an at sign.
+- A branch that someone else has pushed to is left alone.

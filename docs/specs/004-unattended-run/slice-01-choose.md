@@ -33,4 +33,7 @@ status: ready
 - `servo.json` has to name `hopper/**` in `workers`. Without that, servo doesn't hold a worker to its rules.
 - Before the claim, hopper runs `servo check --static` on main itself and asks GitHub whether the login may push. Both are free, and find a wrong
   `servo.json`, a missing servo or a missing login before anything is spent.
-- Lines of the log that can't be read are counted and shown. A cost in them is not in the day's sum.
+- Lines of the log that can't be read are counted and shown. If only the start or only the end of a run can be read, its cost counts, or its cap. If
+  neither can, nothing of it is in the sum: hopper writes the start before the worker, so one that was cut off there never had a worker.
+- `minutes` is time on the clock. A worker that was held up because the computer slept is stopped when it wakes up.
+- If the login that runs hopper isn't one of the `owners` in `servo.json`, it says so at the start, as `servo review` would refuse after the paid work.

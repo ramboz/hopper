@@ -5,11 +5,11 @@
 hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
-**This is the `v0-lean` branch. It is not released and still being built: you can't use it on a project yet.**
-[status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what works today. The released version is on
+**This is the `v0-lean` branch. It is not released.** The commands below are built and tested with stand-ins for GitHub, Claude Code and servo.
+[status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real. The released version is on
 [`main`](https://github.com/ramboz/hopper/tree/main), and it works differently.
 
-## What you will get
+## What you get
 
 1. You merge a plan: small slices with criteria and tests, written with [jig](https://github.com/ramboz/jig/tree/v3-lean).
 2. You run `hopper run --all`, or let a scheduler run it, and leave.
@@ -27,9 +27,15 @@ For developers with a project on GitHub that has tests, who plan in small slices
 
 ## Setting up a project
 
-None of this works yet. It is what [spec 004](docs/specs/004-unattended-run/spec.md) asks for.
+You need a Mac, git, Python 3.9 or later, Claude Code and `gh`, both logged in, the plugin `jig-lean`, and a clone of a project on GitHub that is set up for
+[servo](https://github.com/ramboz/servo/blob/v1-lean/check/README.md). Its `servo.json` has to name `hopper/**` in `workers`, and for the review your GitHub login in `owners`.
 
-You need a Mac, git, Python 3.9 or later, Claude Code and `gh`, both logged in, the `servo` command, the plugin `jig-lean`, and a project on GitHub that is set up for servo.
+hopper calls the command `servo`. If that isn't in your `PATH`, or the plugin isn't installed in Claude Code, name them in the environment:
+
+```sh
+export HOPPER_SERVO="/path/to/servo/check/servo"
+export HOPPER_JIG="/path/to/jig/v3/lean"
+```
 
 Then merge a `hopper.json` into your main branch:
 
@@ -51,28 +57,35 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd`, `minutes` | the cap for one try. A slice gets at most two |
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
-| `setup` | installs what the tests need, before the worker starts, as the worker has no network |
-| `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green |
+| `tools` | folders outside the project that the worker may read, such as a Python installed elsewhere. Optional |
+| `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but outside the walls |
+| `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green. What was not reviewed is left to you |
 
 ## Commands
 
-| Command | What it does | State |
-|---|---|---|
-| `hopper run` | builds the next slice | planned |
-| `hopper run --all` | builds one after the other until nothing can be started | planned |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, and what was spent today | planned |
+Run them in your clone of the project, with `python3 /path/to/hopper/hosts/claude/bin/hopper` in place of `hopper`.
 
-`hopper next`, `claim`, `claims`, `release` and `run --once` are in the code today. They are the released version's, need jig v3 and servo v1, and will be
-removed.
+| Command | What it does |
+|---|---|
+| `hopper run` | goes on with what was left, or builds the next slice |
+| `hopper run --all` | builds one after the other until nothing can be started |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, and what was spent today. `--json` has the same as data |
+
+The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
+
+- **Where a slice stands** is its branch `hopper/<slice>` on GitHub. To have a slice tried again from the start, close its pull request and delete that branch.
+- **If hopper is stopped or killed**, run it again. It goes on where it was. A try that was cut off counts, with its cap as the cost if that isn't known.
+- **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run goes on.
+- **What it did and what it cost** is in `hopper/log.jsonl` in the project's `.git` folder. It stays on your computer.
 
 ## Honest limits
 
-- **It isn't finished.** The walls around the worker are being tested first, and the rest is built on them.
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.
 - **The work reaches GitHub before a person has seen it**, as a draft. In a public repo everyone can see it.
+- **Several projects in one repo aren't supported yet.** hopper reads slices from `docs/specs/` only, and ignores jig's `.jig/projects`.
 - **Only GitHub, only Claude Code as the worker, and only one repo at a time.**
 - **It doesn't wake up by itself.** A scheduler has to start it.
 

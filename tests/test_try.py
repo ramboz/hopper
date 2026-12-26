@@ -11,27 +11,21 @@ from conftest import HOPPER, a_slice, git
 
 from hopper import worker
 from hopper.log import NotStarted, Stop
-from hopper.run import Failed, Hopper
+from hopper.run import Hopper
 
 GH_TOKEN = "gh" + "p_" + "x" * 36
 
 
-@pytest.fixture
-def ready(world):
-    world.plan({"001-01": a_slice(title="A discount")})
-    return world
-
-
 def setting(world, **more):
-    world.plan({"hopper.json": {**HOPPER, **more}})
+    world.setting(**more)
 
 
 def events(world, what):
-    return [e for e in world.log if e["what"] == what]
+    return world.events(what)
 
 
 def failed(world, *words):
-    """The try failed for these reasons, and nothing left the computer."""
+    """Both tries failed for these reasons, and nothing left the computer."""
     out = world.run()
     reason = events(world, "failed")[0]["reason"]
     for word in words:
@@ -69,7 +63,12 @@ def test_a_failed_setup_costs_nothing_and_frees_the_slice(ready, setup):
     out = ready.run(code=2)
     assert "`setup`" in out and ("no such package" in out or "ran out of time" in out)
     assert not ready.claims and not ready.lines() and not events(ready, "start")
-    assert events(ready, "released")
+
+
+def test_a_failed_setup_leaves_the_claim_of_another_computer_alone(ready):
+    setting(ready, setup=f"git --git-dir={ready.bare} update-ref refs/heads/hopper/001-01 main; exit 1")
+    ready.run(code=2)
+    assert ready.claims == ["hopper/001-01"]
 
 
 # 2. The walls, the plugin, the prompt.
@@ -94,6 +93,14 @@ def test_the_prompt_names_only_files_that_exist(ready):
     assert "@" not in ready.lines()[0]["prompt"]
 
 
+def test_a_link_that_the_first_worker_made_is_not_named_either(ready):
+    ready.act("if os.path.islink('CLAUDE.md'): write('x', 'x'); commit()\nelse: os.unlink('CLAUDE.md'); os.symlink('/etc/hosts', 'CLAUDE.md'); build()")
+    ready.gh("if 'check-runs' in path: answer['check_runs'][0]['conclusion'] = 'failure'")
+    ready.run()
+    first, second = ready.lines()
+    assert first["prompt"].startswith("@CLAUDE.md") and "@" not in second["prompt"]
+
+
 def test_a_link_is_not_named_in_the_prompt(ready):
     (ready.seed / "CLAUDE.md").unlink()
     (ready.seed / "CLAUDE.md").symlink_to("/etc/hosts")
@@ -105,12 +112,14 @@ def test_a_link_is_not_named_in_the_prompt(ready):
 def test_no_at_sign_of_others_reaches_the_worker(ready, inside, monkeypatch):
     """Claude Code itself reads the file that `@/a/path` in a prompt names."""
     given = []
-    monkeypatch.setattr(worker, "supervise", lambda argv, cwd, env, minutes, text: given.append(text) or (None, "", ""))
+    monkeypatch.setattr(worker, "supervise", lambda argv, cwd, env, minutes, text, folder: given.append(text) or (None, "", ""))
     ready.plan({"docs/specs/002-x/slice-01-@secret.md": a_slice(title="@/etc/hosts")})
     hopper = Hopper()
     piece = next(s for s in hopper.project.slices if s.id == "002-01")
-    with pytest.raises(Failed):
-        hopper.attempt(piece, 2, hopper.project.main, reasons="FAILED @/etc/hosts\n  | see @~/.ssh/id and a@b")
+    hopper.plugin = ready.plugin
+    assert hopper.claim(piece)
+    hopper.log.add("failed", "002-01", 1, reason="FAILED @/etc/hosts\n  | see @~/.ssh/id and a@b")
+    hopper.attempt(piece, hopper.log.state("002-01"))
     text = given[0].replace("@CLAUDE.md\n", "", 1)
     assert "@" not in text and "/etc/hosts" in text and "~/.ssh/id" in text
 
@@ -152,7 +161,10 @@ def test_the_newest_installed_plugin_is_taken(tmp_path, monkeypatch):
 def test_a_worker_that_does_not_start_costs_nothing(ready, act):
     ready.act(act)
     assert "sandbox required" in ready.run(code=2)
-    assert not ready.claims and events(ready, "end")[0]["cost"] == 0 and events(ready, "released")
+    assert events(ready, "end")[0]["cost"] == 0 and not events(ready, "failed")
+    ready.act("build()")
+    ready.run()
+    assert "try 1" in ready.github["pulls"][0]["body"] and "refused" not in ready.lines()[-1]["prompt"]
 
 
 @pytest.mark.parametrize("name", ["gh-broken", "servo", "no-servo"])
@@ -227,6 +239,41 @@ def test_a_stopped_hopper_stops_its_worker_and_counts_the_cap(ready):
     assert not Path(ready.lines()[0]["cwd"]).exists()
 
 
+def test_a_second_signal_does_not_save_the_worker(ready):
+    (ready.bin / "lsof").unlink()  # the real one takes a second or more
+    ready.act("(here / 'pid').write_text(str(os.getpid())); time.sleep(60)")
+    run = ready.start("run")
+    while not (ready.bin / "pid").exists() or not (ready.bin / "pid").read_text():
+        time.sleep(0.05)
+        assert run.poll() is None, run.communicate()
+    for _ in range(3):
+        run.send_signal(signal.SIGINT)
+        time.sleep(0.3)
+    run.communicate(timeout=30)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((ready.bin / "pid").read_text()), 0)
+    assert events(ready, "end") and not Path(ready.lines()[0]["cwd"]).exists()
+
+
+def test_a_signal_as_the_time_is_up_does_not_save_the_worker(ready):
+    ready.act("""(here / 'pid').write_text(str(os.getpid()))
+import signal
+signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getppid(), signal.SIGTERM))
+while True: time.sleep(1)""")
+    setting(ready, minutes=0.03)
+    ready.start("run").communicate(timeout=60)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((ready.bin / "pid").read_text()), 0)
+
+
+def test_the_time_goes_on_while_the_computer_sleeps(tmp_path, monkeypatch):
+    now = time.time
+    monkeypatch.setattr(worker.time, "time", lambda: now() + 3600 * (now() > start + 0.5))
+    start = now()
+    code, _, _ = worker.supervise(["/bin/sleep", "20"], tmp_path, None, 30)
+    assert code is None and now() < start + 10
+
+
 # 4. The clone is hostile. Each trap would write the file `trap` if anything ran it.
 TRAP = '''
 trap = here / "trap.sh"
@@ -259,6 +306,9 @@ os.mkfifo(dot / "objects/pack/pack-00.pack")
 os.symlink("/", dot / "objects/root")''',
     "closed folders": '''os.chmod(dot / "objects/pack", 0); os.chmod(dot / "refs", 0)''',
     "packed": '''git("pack-refs", "--all"); git("gc", "-q")''',
+    "replaced": '''git("replace", "HEAD", "HEAD^"); git("pack-refs", "--all")''',
+    "a line that ends in the middle": '''say = "a\\u2028b\\u0085c"
+json.dumps = (lambda dumps: lambda x: dumps(x, ensure_ascii=False))(json.dumps)''',
 }
 
 
@@ -272,7 +322,7 @@ def test_what_the_worker_left_in_its_git_folder_does_nothing(ready, name):
 
 
 OUTSIDE = '''
-out = here / "outside"
+out = here / f"outside{os.getpid()}"
 out.mkdir()
 def away(name, back=True):
     os.rename(dot / name, out / pathlib.Path(name).name)
@@ -294,6 +344,9 @@ for name in ("info", "pack"):
     "a big ref": '''(dot / "refs/heads/hopper/001-01").write_text("a" * 5_000_000)''',
     "a list of refs that makes no sense": '''(dot / "packed-refs").write_text("nonsense\\n")''',
     "a commit from nowhere": '''sha = git("commit-tree", "-m", "x", git("rev-parse", "HEAD^{tree}")); git("reset", "-q", sha)''',
+    "a commit that git wouldn't make": '''text = re.sub(" <.*?>", "", git("cat-file", "commit", "HEAD"))
+sha = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"], input=text, capture_output=True, text=True).stdout
+(dot / "refs/heads/hopper/001-01").write_text(sha)''',
     "a broken object": '''path = next((dot / "objects").glob("[0-9a-f][0-9a-f]/*")); path.chmod(0o644); path.write_bytes(b"x")''',
 }
 
@@ -326,6 +379,14 @@ def test_settings_of_the_tools_are_refused(ready, path):
     failed(ready, path)
 
 
+def test_a_path_that_is_no_text(ready):
+    ready.act("""sha = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"x", capture_output=True).stdout.strip()
+subprocess.run(["git", "update-index", "--index-info"], input=b"100644 " + sha + b"\\t.claude/\\xff\\n", check=True)
+git("commit", "-qm", "x")""")
+    failed(ready, ".claude/")
+    assert len(ready.lines()) == 2
+
+
 def test_what_servo_refuses_is_the_reason(ready):
     (ready.bin / "servo.py").write_text(
         "if '--title' in given: code = 1; answer.update(verdict='fail', reasons=['FAILED    a secret in code.py', '  | line 1'])")
@@ -350,14 +411,15 @@ def test_a_slice_that_is_not_set_to_done_has_failed(ready):
 def test_the_draft(ready):
     out = ready.run()
     pull, = ready.github["pulls"]
-    assert (pull["title"], pull["head"], pull["base"], pull["draft"]) == ("feat: A discount (001-01)", "hopper/001-01", "main", True)
+    sent = next(sent for method, path, sent in ready.github["calls"] if method == "POST" and path.endswith("/pulls"))
+    assert (pull["title"], pull["head"], pull["base"], sent["draft"]) == ("feat: A discount (001-01)", "hopper/001-01", "main", True)
     for words in ("001-01", ready.path("001-01"), "try 1", "$0.25", "No person has looked at"):
         assert words in pull["body"]
     assert pull["html_url"] in out and pull["labels"] == []
     assert git("rev-parse", "hopper/001-01^", cwd=ready.bare) == ready.tip()
     end, pr = events(ready, "end")[0], events(ready, "pr")[0]
     assert (end["cost"], end["try"], pr["pr"]) == (0.25, 1, pull["html_url"])
-    assert events(ready, "pushed")[0]["head"] == ready.tip("hopper/001-01")
+    assert events(ready, "taken")[0]["head"] == ready.tip("hopper/001-01")
     assert not Path(ready.lines()[0]["cwd"]).exists()
     sent = json.dumps([c[2] for c in ready.github["calls"]])
     for path in ("/Users", "/private", "/tmp", "/var", str(ready.tmp)):
@@ -378,10 +440,10 @@ def test_a_clone_that_resists_is_removed(ready):
     assert not Path(ready.lines()[0]["cwd"]).parent.exists()
 
 
-def test_a_failed_draft_says_so_and_keeps_the_push(ready):
+def test_a_draft_that_cannot_be_opened_is_no_failed_try(ready):
     ready.act("build(); (here / 'gh-broken').touch()")
     assert "gh auth login" in ready.run(code=2)
-    assert events(ready, "pushed") and not events(ready, "pr") and ready.claims
+    assert not events(ready, "pr") and ready.claims
 
 
 # 8. Stopped at a decision.
@@ -391,7 +453,7 @@ def test_a_stop_at_a_decision(ready):
     pull, = ready.github["pulls"]
     assert "stopped at a decision" in pull["title"] and "(001-01)" in pull["title"]
     assert pull["labels"] == ["decision"] and pull["draft"]
-    assert events(ready, "pr")[0]["stopped"] is True
+    assert events(ready, "stopped")[0]["pr"] == pull["html_url"] and not events(ready, "failed")
 
 
 # The real servo, if $SERVO names it.

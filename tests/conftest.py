@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL = "claude-haiku-4-5"
 HOPPER = {"model": MODEL, "max_usd": 2.0, "max_usd_per_day": 10.0}
 SERVO = {"checks": {"unit": "true"}, "run_tests": "true {report} {files}", "owner_files": ["servo.json", "acceptance/**"],
-         "docs": ["docs/**"], "tests": ["tests/**"], "workers": ["hopper/**"]}
+         "docs": ["docs/**"], "owners": ["Bob"], "tests": ["tests/**"], "workers": ["hopper/**"]}
+REVIEW = {"model": MODEL, "max_usd": 0.5}
 GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
@@ -31,7 +32,7 @@ def commit(message="work"):
 def build():
     path = re.search(r"docs/specs/\\S+?\\.md", prompt).group()
     write(path, pathlib.Path(path).read_text().replace("status: ready", "status: done"))
-    write("code.py", "x = 1\\n")
+    write("code.py", "x = 2\\n" if pathlib.Path("code.py").exists() else "x = 1\\n")
     commit()
 with (here / "calls.jsonl").open("a") as f:
     f.write(json.dumps({"prompt": prompt, "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
@@ -48,66 +49,117 @@ if subtype:
 sys.exit(code)
 '''
 
-# Keeps pull requests in github.json beside it.
+# Keeps pull requests in github.json beside it, and merges into the remote. gh.py beside it may change `answer`, or `refuse(why)`.
 GH = '''
-import json, pathlib, sys
+import json, os, pathlib, subprocess, sys
 here = pathlib.Path(__file__).resolve().parent
+def refuse(why):
+    sys.exit(f"gh: {why}")
 if (here / "gh-broken").exists():
-    sys.exit("gh: To get started with GitHub CLI, please run:  gh auth login")
+    refuse("To get started with GitHub CLI, please run:  gh auth login")
+def git(*args):
+    return subprocess.run(["git", *args], cwd=here.parent / "remote.git", check=True, capture_output=True, text=True).stdout.strip()
 state = here / "github.json"
 data = json.loads(state.read_text()) if state.exists() else {"calls": [], "pulls": []}
 args = sys.argv[1:]
-assert args.pop(0) == "api", args
-method = args[args.index("-X") + 1] if "-X" in args else "GET"
-path = next(a for a in args if a.startswith("repos/"))
-sent = json.loads(sys.stdin.read()) if "--input" in args else None
+if args[:2] == ["pr", "ready"]:
+    method, path, parts, sent = "READY", args[2], ["ready", args[2].split("/")[-1]], None
+else:
+    assert args.pop(0) == "api", args
+    method = args[args.index("-X") + 1] if "-X" in args else "GET"
+    path = next(a for a in args if a.startswith("repos/") or a == "user")
+    parts = path.split("?")[0].split("/")[3:]
+    sent = json.loads(sys.stdin.read()) if "--input" in args else None
 data["calls"].append([method, path, sent])
-parts = path.split("?")[0].split("/")[3:]
-answer = {}
-if not parts:
+state.write_text(json.dumps(data))
+kill = (here / "kill-at").read_text().split() if (here / "kill-at").exists() else ["0", ""]
+def die(when):  # hopper is killed as it asks for this
+    if kill == [str(len(data["calls"])), when]:
+        os.kill(os.getppid(), 9)
+        os._exit(1)
+die("before")
+pull = data["pulls"][int(parts[1]) - 1] if len(parts) > 1 and parts[1].isdigit() else None
+answer, merge = {}, False
+if path == "user":
+    answer = {"login": "bob"}
+elif not parts:
     answer = {"permissions": {"push": True}}
 elif parts == ["pulls"] and method == "GET":
     head = path.split("head=")[1].split("&")[0].split(":")[1]
-    answer = [p for p in data["pulls"] if p["head"] == head]
+    answer = [p for p in data["pulls"] if p["head"] == head and p["state"] == "open"]
 elif parts == ["pulls"]:
     n = len(data["pulls"]) + 1
-    answer = {**sent, "number": n, "html_url": f"https://github.example/pull/{n}", "labels": []}
+    answer = {**sent, "number": n, "html_url": f"https://github.example/pull/{n}", "labels": [], "comments": [], "state": "open"}
     data["pulls"].append(answer)
+elif parts[0] == "ready":
+    pull["draft"] = False
+elif parts[0] == "pulls" and parts[2:] == ["merge"]:
+    if pull["draft"] or sent["sha"] != git("rev-parse", pull["head"]):
+        refuse("Head branch was modified. Review and try the merge again. (HTTP 409)")
+    merge = True
+elif parts[0] == "pulls" and method == "GET":
+    answer = {**pull, "mergeable_state": "draft" if pull["draft"] else "clean"}
 elif parts[0] == "pulls":
-    answer = data["pulls"][int(parts[1]) - 1]
-    answer.update(sent)
-elif parts[0] == "issues" and parts[2] == "labels":
-    data["pulls"][int(parts[1]) - 1]["labels"] += sent["labels"]
+    pull.update(sent)
+    answer = pull
+elif parts[0] == "issues":
+    pull[parts[2]] += sent["labels"] if parts[2] == "labels" else [sent["body"]]
+elif parts[0] == "commits":
+    answer = {"check_runs": [{"id": 7, "name": "servo", "conclusion": "success", "app": {"slug": "github-actions"}}]}
+elif parts[:2] == ["actions", "jobs"]:
+    answer = ""
 else:
-    sys.exit(f"gh: not known here: {args}")
+    refuse(f"not known here: {args}")
+if (here / "gh.py").exists():
+    exec((here / "gh.py").read_text())
+if merge:
+    main = git("symbolic-ref", "--short", "HEAD")
+    tree = git("merge-tree", "--write-tree", main, pull["head"])
+    git("update-ref", f"refs/heads/{main}", git("commit-tree", "-p", main, "-m", pull["title"], tree))
+    pull["state"] = "closed"
 state.write_text(json.dumps(data))
-print(json.dumps(answer))
+die("after")
+print(answer if isinstance(answer, str) else json.dumps(answer))
 '''
 
-# As `servo check --static` answers when nothing is wrong. servo.py beside it may change `answer` and `code`.
+# As `servo check --static` and `servo review` answer when nothing is wrong. servo.py beside it may change `answer` and `code`.
 SERVO_STAND_IN = '''
 import json, pathlib, re, subprocess, sys
 here = pathlib.Path(__file__).resolve().parent
 args = sys.argv[1:]
-assert args[:3] == ["check", "--static", "--json"], args
-given = dict(zip(args[3::2], args[4::2]))
+assert args[:3] == ["check", "--static", "--json"] or (args[0], args[2:]) == ("review", ["--json"]), args
+given = dict(zip(args[3::2], args[4::2])) if args[0] == "check" else {"review": int(args[1])}
 with (here / "servo-calls.jsonl").open("a") as f:
     f.write(json.dumps(given) + "\\n")
 def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+if "review" in given:
+    pull = json.loads((here / "github.json").read_text())["pulls"][given["review"] - 1]
+    commit = git("ls-remote", "origin", "refs/heads/" + pull["head"]).split()[0]
+    answer = {"verdict": "pass", "why": "pass in round 1 of 2", "blockers": [], "cost_usd": 0.1, "round": 1, "stuck": False, "commit": commit}
+    given.update({"--base": commit, "--head": commit})
 changed = git("diff", "--name-only", given["--base"], given["--head"]).split()
 done = [re.sub(r".*/(\\d+)-.*/slice-(\\d+)-.*", r"\\1-\\2", p) for p in changed
         if "/slice-" in p and "status: done" in git("show", given["--head"] + ":" + p)]
 stopped = [p for p in changed if "/decisions/" in p]
-answer = {"verdict": "pass", "static": True, "claims": {"slices": done, "fix": False}, "reasons": [], "not_checked": [],
-          "stopped": "0007" if stopped and stopped == changed else None}
-code = 3
+if "review" not in given:
+    answer = {"verdict": "pass", "static": True, "claims": {"slices": done, "fix": False}, "reasons": [], "not_checked": [],
+              "stopped": "0007" if stopped and stopped == changed else None}
+code = 0 if "review" in given else 3
 extra = here / "servo.py"
 if extra.exists():
     exec(extra.read_text())
 print(answer if isinstance(answer, str) else json.dumps(answer))
 sys.exit(code)
 '''
+
+
+# hopper, but without the pauses between its questions to GitHub.
+QUICK = """import sys
+import hopper.run
+from hopper.cli import main
+hopper.run.PAUSE, hopper.run.POLLS = 0, 3
+sys.exit(main(sys.argv[1:]))"""
 
 
 def git(*args, cwd):
@@ -163,12 +215,12 @@ class World:
         (self.bin / "act.py").write_text(code)
 
     def start(self, *args, cwd=None, **env):
-        return subprocess.Popen([sys.executable, "-m", "hopper", *args], cwd=cwd or self.work, text=True,
+        return subprocess.Popen([sys.executable, "-c", QUICK, *args], cwd=cwd or self.work, text=True,
                                 env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def run(self, *args, code=0, **more):
         process = self.start(*(args or ["run"]), **more)
-        out = process.communicate(timeout=60)[0]
+        out = process.communicate(timeout=120)[0]
         assert process.returncode == code, out
         assert "Traceback" not in out, out
         return out
@@ -179,6 +231,18 @@ class World:
 
     def tip(self, ref="main"):
         return git("rev-parse", ref, cwd=self.bare)
+
+    def setting(self, **more):
+        self.plan({"hopper.json": {**HOPPER, **more}})
+
+    def servo(self, code):
+        (self.bin / "servo.py").write_text(code)
+
+    def gh(self, code):
+        (self.bin / "gh.py").write_text(code)
+
+    def events(self, *what):
+        return [e for e in self.log if e["what"] in what]
 
     def lines(self, name="calls.jsonl"):
         path = self.bin / name
@@ -201,6 +265,13 @@ class World:
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path)
+
+
+@pytest.fixture
+def ready(world):
+    """One slice, and a review in servo.json."""
+    world.plan({"001-01": a_slice(title="A discount"), "servo.json": {**SERVO, "review": REVIEW}})
+    return world
 
 
 @pytest.fixture

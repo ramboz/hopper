@@ -1,15 +1,18 @@
-"""hopper's log in the shared .git folder: what happened, and what it cost.
+"""hopper's log in the shared .git folder: what happened, and what it cost. It is also how a killed hopper's work goes on.
 
-`what` is, in the order of a slice's way: `claim` (with `base`), then `lost` or `released` if it didn't last; `start` (with `run`, `cap`, `until`)
-and `end` (with `run`) of each worker; `failed`; `pushed` (with `head`); `pr` (with `pr`, `pull`, `stopped`).
+`what` is, in the order of a slice's way: `claim` (with `base`), or then `lost`; for each worker and review `start` (with `run`, `job`,
+`cap`, `until`, `place`) and `end`; `failed`, or `taken` (with `head`); `pr` or `stopped` (with `pr`, `pull`); `checked`; `reviewed`; and
+at last `ready`, `merged` or `stuck`. `waits` says why it didn't go on. What a line lacks is None.
 """
 
 import fcntl
 import json
 import os
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
+from types import SimpleNamespace
 
 
 class Stop(Exception):
@@ -18,7 +21,11 @@ class Stop(Exception):
 
 
 class NotStarted(Stop):
-    """No worker ran, and nothing was spent."""
+    """No worker or review ran, nothing was spent, and no other slice would do better."""
+
+
+class DayIsFull(NotStarted):
+    code = 0
 
 
 @contextmanager
@@ -27,10 +34,10 @@ def locked(path, wait=True):
     with open(path, "a") as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            free = True
         except BlockingIOError:
-            yield False
-            return
-        yield True
+            free = False
+        yield free
 
 
 def is_amount(value):
@@ -38,10 +45,11 @@ def is_amount(value):
 
 
 def _event(line):
-    event = json.loads(line)
+    event = defaultdict(lambda: None, json.loads(line))
     event["at"] = datetime.fromisoformat(event["time"]).astimezone()
-    amounts = [event["cap"], event["until"]] if event["what"] == "start" else [event["cost"] or 0]
-    if not all(map(is_amount, amounts)) or (event["what"] in ("start", "end") and not isinstance(event["run"], str)):
+    event["counts"] = event["cap"] if event["cost"] is None else event["cost"]
+    run = event["what"] in ("start", "end")
+    if not isinstance(event["slice"], str) or run and not (event["run"] and is_amount(event["counts"]) and is_amount(event["until"] or 0)):
         raise ValueError(line)
     return event
 
@@ -68,23 +76,44 @@ class Log:
             torn = file.read() not in (b"", b"\n")  # by a hopper that was killed as it wrote
             file.write(b"\n" * torn + json.dumps(event).encode() + b"\n")
 
-    def check_room(self, cap, limit):
-        """Stop if `cap` doesn't fit in today's limit. A run without a cost counts as its cap."""
-        events, now, used = self.read(), datetime.now().astimezone(), 0
-        ends = {e["run"]: e for e in events if e["what"] == "end"}
-        for start in (e for e in events if e["what"] == "start"):
-            last = ends.get(start["run"], start)
-            if last["at"].date() == now.date() or (last is start and start["until"] > now.timestamp()):
-                used += start["cap"] if last["cost"] is None else last["cost"]
-        if round(used + cap, 6) > limit:
-            stop = NotStarted(f"the day's limit: ${used:.2f} of ${limit:.2f} is used, and the next run may cost ${cap:.2f}")
-            stop.code = 0
-            raise stop
+    def runs(self, events):
+        """The workers and reviews: the last line of each. Without a cost one counts as its cap: it still runs, or nobody knows."""
+        return {e["run"]: e for e in events if e["what"] in ("start", "end")}.values()
 
-    def start(self, slice_id, number, cap, minutes, limit):
-        """Log that a run starts, if its cap still fits. Returns the run's name, for its `end`."""
+    def used(self):
+        now = datetime.now().astimezone()
+        return sum(e["counts"] for e in self.runs(self.read()) if e["at"].date() == now.date() or (e["until"] or 0) > now.timestamp())
+
+    def check_room(self, cap, limit):
+        used = self.used()
+        if round(used + cap, 6) > limit:
+            raise DayIsFull(f"the day's limit: ${used:.2f} of ${limit:.2f} is used, and the next run may cost ${cap:.2f}")
+
+    def start(self, slice_id, number, job, cap, minutes, limit, place=None):
+        """Log that a worker or a review starts, if its cap still fits. Returns what its `end` has to say again."""
         with locked(self.home / "log.lock"):  # or two hoppers could both use the last of the limit
             self.check_room(cap, limit)
-            run = os.urandom(6).hex()
-            self.add("start", slice_id, number, run=run, cap=cap, until=time.time() + minutes * 60)
+            run = {"run": os.urandom(6).hex(), "cap": cap}
+            self.add("start", slice_id, number, job=job, until=time.time() + minutes * 60, place=place, **run)
         return run
+
+    def state(self, slice_id, events=None):
+        """Where a slice is since it was claimed last, or None. `step` is the last thing that was finished."""
+        s = None
+        for e in (e for e in (self.read() if events is None else events) if e["slice"] == slice_id):
+            what = e["what"]
+            if what == "claim":
+                s = SimpleNamespace(step=what, base=e["base"], heads=[e["base"]], tries=0, reason=None, pr=None, pull=None)
+            elif not s or what == "lost":
+                s = None
+            elif what == "start" and e["job"] == "worker":
+                s.tries, s.step, s.place, s.before = s.tries + 1, what, e["place"], s.step
+            elif what == "end" and e["void"]:  # it didn't start
+                s.tries, s.step = s.tries - 1, s.before
+            elif what not in ("start", "end", "waits"):
+                s.step, s.reason, s.pr, s.pull = what, e["reason"], e["pr"] or s.pr, e["pull"] or s.pull
+                if what == "taken":
+                    s.taken, s.heads = e, [*s.heads, e["head"]]
+            if s:
+                s.waits = e["reason"] if what == "waits" else None
+        return s

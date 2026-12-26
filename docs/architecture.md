@@ -1,7 +1,7 @@
 # Architecture: hopper
 
 hopper is one of four small tools that share files, git and GitHub, never code. [jig's architecture page](https://github.com/ramboz/jig/blob/v3-lean/docs/architecture.md)
-has the picture of all four. This page describes the design. What is built so far is in
+has the picture of all four. What has been tried for real is in
 [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md).
 
 ## The way of a slice
@@ -18,6 +18,9 @@ has the picture of all four. This page describes the design. What is built so fa
 | 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green | owner |
 
 [Spec 004](specs/004-unattended-run/spec.md) has the exact rules: what counts as the next slice, what is refused, and what happens when hopper is killed halfway.
+
+Each step ends with a line in the log, and the next step is found from there. So a run goes on where a killed one was, on the same computer. A claim that the
+log doesn't know is another computer's, and is left alone.
 
 ## The walls
 
@@ -36,7 +39,7 @@ The worker may run any command in its own copy, so what holds it has to be outsi
 The other side of the wall is hopper, which runs with your login. It treats the clone as hostile: it runs nothing from it, git hooks and git config
 included.
 
-`bench/walls/` is to prove all this by trying to break out, with planted secrets. It is step 0 of the plan, and nothing counts as safe before it has passed.
+`bench/walls/` tries to break out, with planted secrets. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
 
 ## Files
 
@@ -51,14 +54,18 @@ included.
 
 | Folder | What |
 |---|---|
-| `hopper/` | the program, being built by spec 004. At most 900 lines without empty ones |
+| `hopper/run.py` | the way of a slice, one method for each step, and `status` |
+| `hopper/project.py` | what main says, the claims, and GitHub |
+| `hopper/worker.py` | the clone, running a worker and stopping all it started, taking its commits over |
+| `hopper/walls.py` | the command that starts a worker behind the walls |
+| `hopper/log.py` | the log, the day's limit, and where a slice is |
 | `bench/walls/` | the attempts to break out |
 | `bench/lean/` | the comparison of 2026-12-25 that led to the lean version |
 | `tests/` | tests with pytest |
-| `skills/hopper/`, `scripts/` | v0's skill, and the scripts that package and release |
+| `skills/hopper/`, `scripts/` | the skill, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 900 lines, without empty ones.
 
-v0 is what `next`, `claim`, `claims`, `release` and `run --once` do today. They need jig v3 and servo v1, and spec 004 removes them.
+v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).

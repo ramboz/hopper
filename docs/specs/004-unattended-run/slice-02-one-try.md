@@ -39,8 +39,9 @@ status: ready
 - **Not set to done.** If servo refuses nothing, but the slice isn't `done` and no decision is proposed, the try has failed. Merging it would have the
   slice built again.
 - **`.claude/` and `.mcp.json`** are refused in every folder, and in any letter case.
-- **A worker that never began** (no login, no sandbox, no such model) is not a try: it costs nothing, and the claim is taken back. If it was killed before
-  it said anything, its cost isn't known and counts as the cap.
-- **At signs.** Claude Code itself reads a file that a prompt names with `@`, so in text that isn't hopper's own it becomes `(at)`.
-- **After a failed try** the claim stays, and the reasons are in the log. The second try is slice 03.
-- If the push worked and the draft didn't, hopper says so and exits 2. Going on from there is slice 04.
+- **The claim is pushed after `setup`** (1), so that a failed one leaves none behind, and nothing has to be taken back. Taking it back could delete
+  another computer's claim, as claims at the same commit look the same. After a long `setup`, main may have moved on: the claim is where the try started.
+- **A worker that never began** (no login, no sandbox, no such model) is not a try and costs nothing. The claim stays, and the next run goes on with it.
+  If it was killed before it said anything, its cost isn't known and counts as the cap.
+- **At signs.** Claude Code itself reads a file that a prompt names with `@`, so in text that isn't hopper's own it becomes `(at)`. `CLAUDE.md` and `AGENTS.md` are named only if they are ordinary files in the worker's own clone.
+- What was taken over is kept in `hopper/repo.git` before the push, so a push that doesn't get through costs no second worker.
