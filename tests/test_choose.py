@@ -81,6 +81,17 @@ def test_a_pilot_needs_a_branch_that_is_there_and_is_no_claim(ready, name, why):
     assert not ready.lines() and not ready.github["pulls"]
 
 
+@pytest.mark.parametrize("files,words", [
+    ({"hopper.json": "[]"}, "hopper.json on pilot is not a JSON object"), ({"hopper.json": {**HOPPER, "merge": "yes"}}, "hopper.json on pilot: `merge` has to be"),
+    ({"servo.json": {**SERVO, "workers": []}}, "servo.json on pilot: `workers`")])
+def test_what_is_wrong_names_the_branch_that_it_is_on(ready, files, words):
+    main = ready.tip()
+    ready.plan(files)
+    git("branch", "pilot", "main", cwd=ready.bare)
+    git("update-ref", "refs/heads/main", main, cwd=ready.bare)
+    assert words in ready.run(code=2, HOPPER_BRANCH="pilot")
+
+
 def test_it_works_from_a_worktree_with_the_same_log(world):
     world.plan({"001-01": a_slice()})
     git("worktree", "add", "-q", str(world.tmp / "second"), cwd=world.work)
