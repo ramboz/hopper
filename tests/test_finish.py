@@ -493,3 +493,22 @@ def test_nothing_that_a_worker_says_steers_the_terminal(ready):
     for out in (ready.run(), ready.run("status")):
         assert "001-01: stuck" in out and " y" in out
         assert not set(out) & set("\x1b\x07\x9b\u202e")
+
+
+def test_public_hides_the_paths_that_got_through():
+    hidden = {"~/.config/x now": "(a path) now", "in ~bob/w.py": "in (a path)", "cc -I~/inc a.c": "cc -I(a path) a.c", r"a\n~/x": r"a\n(a path)",
+              "/usr/local/lib/x.py:3 fails": "(a path) fails", "ld --prefix/usr/local/x a.o": "ld --prefix(a path) a.o",
+              "cc -L/home/bob/lib a.c": "cc -L(a path) a.c", r"a\n/srv/x b": r"a\n(a path) b", r"a\n-L/srv/x b": r"a\n-L(a path) b",
+              "'/Users/bob/My Cool Projects/a.py' is": "'(a path)' is", '"/opt/x"': '"(a path)"', "'/Users/bob/x has no end": "'(a path) has no end",
+              r"/Users/bob/My\ Cool\ P/a.py fails": "(a path) fails", "~/My Projects/app two/a.py fails": "(a path) fails",
+              "/opt/My docs/a.md": "(a path)", "http://localhost/open?file=/home/bob/x": "http://localhost/open?file=(a path)",
+              "http://localhost:3000/fs/Users/bob/x.js": "http://localhost:3000/fs(a path)"}
+    assert {text: hopper.run.public(text) for text in hidden} == hidden
+
+
+def test_public_leaves_what_is_no_path_of_this_computer():
+    for text in ("about ~5/6 of HEAD~2/x, and ~ alone", "my-app/home/a.py ./opt/a.py ../tmp/a.py", "https://example.com/-/tmp/x",
+                 "http://example.com/~bob/x", "https://example.com/home/x.html", "lib/usr/local/x.py /usr/bin/env /etc/hosts"):
+        assert hopper.run.public(text) == text
+    assert hopper.run.public("/Users/bob/x and docs/a.md:3") == "(a path) and docs/a.md:3"
+    assert hopper.run.public("/Users/bob/x.py docs/a.md:3") == "(a path) docs/a.md:3"
