@@ -179,12 +179,13 @@ class Project:
 
     def merge(self, head, slice_id):
         """A commit that merges main into `head`, or None if they conflict. An empty repository with the same objects makes it: with no settings
-        and no attributes there, no merge driver, filter or hook can run, neither the project's nor the owner's."""
+        and no attributes there, no merge driver, filter or hook can run, neither the project's nor the owner's. A file that main has moved is
+        a conflict if the worker changed it: git would take the change along, into .github/ for one, where no worker may write."""
         empty, around = str(self.home / "empty.git"), {"GIT_OBJECT_DIRECTORY": f"{self.repo}/objects"}
         with locked(self.home / "repo.lock"):
             git("init", "-q", "--bare", "--template=", empty, closed=True)
-            done = git("-c", "core.attributesFile=/dev/null", "merge-tree", "--write-tree", "--no-messages", head, self.main,
-                       repo=empty, closed=True, check=False, around=around)
+            done = git("-c", "core.attributesFile=/dev/null", "-c", "merge.renames=false", "merge-tree", "--write-tree", "--no-messages", head,
+                       self.main, repo=empty, closed=True, check=False, around=around)
             if done.returncode not in (0, 1):
                 raise Stop(f"git merge-tree: {last_line(done.stderr)}")
             if done.returncode:

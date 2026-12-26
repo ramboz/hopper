@@ -34,4 +34,9 @@ The branch rules take only what is up to date with main. So each merge puts the 
 - **`servo check --static` isn't asked before the push of a merge.** The worker's part was looked at when it was pushed, and the rest is main's. If a new rule on main refuses the two together, the job
   on GitHub says so. That is a failed try, and the next worker starts from the merge, with main's changes.
 - **If the remote refuses the push**, that is no failed try, as no worker could do better. The slice waits. Title and text of the pull request stay as they are, also if the owner has changed them.
+- **Files that main has moved (4, 5).** A fresh review showed that git takes a worker's change along when main moves the file, also into `.github/workflows/` or to an owner file. hopper pushed that
+  unseen, and a workflow could have started. Now renames aren't followed, so it is a conflict, which the owner solves. That holds for harmless moves too.
+- **With `merge: owner`, a run brings each pull request up to date once** at most. If main moves again meanwhile, the owner gets it as it is, and the next run goes on. Before, a main that never rests could
+  cost a review after each review, up to the day's limit. With `auto` there is no such limit, as the slice has to get in.
+- **An owner's `servo: accept` for a commit whose review gave no verdict** is lost if main moves before the next run, as hopper hears of it only by asking for the review. The branch rules wouldn't have let that commit in either.
 - **A conflict (4)** is said again by each run until the owner has solved it. A pull request that isn't finished waits until then, without a review.

@@ -84,6 +84,7 @@ class Hopper:
     def __init__(self):
         self.project = Project()
         self.log = Log(self.project.home)
+        self.updated = set()  # the slices that this run has brought up to date
         self.github = GitHub(self.project.git("remote", "get-url", "origin"))
 
     def prepare(self):
@@ -196,6 +197,8 @@ class Hopper:
             return False
         project, head = self.project, state.heads[-1]
         project.read()
+        if slice_id in self.updated and project.settings["merge"] == "owner":  # or main could cost a review with each of its steps
+            return False
         if project.claims.get(slice_id) != head:
             raise Stop(FOREIGN)
         if project.git("merge-base", "--is-ancestor", project.main, head, check=False).returncode == 0:
@@ -204,6 +207,7 @@ class Hopper:
         if not merged:
             raise Stop(TROUBLE["dirty"])
         self.log.add("taken", slice_id, state.tries, state.taken["cost"], head=merged, base=project.main)
+        self.updated.add(slice_id)
         return True
 
     def held(self, events=None):
@@ -228,7 +232,11 @@ class Hopper:
                  "checked": self.review, "reviewed": self.finish}
         try:
             while (state := self.log.state(piece.id)) and state.step in steps:
-                how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
+                for n in range(5):
+                    sleep(PAUSE * bool(n))
+                    how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
+                    if trouble != "unknown" or state.step != "checked":  # before it pays for a review, GitHub gets a moment to know
+                        break
                 if how:
                     self.done(how, piece, state.tries, f"its pull request was {how}")
                     break
@@ -356,6 +364,8 @@ class Hopper:
                 + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
                 + "Built by hopper with nobody present. No person has looked at it yet.")
         pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
+        if update and not pull:
+            raise Stop("its pull request isn't open any more")
         if pull and not update:  # edited before the push, as an edit starts the job `servo` again
             self.github.api("PATCH", f"/pulls/{pull['number']}", title=title, body=body)
         flag, words = self.project.push(state.heads[-1], piece.id)

@@ -393,3 +393,44 @@ def test_the_status_says_it(strict):
     assert ([strict.tip(f"hopper/001-0{n}") for n in (1, 2)], strict.log) == before
     rows = json.loads(strict.run("status", "--json"))["slices"]
     assert [(r["state"], r["reason"]) for r in rows] == [("waiting for the owner", "it is behind main")] * 2
+
+
+# After a fresh review.
+@pytest.mark.parametrize("place", [".github/workflows/ci.yml", "acceptance/helper.py"])
+def test_a_file_that_main_moved_does_not_take_a_workers_change_along(strict, place):
+    lines = "".join(f"line {n}\n" for n in range(20))
+    strict.plan({"tools/thing.txt": lines})
+    strict.act("open('tools/thing.txt', 'a').write('from the worker\\n'); build()")
+    strict.run()
+    before = strict.tip("hopper/001-01")
+    git("rm", "-q", "tools/thing.txt", cwd=strict.seed)
+    strict.plan({place: lines})
+    assert "tools/thing.txt" not in git("ls-tree", "-r", "--name-only", "main", cwd=strict.bare)
+    assert "001-01: it conflicts with main" in strict.run()
+    assert strict.tip("hopper/001-01") == before and len(reviews(strict)) == 1
+
+
+def test_main_that_never_rests_costs_one_more_review_in_a_run(strict):
+    """Each review ends with main moved on. The owner gets it after one update, and the next run brings it up to date again."""
+    there = f"git('--git-dir={strict.bare}', "
+    strict.servo(f"if 'review' in given:\n    new = {there}'commit-tree', '-p', 'main', '-m', 'x', 'main^{{tree}}').strip()\n"
+                 f"    {there}'update-ref', 'refs/heads/main', new)")
+    for n in (1, 2):
+        assert "001-01: waiting for the owner. tries: 1" in strict.run()
+        assert merged_in(strict) == (n, False) and len(reviews(strict)) == n + 1 and len(strict.lines()) == 1
+
+
+def test_no_review_is_paid_for_while_github_does_not_know(strict):
+    change = later(strict, {"new.txt": "x"})
+    strict.gh(STRICT + f"if 'check-runs' in path and not (here / 'once').exists(): (here / 'once').touch(); {change}\n"
+              "elif 'mergeable_state' in answer and (here / 'once').exists() and not (here / 'twice').exists():\n"
+              "    (here / 'twice').touch(); answer['mergeable_state'] = 'unknown'")
+    strict.run()
+    assert (strict.bin / "twice").exists() and merged_in(strict) == (1, True) and len(reviews(strict)) == 1
+
+
+def test_one_that_is_closed_just_then_gets_no_second_pull_request(waiting):
+    waiting.gh(STRICT + "if '/pulls?head=' in path: data['pulls'][0]['state'] = 'closed'; answer = []")
+    before = waiting.tip("hopper/001-01")
+    waiting.run()
+    assert len(waiting.github["pulls"]) == 1 and len(reviews(waiting)) == 1 and waiting.tip("hopper/001-01") == before
