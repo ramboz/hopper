@@ -237,8 +237,16 @@ class Hopper:
         return "\n".join(wrong + reasons), stopped
 
     def title(self, piece, stopped=False):
-        kind = "stopped at a decision" if stopped else "fix" if re.match(r"fix\b", piece.title, re.I) else "feat"
-        return f"{kind}: {piece.title} ({piece.id})"
+        """As the usual checks for conventional titles want it. The `fix` in front has servo ask for the proof of a bug fix."""
+        if stopped:
+            return f"stopped at a decision: {piece.title} ({piece.id})"
+        kind = "fix" if re.match(r"fix\b", piece.title, re.I) else "feat"
+        scope = re.sub(r"^\d+-", "", Path(piece.path).parent.name)
+        subject = re.sub(r"^fix(\s*:\s*|\s+)(?=\S)", "", piece.title, flags=re.I)
+        word = re.match(r"\w*", subject)[0]
+        if len(word) == 1 or word[1:].islower():  # not JSON, S3 or GitHub
+            subject = subject[0].lower() + subject[1:]
+        return f"{kind}({scope}): {subject} ({piece.id})"
 
     def publish(self, piece, state):
         wrong, stopped = self.look(piece, state.base, state.heads[-1])

@@ -12,6 +12,7 @@ from conftest import HOPPER, a_slice, git
 
 from hopper import worker
 from hopper.log import NotStarted, Stop
+from hopper.project import read_slice
 from hopper.run import Hopper
 
 GH_TOKEN = "gh" + "p_" + "x" * 36
@@ -395,7 +396,7 @@ def test_what_servo_refuses_is_the_reason(ready):
         "if '--title' in given: code = 1; answer.update(verdict='fail', reasons=['FAILED    a secret in code.py', '  | line 1'])")
     failed(ready, "a secret in code.py")
     call = ready.lines("servo-calls.jsonl")[-1]
-    assert (call["--base"], call["--branch"], call["--title"]) == (ready.tip(), "hopper/001-01", "feat: A discount (001-01)")
+    assert (call["--base"], call["--branch"], call["--title"]) == (ready.tip(), "hopper/001-01", "feat(x): a discount (001-01)")
 
 
 @pytest.mark.parametrize("change", ["code = 0", "code = 2", "code = 1", "answer = '{'", "answer = '[]'", "answer['verdict'] = 'unknown'",
@@ -418,7 +419,7 @@ def test_the_draft(ready):
     out = ready.run()
     pull, = ready.github["pulls"]
     sent = next(sent for method, path, sent in ready.github["calls"] if method == "POST" and path.endswith("/pulls"))
-    assert (pull["title"], pull["head"], pull["base"], sent["draft"]) == ("feat: A discount (001-01)", "hopper/001-01", "main", True)
+    assert (pull["title"], pull["head"], pull["base"], sent["draft"]) == ("feat(x): a discount (001-01)", "hopper/001-01", "main", True)
     for words in ("001-01", ready.path("001-01"), "try 1", "$0.25", "No person has looked at"):
         assert words in pull["body"]
     assert pull["html_url"] in out and pull["labels"] == []
@@ -432,12 +433,20 @@ def test_the_draft(ready):
         assert path not in sent
 
 
-@pytest.mark.parametrize("title,wanted", [("Fix the total", "fix: Fix the total (001-01)"), ("fix: the total", "fix: fix: the total (001-01)"),
-                                          ("Fixed prices", "feat: Fixed prices (001-01)")])
-def test_the_title_of_a_bug_fix(world, title, wanted):
-    world.plan({"001-01": a_slice(title=title)})
+# As the usual checks for conventional titles want it: a scope, and a subject that begins with a small letter.
+@pytest.mark.parametrize("title,wanted", [
+    ("Fix the total", "fix(x): the total"), ("fix: the total", "fix(x): the total"), ("Fix: Paths of the owner", "fix(x): paths of the owner"),
+    ("Fixed prices", "feat(x): fixed prices"), ("Fix-ups are kept", "fix(x): fix-ups are kept"), ("Fix", "fix(x): fix"),
+    ("A discount", "feat(x): a discount"), ("Fix JSON as output", "fix(x): JSON as output"), ("GitHub is asked once", "feat(x): GitHub is asked once"),
+    ("S3 as a store", "feat(x): S3 as a store"), ("`Total` is a number", "feat(x): `Total` is a number"), ("Read JSON", "feat(x): read JSON")])
+def test_the_title_of_a_pull_request(inside, title, wanted):
+    assert Hopper().title(read_slice("docs/specs/001-x/slice-01-y.md", a_slice(title=title))) == wanted + " (001-01)"
+
+
+def test_the_scope_of_a_title_is_the_specs_folder(world):
+    world.plan({"docs/specs/005-leaves-nothing-behind/slice-01-no-paths.md": a_slice(title="Fix paths of the computer")})
     world.run()
-    assert world.github["pulls"][0]["title"] == wanted
+    assert world.github["pulls"][0]["title"] == "fix(leaves-nothing-behind): paths of the computer (005-01)"
 
 
 def test_a_clone_that_resists_is_removed(ready):
@@ -457,7 +466,7 @@ def test_a_stop_at_a_decision(ready):
     ready.act("write('docs/decisions/adr-0007-x.md', '---\\nstatus: proposed\\n---\\n'); commit()")
     ready.run()
     pull, = ready.github["pulls"]
-    assert "stopped at a decision" in pull["title"] and "(001-01)" in pull["title"]
+    assert pull["title"] == "stopped at a decision: A discount (001-01)"
     assert pull["labels"] == ["decision"] and pull["draft"]
     assert events(ready, "stopped")[0]["pr"] == pull["html_url"] and not events(ready, "failed")
 

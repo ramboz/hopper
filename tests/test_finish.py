@@ -281,7 +281,7 @@ def test_auto_merges_what_was_checked(ready):
     ready.servo("(here / 'was').write_text(answer.get('commit', ''))")
     out = ready.run()
     (method, _, sent), = merges(ready)
-    assert (method, sent) == ("PUT", {"sha": (ready.bin / "was").read_text(), "merge_method": "squash", "commit_title": "feat: A discount (001-01) (#1)",
+    assert (method, sent) == ("PUT", {"sha": (ready.bin / "was").read_text(), "merge_method": "squash", "commit_title": "feat(x): a discount (001-01) (#1)",
                                       "commit_message": f"Slice 001-01, {ready.path('001-01')}. Built by hopper, checked and reviewed by servo."})
     assert git("show", "main:code.py", cwd=ready.bare) == "x = 1"
     assert not ready.claims and "001-01: merged" in out and ready.events("merged")

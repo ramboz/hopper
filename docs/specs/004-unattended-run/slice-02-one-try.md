@@ -22,8 +22,8 @@ status: done
 6. Before anything is pushed, `servo check --static` judges the commits: secrets in any of them, owner files, decisions, criteria. A change to `.claude/`,
    `.mcp.json`, `.github/`, `servo.json` or `hopper.json` is refused as well, whatever `owner_files` says. If something is refused, nothing leaves the computer, and the try has
    failed with those reasons.
-7. Otherwise the branch is pushed without force, and one draft pull request is opened. Its title is `feat: <slice's title> (004-02)`, or `fix: …` when
-   the slice's title starts with the word "Fix", which makes servo ask for the proof of a bug fix. The body has the slice, the try, the cost and that no
+7. Otherwise the branch is pushed without force, and one draft pull request is opened. Its title is `feat(unattended-run): <slice's title> (004-02)`, or
+   `fix(…): …` when the slice's title starts with the word "Fix", which makes servo ask for the proof of a bug fix. The body has the slice, the try, the cost and that no
    person has looked at it.
 8. If the worker stopped at a decision (it changed no code and added a proposed decision), the pull request says so in its title and carries the label
    `decision`. It is not tried again, not merged and not reviewed.
@@ -32,6 +32,8 @@ status: done
 
 ## Notes
 
+- **The title (7)** was `feat: <slice's title>` at first, which the usual checks for conventional titles refuse. The scope is the name of the spec's folder without its number.
+  "Fix" isn't said twice, and the first letter becomes small, but not in `JSON`, `S3` or `GitHub`.
 - **Stopping the worker (3).** Claude Code starts commands in process groups of their own. hopper follows the family tree while the worker runs, and at the
   end also stops what works in the clone. A program that cuts all ties within a moment *and* moves to another folder isn't found. It stays in the sandbox.
 - **Taking over (4).** git never runs in the clone. Only plain files with objects, and the slice's branch, are copied into a new repository, none through a link.
