@@ -14,7 +14,8 @@ from hopper.log import Stop, is_amount, locked
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
 CLAIMS = "refs/heads/hopper/"
 CLOSED = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
-QUIET = [x for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "gc.auto=0", "maintenance.auto=0") for x in ("-c", setting)]
+QUIET = [x for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "gc.auto=0", "maintenance.auto=0")
+         for x in ("-c", setting)]
 
 
 def run(*argv, given="", errors="replace", **more):

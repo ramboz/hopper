@@ -91,7 +91,8 @@ class Hopper:
 
     def mine(self, slice_id, events=None):
         """The state of a claim that this computer made, or None. If the branch is elsewhere, somebody else has been at it."""
-        return state if (state := self.log.state(slice_id, events)) and self.project.claims.get(slice_id) in state.heads else None
+        state = self.log.state(slice_id, events)
+        return state if state and self.project.claims.get(slice_id) in state.heads else None
 
     def run(self, everything):
         project, seen, ended = self.project, set(), ""
@@ -226,7 +227,8 @@ class Hopper:
             text += "An earlier try was refused. " + ("Its work is gone." if start == state.base else "Its work is on this branch: correct "
                     "it. If a reason is wrong, say why in the slice's `## Notes`.") + f" The reasons:\n{state.reason}\n"
         # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one, and no link does.
-        return "".join(f"@{x}\n" for x in ("CLAUDE.md", "AGENTS.md") if (clone / x).is_file() and not (clone / x).is_symlink()) + text.replace("@", "(at)")
+        paths = [clone / name for name in ("CLAUDE.md", "AGENTS.md")]
+        return "".join(f"@{path.name}\n" for path in paths if path.is_file() and not path.is_symlink()) + text.replace("@", "(at)")
 
     def look(self, piece, base, head):
         """What must not leave this computer, and whether the worker stopped at a decision."""
@@ -268,7 +270,8 @@ class Hopper:
             pull = self.github.api("POST", "/pulls", title=title, body=body, head=branch, base=self.project.branch, draft=True)
         if stopped:
             self.github.api("POST", f"/issues/{pull['number']}/labels", labels=["decision"])
-        self.done("stopped" if stopped else "pr", piece, state.tries, f"try {state.tries} is {pull['html_url']}", pr=pull["html_url"], pull=pull["number"])
+        words = f"try {state.tries} is {pull['html_url']}"
+        self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
 
     def check(self, piece, state):
         ended = trouble = None

@@ -13,9 +13,10 @@ from pathlib import Path
 
 TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
 # All of the owner's home is closed. These are closed by name too, in case that rule ever changes.
-SECRETS = [".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".okta", ".vault-token", ".terraform.d", ".terraformrc", ".netrc", ".npmrc",
-           ".pypirc", ".gitconfig", ".git-credentials", ".config/git", ".config/gh", ".config/gcloud", ".claude.json", ".claude/.credentials.json",
-           ".claude/settings.json", ".codex", ".copilot", ".cargo/credentials.toml", ".local/share/uv/credentials", ".local/share/keyrings",
+SECRETS = [".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".okta", ".vault-token", ".terraform.d",
+           ".terraformrc", ".netrc", ".npmrc", ".pypirc", ".gitconfig", ".git-credentials", ".config/git",
+           ".config/gh", ".config/gcloud", ".claude.json", ".claude/.credentials.json", ".claude/settings.json",
+           ".codex", ".copilot", ".cargo/credentials.toml", ".local/share/uv/credentials", ".local/share/keyrings",
            ".password-store", "Library/Keychains"]
 # Closed to commands: homes, other disks, and the temporary files of other programs.
 CLOSED = ["/Users", "/home", "/root", "/Volumes", "/mnt", "/media", "/srv", "/tmp", "/private/tmp", "/var/tmp",
@@ -23,8 +24,10 @@ CLOSED = ["/Users", "/home", "/root", "/Volumes", "/mnt", "/media", "/srv", "/tm
 # Claude Code gives commands /tmp/claude-<uid>, which all its sessions share, when its own folder has a longer path.
 LONGEST_TMP = 32
 # Claude Code runs git outside the sandbox, so no repository that the worker makes may name a program to run.
-GIT_CONFIG = {"core.hooksPath": "/dev/null", "core.fsmonitor": "false", "core.excludesFile": "/dev/null", "core.attributesFile": "/dev/null"}
-PLAIN_CONFIG = {f"core.{key}" for key in ("repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode", "symlinks")}
+GIT_CONFIG = {"core.hooksPath": "/dev/null", "core.fsmonitor": "false", "core.excludesFile": "/dev/null",
+              "core.attributesFile": "/dev/null"}
+PLAIN_CONFIG = {f"core.{key}" for key in ("repositoryformatversion", "filemode", "bare", "logallrefupdates",
+                                          "ignorecase", "precomposeunicode", "symlinks")}
 
 
 class WallsError(Exception):
@@ -54,10 +57,13 @@ def tool_folder(text):
 
 def programs(tools):
     """The `bin` folders in the tool folders, up to two levels down, the newest version first."""
+    def newest(path):
+        return [int(n) for n in re.findall(r"\d+", str(path))]
+
     for tool in tools:
         found = [tool] if tool.name == "bin" else []
         for pattern in ("bin", "*/bin", "*/*/bin"):
-            found += sorted(tool.glob(pattern), key=lambda path: [int(n) for n in re.findall(r"\d+", str(path))], reverse=True)
+            found += sorted(tool.glob(pattern), key=newest, reverse=True)
         yield from (str(p) for p in found if tool in (p.resolve(), *p.resolve().parents))
 
 
@@ -81,9 +87,12 @@ def settings(clone, temp, hosts=(), plugin=None, tools=()):
             + [f"Edit(/{clone}/{path})" for path in (".claude/**", ".mcp.json", ".git/config", ".git/hooks/**")],
         },
         "sandbox": {
-            "enabled": True, "failIfUnavailable": True,
-            "allowUnsandboxedCommands": False, "excludedCommands": [],
-            "allowAppleEvents": False, "enableWeakerNetworkIsolation": False,
+            "enabled": True,
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "excludedCommands": [],
+            "allowAppleEvents": False,
+            "enableWeakerNetworkIsolation": False,
             "filesystem": {
                 "disabled": False,
                 "allowWrite": [str(temp / "tmp")],
@@ -92,9 +101,12 @@ def settings(clone, temp, hosts=(), plugin=None, tools=()):
                 "allowRead": readable,
             },
             "network": {
-                "allowedDomains": list(hosts), "strictAllowlist": True,
-                "allowUnixSockets": [], "allowAllUnixSockets": False,
-                "allowLocalBinding": False, "allowMachLookup": [],
+                "allowedDomains": list(hosts),
+                "strictAllowlist": True,
+                "allowUnixSockets": [],
+                "allowAllUnixSockets": False,
+                "allowLocalBinding": False,
+                "allowMachLookup": [],
             },
             "credentials": {"files": [{"path": path, "mode": "deny"} for path in secrets]},
         },
@@ -110,7 +122,8 @@ def environment(temp, tools=()):
     """The worker's whole environment. Only PATH is inherited, and that without the owner's folders."""
     home = owner_home()
     path = [*programs(tools)] + [
-        p for p in os.environ.get("PATH", "").split(":") if p.startswith("/") and home not in (Path(p).resolve(), *Path(p).resolve().parents)]
+        p for p in os.environ.get("PATH", "").split(":")
+        if p.startswith("/") and home not in (Path(p).resolve(), *Path(p).resolve().parents)]
     env = {
         "PATH": ":".join(path) or "/usr/bin:/bin",
         "HOME": str(temp / "home"),
@@ -139,7 +152,8 @@ def check_clone(clone):
     git = Path(clone) / ".git"
     if git.is_symlink() or not git.is_dir():
         raise WallsError(f"{git} is not a folder")
-    done = subprocess.run(["git", "config", "--file", str(git / "config"), "--no-includes", "--name-only", "--list"], capture_output=True, text=True)
+    done = subprocess.run(["git", "config", "--file", str(git / "config"), "--no-includes", "--name-only", "--list"],
+                          capture_output=True, text=True)
     if done.returncode:
         raise WallsError(f"can't read {git / 'config'}")
     if extra := sorted(set(done.stdout.split()) - PLAIN_CONFIG):
@@ -187,8 +201,9 @@ def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=()):
     keychains = temp / "home/Library/Keychains"
     if not keychains.is_symlink():
         keychains.symlink_to(owner_home() / "Library/Keychains")
-    argv = [claude, "-p", "--restricted", "--setting-sources", "", "--strict-mcp-config", "--no-chrome", "--no-session-persistence",
-            "--permission-mode", "dontAsk", "--tools", ",".join(TOOLS), "--settings", json.dumps(settings(clone, temp, hosts, plugin, tools)),
+    argv = [claude, "-p", "--restricted", "--setting-sources", "", "--strict-mcp-config", "--no-chrome",
+            "--no-session-persistence", "--permission-mode", "dontAsk", "--tools", ",".join(TOOLS),
+            "--settings", json.dumps(settings(clone, temp, hosts, plugin, tools)),
             "--model", model, "--max-budget-usd", f"{cap_usd:.2f}",
             "--output-format", "stream-json", "--verbose"]
     if plugin:
