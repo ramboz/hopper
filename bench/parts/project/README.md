@@ -53,6 +53,7 @@ joined.
 A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
 advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
 you add `--all`.
+Only a booking with the status `booked` can be moved or cancelled.
 
 **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
 0.5 m. A booking needs at least one adult.
@@ -61,7 +62,8 @@ you add `--all`.
 the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
 
 **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
-place belongs to the list: nobody else gets onto the sailing, however small the party.
+place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+frees them.
 
 **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
 
@@ -75,6 +77,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
 `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
 
 Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+The journal is never shortened.
 
 An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
 read into a folder with the same sailings and no bookings gives the same bookings again.
@@ -82,6 +85,7 @@ read into a folder with the same sailings and no bookings gives the same booking
 ## Older files
 
 Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+A data folder from an earlier version goes on working as it is.
 
 ## Exit codes
 

@@ -1,0 +1,247 @@
+diff --git a/README.md b/README.md
+index ee5cde6..ea02862 100644
+--- a/README.md
++++ b/README.md
+@@ -26,8 +26,8 @@ that time. The tests run with `pytest`.
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+-| `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH] [--flex]` | what a party would pay |
++| `book S001 --name N --contact C [party, vehicle and `--flex` as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -49,6 +49,10 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Flexible tickets.** With `--flex` a ticket is 20 percent dearer, taken of the whole fare with any weekend surcharge. A customer who cancels it 30 minutes or more before the
++boat leaves, delays counted, gets back what they paid less those 20 percent. This replaces the refunds below, also 48 hours or more before. Later, nothing is paid back. A
++flexible ticket stays one when it is moved, and the 20 percent are then those of the new fare. If we cancel the sailing, everything is paid back.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..6288cb3 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -1,7 +1,7 @@
+ """Bookings: who, how many, which vehicle, and the money."""
+ 
+ from skerry import fares, sailings, store
+-from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
++from skerry.base import BadInput, SkerryError, minutes_between, parse_length, percent, show_length
+ 
+ GAP_DM = 5  # between vehicles on the deck
+ TAKEN = ("booked", "checked_in")  # these take up places
+@@ -75,4 +75,6 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    if "flex" in booking["rates"] and minutes_between(now, sailing["departs"]) >= fares.FLEX_UNTIL:
++        return max(paid(booking) - fares.flex_extra(booking["rates"], booking["party"]), 0)
+     return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..564e6a3 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -72,11 +72,11 @@ def cmd_quote(data, now, args):
+     party, vehicle = get_party(args), get_vehicle(args)
+     bookings.check_party(party)
+     sailing = store.find(data["sailings"], args.sailing, "sailing")
+-    return [show_money(fares.total(fares.rates_for(data, sailing, vehicle), party))]
++    return [show_money(fares.total(fares.rates_for(data, sailing, vehicle, args.flex), party))]
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait, args.flex)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+     return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
+@@ -99,6 +99,8 @@ def cmd_show(data, now, args):
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+               ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+               ("Paid", show_money(bookings.paid(b)))]
++    if "flex" in b["rates"]:
++        fields.append(("Flexible", "yes"))
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+@@ -178,6 +180,7 @@ def build_parser():
+         command.add_argument("--children", type=int, default=0)
+         command.add_argument("--infants", type=int, default=0)
+         command.add_argument("--vehicle", help="such as car:4.5")
++        command.add_argument("--flex", action="store_true", help="a flexible ticket")
+ 
+     sailing = add_group("sailing")
+     c = add(sailing, "add", cmd_sailing_add, changes=True)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..3610097 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,7 +26,7 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
++def book(data, now, sid, name, contact, party, vehicle, wait=False, flex=False):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
+@@ -36,7 +36,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_bookable(sailing, now)
+     else:
+         check_space(data, sailing, party, vehicle, now)
+-    rates = fares.rates_for(data, sailing, vehicle)
++    rates = fares.rates_for(data, sailing, vehicle, flex)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+     booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+@@ -54,7 +54,7 @@ def change(data, now, bid, sid):
+         raise SkerryError(f"{bid} is on {sid} already")
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+-    rates = fares.rates_for(data, new, booking["vehicle"])
++    rates = fares.rates_for(data, new, booking["vehicle"], "flex" in booking["rates"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..d69dbc0 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -12,12 +12,16 @@ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+ 
+ def rates_text(rates):
+-    return " ".join(f"{key}={rates[key]}" for key in fares.RATE_KEYS)
++    keys = [*fares.RATE_KEYS, *(["flex"] if "flex" in rates else [])]
++    return " ".join(f"{key}={rates[key]}" for key in keys)
+ 
+ 
+ def parse_rates(text):
+     given = dict(part.split("=") for part in text.split())
+-    return {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    rates = {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    if int(given.get("flex", 0)):
++        rates["flex"] = int(given["flex"])
++    return rates
+ 
+ 
+ def payments_text(payments):
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..b141ffe 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -8,6 +8,8 @@ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+ WEEKEND_PCT = 10
++FLEX_PCT = 20
++FLEX_UNTIL = 30  # minutes before the boat leaves
+ 
+ 
+ def set_fare(data, now, route, kind, cents):
+@@ -19,8 +21,8 @@ def set_fare(data, now, route, kind, cents):
+     store.note(data, now, "fare", route, **{kind: cents})
+ 
+ 
+-def rates_for(data, sailing, vehicle):
+-    """Today's rates for a sailing. A booking keeps them."""
++def rates_for(data, sailing, vehicle, flex=False):
++    """Today's rates for a sailing. A booking keeps them. Only a flexible one has a "flex" rate."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+@@ -32,15 +34,28 @@ def rates_for(data, sailing, vehicle):
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
+-    return {key: rates[key] for key in RATE_KEYS}
++    found = {key: rates[key] for key in RATE_KEYS}
++    if flex:
++        found["flex"] = FLEX_PCT
++    return found
+ 
+ 
+-def total(rates, party):
+-    """What a party pays at these rates."""
++def _ordinary(rates, party):
++    """What a party pays at these rates for a ticket that is not flexible."""
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
++def flex_extra(rates, party):
++    """How much dearer the ticket is for being flexible. It is not paid back."""
++    return percent(_ordinary(rates, party), rates.get("flex", 0))
++
++
++def total(rates, party):
++    """What a party pays at these rates."""
++    return _ordinary(rates, party) + flex_extra(rates, party)
++
++
+ def refund_pct(minutes):
+     """How much of the money goes back, by the minutes that are left."""
+     if minutes >= 48 * 60:
+diff --git b/tests/test_flex.py b/tests/test_flex.py
+new file mode 100644
+index 0000000..e0bd40e
+--- /dev/null
++++ b/tests/test_flex.py
+@@ -0,0 +1,50 @@
++from tests.helpers import Case
++
++
++class Flex(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_quote_and_book_are_dearer(self):
++        self.assertEqual(self.ok("quote", "S001", "--adults", 2, "--flex"), "30.00\n")
++        self.assertIn("30.00 to pay", self.book("S001", "Ada Holm", 2, "--flex"))
++        self.assertIn("Flexible  yes", self.ok("show", "B0001"))
++
++    def test_extra_is_taken_of_weekend_fare(self):
++        # Saturday: 12.50 + 10% = 13.75, then + 20% = 16.50
++        self.assertEqual(self.ok("quote", "S003", "--flex"), "16.50\n")
++
++    def test_cancel_until_30_minutes_before(self):
++        for number, (now, back) in enumerate((("2031-04-01 11:00", "12.50"), ("2031-05-01 09:30", "12.50"), ("2031-05-01 09:31", "0.00")), 1):
++            self.book("S001", "Ada Holm", 1, "--flex")
++            self.assertIn(f"{back} paid back", self.ok("cancel", f"B000{number}", now=now))
++
++    def test_delay_moves_the_limit(self):
++        self.book("S001", "Ada Holm", 1, "--flex")
++        self.ok("sailing", "delay", "S001", 60)
++        self.assertIn("12.50 paid back", self.ok("cancel", "B0001", now="2031-05-01 10:30"))
++
++    def test_stays_flexible_when_moved(self):
++        self.book("S001", "Ada Holm", 1, "--flex")
++        self.assertIn("9.00 to pay", self.ok("change", "B0001", "S004"))
++        self.assertIn("20.00 paid back", self.ok("cancel", "B0001"))
++
++    def test_waiting_party_stays_flexible(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--flex", "--wait")
++        self.ok("cancel", "B0001")
++        self.assertIn("12.50 paid back", self.ok("cancel", "B0002"))
++
++    def test_our_cancellation_refunds_everything(self):
++        self.book("S001", "Ada Holm", 1, "--flex")
++        self.assertIn("15.00 paid back", self.ok("sailing", "cancel", "S001"))
++
++    def test_export_import_keeps_flex(self):
++        self.book("S001", "Ada Holm", 1, "--flex")
++        file, other = self.folder / "b.csv", self.folder / "other"
++        self.ok("export", file)
++        other.mkdir()
++        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
++        self.ok("import", file, data=other)
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])

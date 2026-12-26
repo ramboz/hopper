@@ -1,0 +1,166 @@
+diff --git a/README.md b/README.md
+index ee5cde6..c03d217 100644
+--- a/README.md
++++ b/README.md
+@@ -24,7 +24,7 @@ that time. The tests run with `pytest`.
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+-| `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
++| `fare set BRN-ULS adult 12.50 [--from DAY]` | sets a fare: adult, child, infant, bike, car or van; with `--from`, from that day on |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+@@ -74,7 +74,8 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+-`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
++`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data, `later_fares.json` the fares
++that start on a later day. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..4dcd96c 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -59,20 +59,20 @@ def cmd_sailing_close(data, now, args):
+ 
+ def cmd_fare_set(data, now, args):
+     cents = base.parse_money(args.amount)
+-    fares.set_fare(data, now, args.route, args.kind, cents)
++    fares.set_fare(data, now, args.route, args.kind, cents, args.start and base.parse_day(args.start))
+     return [f"{args.route} {args.kind} {show_money(cents)}"]
+ 
+ 
+ def cmd_fare_list(data, now, args):
+-    return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+-            for kind in fares.KINDS if kind in table]
++    tables = {route: fares.with_later(data, now, route, table) for route, table in sorted(data["fares"].items())}
++    return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in tables.items() for kind in fares.KINDS if kind in table]
+ 
+ 
+ def cmd_quote(data, now, args):
+     party, vehicle = get_party(args), get_vehicle(args)
+     bookings.check_party(party)
+     sailing = store.find(data["sailings"], args.sailing, "sailing")
+-    return [show_money(fares.total(fares.rates_for(data, sailing, vehicle), party))]
++    return [show_money(fares.total(fares.rates_for(data, now, sailing, vehicle), party))]
+ 
+ 
+ def cmd_book(data, now, args):
+@@ -199,6 +199,7 @@ def build_parser():
+     c.add_argument("route")
+     c.add_argument("kind")
+     c.add_argument("amount")
++    c.add_argument("--from", dest="start", metavar="DAY")
+     add(fare, "list", cmd_fare_list)
+ 
+     c = add(commands, "quote", cmd_quote)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..d7deb7c 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -36,7 +36,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_bookable(sailing, now)
+     else:
+         check_space(data, sailing, party, vehicle, now)
+-    rates = fares.rates_for(data, sailing, vehicle)
++    rates = fares.rates_for(data, now, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+     booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+@@ -54,7 +54,7 @@ def change(data, now, bid, sid):
+         raise SkerryError(f"{bid} is on {sid} already")
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+-    rates = fares.rates_for(data, new, booking["vehicle"])
++    rates = fares.rates_for(data, now, new, booking["vehicle"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..772b3d0 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -79,7 +79,7 @@ def _booking(data, now, row):
+     elif row.get("payments") or row.get("paid"):
+         raise SkerryError("money without rates")
+     else:
+-        booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
++        booking["rates"], booking["payments"] = fares.rates_for(data, now, sailing, vehicle), []
+         bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+     return store.upgrade_booking(booking)
+ 
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..74dd317 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -10,21 +10,32 @@ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+ WEEKEND_PCT = 10
+ 
+ 
+-def set_fare(data, now, route, kind, cents):
++def set_fare(data, now, route, kind, cents, start=None):
+     if kind not in KINDS:
+         raise BadInput(f"not a kind of fare: {kind} (use {', '.join(KINDS)})")
+     if cents % 5:
+         raise BadInput("fares go in steps of 0.05")
+-    data["fares"].setdefault(route, {})[kind] = cents
+-    store.note(data, now, "fare", route, **{kind: cents})
++    if start:
++        data["later_fares"].append({"route": route, "kind": kind, "from": start, "cents": cents})
++        store.note(data, now, "fare", route, **{kind: cents, "from": start})
++    else:
++        data["fares"].setdefault(route, {})[kind] = cents
++        store.note(data, now, "fare", route, **{kind: cents})
+ 
+ 
+-def rates_for(data, sailing, vehicle):
++def with_later(data, now, route, table):
++    """The table with the later fares that have started by now."""
++    started = [f for f in data["later_fares"] if f["route"] == route and f["from"] <= line_day(now)]
++    return {**table, **{f["kind"]: f["cents"] for f in sorted(started, key=lambda f: f["from"])}}
++
++
++def rates_for(data, now, sailing, vehicle):
+     """Today's rates for a sailing. A booking keeps them."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+         raise NotFound(f"no fares for {route}")
++    table = with_later(data, now, route, table)
+     rates = {"infant": table.get("infant", 0)}
+     for key, kind in (("adult", "adult"), ("child", "child"), ("vehicle", vehicle and vehicle["kind"])):
+         if kind and kind not in table:
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..2e7272d 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ 
+ from skerry.base import NotFound
+ 
+-LISTS = ("sailings", "bookings", "waitlist")
++LISTS = ("sailings", "bookings", "waitlist", "later_fares")
+ 
+ 
+ def upgrade_booking(booking):
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..7d9ee86 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -43,6 +43,12 @@ class Sailings(Case):
+     def test_fare_steps(self):
+         self.refused("fare", "set", "BRN-ULS", "adult", "12.52", code=2)
+ 
++    def test_fare_from_a_day_on(self):
++        self.world()
++        self.ok("fare", "set", "BRN-ULS", "adult", "15.00", "--from", "2031-04-15")
++        self.assertEqual(self.ok("quote", "S001", now="2031-04-14 11:00"), "12.50\n")
++        self.assertEqual(self.ok("quote", "S001", now="2031-04-15 11:00"), "15.00\n")
++
+     def test_quote_family_with_car(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S001", "--adults", 2, "--children", 1, "--vehicle", "car:4.5"), "59.25\n")

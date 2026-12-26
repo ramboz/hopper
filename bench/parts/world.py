@@ -100,6 +100,11 @@ class World:
         path = self.data / "journal.log"
         return path.read_text(encoding="utf-8") if path.exists() else ""
 
+    def put_journal(self, text):
+        """Puts a journal there as an earlier skerry would have left it."""
+        self.data.mkdir(exist_ok=True)
+        (self.data / "journal.log").write_text(text, encoding="utf-8")
+
     def snapshot(self):
         return {**{name: self.read(name) for name in FILES}, "journal": self.journal()}
 
@@ -128,6 +133,12 @@ class World:
         new = World()
         for name in names:
             new.write(name, self.read(name))
+        return new
+
+    def all_but_bookings(self):
+        """A full copy of this data folder without its bookings, whatever files it has."""
+        new = World(copy_of=self.data)
+        (new.data / "bookings.json").unlink()
         return new
 
 

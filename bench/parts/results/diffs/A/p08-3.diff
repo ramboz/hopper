@@ -1,0 +1,242 @@
+diff --git a/README.md b/README.md
+index ee5cde6..139586a 100644
+--- a/README.md
++++ b/README.md
+@@ -24,8 +24,8 @@ that time. The tests run with `pytest`.
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+-| `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+-| `fare list` | the fare table |
++| `fare set BRN-ULS adult 12.50 [--from DAY]` | sets a fare: adult, child, infant, bike, car or van; with `--from`, for what is booked from that day on |
++| `fare list` | today's fares, and the changes to come |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+@@ -49,6 +49,10 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Fare changes.** `fare set --from DAY` changes a fare on that day, at 00:00 line time. It goes by the day of booking, not the day of the sailing; until then the old fare holds.
++Quotes, bookings, moves, imported lines without `rates` and parties joining the waiting list all take the fare of the day. Setting the same kind for the same day again replaces
++the change. Without `--from`, or with today, the fare holds at once, and changes set for later days still happen. A day that is past is refused.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..a6049a4 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -59,20 +59,27 @@ def cmd_sailing_close(data, now, args):
+ 
+ def cmd_fare_set(data, now, args):
+     cents = base.parse_money(args.amount)
+-    fares.set_fare(data, now, args.route, args.kind, cents)
+-    return [f"{args.route} {args.kind} {show_money(cents)}"]
++    first = base.parse_day(args.first) if args.first else None
++    fares.set_fare(data, now, args.route, args.kind, cents, first)
++    return [f"{args.route} {args.kind} {show_money(cents)}" + (f" from {first}" if first else "")]
+ 
+ 
+ def cmd_fare_list(data, now, args):
+-    return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+-            for kind in fares.KINDS if kind in table]
++    today, lines = base.line_day(now), []
++    for route, table in sorted(data["fares"].items()):
++        current, later = fares.fares_on(table, today), fares.coming(table, today)
++        for kind in fares.KINDS:
++            if kind in current:
++                lines.append(f"{route}  {kind}  {show_money(current[kind])}")
++            lines += [f"{route}  {kind}  {show_money(cents)}  from {first}" for first, changed, cents in later if changed == kind]
++    return lines
+ 
+ 
+ def cmd_quote(data, now, args):
+     party, vehicle = get_party(args), get_vehicle(args)
+     bookings.check_party(party)
+     sailing = store.find(data["sailings"], args.sailing, "sailing")
+-    return [show_money(fares.total(fares.rates_for(data, sailing, vehicle), party))]
++    return [show_money(fares.total(fares.rates_for(data, now, sailing, vehicle), party))]
+ 
+ 
+ def cmd_book(data, now, args):
+@@ -199,6 +206,7 @@ def build_parser():
+     c.add_argument("route")
+     c.add_argument("kind")
+     c.add_argument("amount")
++    c.add_argument("--from", dest="first", metavar="DAY", help="the first day of booking it holds for")
+     add(fare, "list", cmd_fare_list)
+ 
+     c = add(commands, "quote", cmd_quote)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..d7deb7c 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -36,7 +36,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_bookable(sailing, now)
+     else:
+         check_space(data, sailing, party, vehicle, now)
+-    rates = fares.rates_for(data, sailing, vehicle)
++    rates = fares.rates_for(data, now, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+     booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+@@ -54,7 +54,7 @@ def change(data, now, bid, sid):
+         raise SkerryError(f"{bid} is on {sid} already")
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+-    rates = fares.rates_for(data, new, booking["vehicle"])
++    rates = fares.rates_for(data, now, new, booking["vehicle"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..772b3d0 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -79,7 +79,7 @@ def _booking(data, now, row):
+     elif row.get("payments") or row.get("paid"):
+         raise SkerryError("money without rates")
+     else:
+-        booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
++        booking["rates"], booking["payments"] = fares.rates_for(data, now, sailing, vehicle), []
+         bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+     return store.upgrade_booking(booking)
+ 
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..13c2fbb 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -10,20 +10,50 @@ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+ WEEKEND_PCT = 10
+ 
+ 
+-def set_fare(data, now, route, kind, cents):
++def fares_on(table, day):
++    """The fares of one route that hold on a day, by kind."""
++    found = {kind: table[kind] for kind in KINDS if kind in table}
++    for first, changed in sorted(table.get("from", {}).items()):
++        if first <= day:
++            found.update(changed)
++    return found
++
++
++def coming(table, day):
++    """The changes after a day, as (first day, kind, cents)."""
++    return [(first, kind, cents) for first, changed in sorted(table.get("from", {}).items()) if first > day
++            for kind, cents in changed.items()]
++
++
++def set_fare(data, now, route, kind, cents, first=None):
++    """Sets a fare for what is booked from the day `first` on, or from now on. Changes set for later days stay."""
+     if kind not in KINDS:
+         raise BadInput(f"not a kind of fare: {kind} (use {', '.join(KINDS)})")
+     if cents % 5:
+         raise BadInput("fares go in steps of 0.05")
+-    data["fares"].setdefault(route, {})[kind] = cents
+-    store.note(data, now, "fare", route, **{kind: cents})
++    today = line_day(now)
++    if first and first < today:
++        raise BadInput(f"{first} is past: a fare can't change before today")
++    table = data["fares"].setdefault(route, {})
++    later = table.pop("from", {})
++    if first and first > today:
++        later.setdefault(first, {})[kind] = cents
++    else:
++        table[kind] = cents
++        for day, changed in later.items():
++            if day <= today:
++                changed.pop(kind, None)  # the new fare replaces it
++    later = {day: changed for day, changed in later.items() if changed}
++    if later:
++        table["from"] = later
++    store.note(data, now, "fare", route, **{kind: cents}, **({"from": first} if first else {}))
+ 
+ 
+-def rates_for(data, sailing, vehicle):
++def rates_for(data, now, sailing, vehicle):
+     """Today's rates for a sailing. A booking keeps them."""
+     route = sailing["route"]
+-    table = data["fares"].get(route)
+-    if table is None:
++    table = fares_on(data["fares"].get(route, {}), line_day(now))
++    if not table:
+         raise NotFound(f"no fares for {route}")
+     rates = {"infant": table.get("infant", 0)}
+     for key, kind in (("adult", "adult"), ("child", "child"), ("vehicle", vehicle and vehicle["kind"])):
+diff --git b/tests/test_fares.py b/tests/test_fares.py
+new file mode 100644
+index 0000000..a76b54f
+--- /dev/null
++++ b/tests/test_fares.py
+@@ -0,0 +1,69 @@
++import json
++
++from tests.helpers import Case
++
++
++class FareChanges(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def quote(self, now, sailing="S001"):
++        return self.ok("quote", sailing, now=now).strip()
++
++    def set_(self, amount, *more, **options):
++        return self.ok("fare", "set", "BRN-ULS", "adult", amount, *more, **options)
++
++    def test_new_fare_holds_from_midnight_line_time(self):
++        self.assertEqual(self.set_("15.00", "--from", "2031-04-15"), "BRN-ULS adult 15.00 from 2031-04-15\n")
++        self.assertEqual(self.quote("2031-04-14 23:59"), "12.50")
++        self.assertEqual(self.quote("2031-04-15 00:00"), "15.00")
++        self.book("S001", "Ada Holm", now="2031-04-14 23:59")
++        self.book("S001", "Bo Lund", now="2031-04-15 00:00")
++        self.assertEqual([b["rates"]["adult"] for b in self.files()["bookings"]], [1250, 1500])
++
++    def test_several_changes_apply_in_order_of_day(self):
++        self.set_("17.00", "--from", "2031-04-20")
++        self.set_("15.00", "--from", "2031-04-15")
++        self.set_("16.00", "--from", "2031-04-20")
++        self.assertEqual([self.quote(f"2031-04-{d} 12:00") for d in (14, 15, 20)], ["12.50", "15.00", "16.00"])
++
++    def test_fare_set_at_once_replaces_past_change_and_keeps_later_one(self):
++        self.set_("15.00", "--from", "2031-04-15")
++        self.set_("17.00", "--from", "2031-05-01")
++        self.set_("14.00", now="2031-04-16 12:00")
++        self.assertEqual(self.quote("2031-04-16 12:00"), "14.00")
++        self.assertEqual(self.quote("2031-05-01 00:00"), "17.00")
++
++    def test_list_shows_changes_to_come(self):
++        self.set_("15.00", "--from", "2031-04-15")
++        before = self.ok("fare", "list").splitlines()
++        self.assertIn("BRN-ULS  adult  12.50", before)
++        self.assertIn("BRN-ULS  adult  15.00  from 2031-04-15", before)
++        after = self.ok("fare", "list", now="2031-04-15 00:00")
++        self.assertIn("BRN-ULS  adult  15.00\n", after)
++        self.assertNotIn("from", after)
++
++    def test_kind_and_route_without_a_fare_yet(self):
++        self.ok("fare", "set", "BRN-ULS", "infant", "2.00", "--from", "2031-04-15")
++        self.assertEqual(self.ok("quote", "S001", "--infants", 1), "12.50\n")
++        self.ok("sailing", "add", "BRN-NYK", "2031-05-06 10:00", "--seats", 10)
++        self.ok("fare", "set", "BRN-NYK", "adult", "9.00", "--from", "2031-04-15")
++        self.refused("quote", "S005", code=3)
++        self.ok("fare", "set", "BRN-NYK", "child", "4.50", "--from", "2031-04-15")
++        self.assertEqual(self.quote("2031-04-15 00:00", "S005"), "9.00")
++
++    def test_move_and_import_take_the_fare_of_the_day(self):
++        self.book("S001", "Ada Holm")
++        self.set_("15.00", "--from", "2031-04-15")
++        self.assertIn("2.50 to pay", self.ok("change", "B0001", "S002", now="2031-04-15 09:00"))
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults\nS001,Bo Lund,x,1\n")
++        self.ok("import", file, now="2031-04-15 09:00")
++        self.assertEqual(self.files()["bookings"][1]["rates"]["adult"], 1500)
++
++    def test_past_day_and_bad_day_change_nothing(self):
++        before = json.dumps(self.files()["fares"])
++        self.refused("fare", "set", "BRN-ULS", "adult", "15.00", "--from", "2031-03-31", code=2)
++        self.refused("fare", "set", "BRN-ULS", "adult", "15.00", "--from", "15.4.2031", code=2)
++        self.assertEqual(json.dumps(self.files()["fares"]), before)
