@@ -405,3 +405,62 @@ def test_not_set_up(ready):
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
     assert len(lines) <= 950
+
+
+# Slice 005-02: the branch of a merged slice goes.
+def merged_by_a_person(world):
+    world.run()
+    git("update-ref", "refs/heads/main", "hopper/001-01", cwd=world.bare)  # as GitHub would, with a commit on top of main
+    data = world.github
+    data["pulls"][0].update(state="closed", merged=True)
+    (world.bin / "github.json").write_text(json.dumps(data))
+
+
+def test_the_branch_of_a_merged_slice_goes_once(ready):
+    merged_by_a_person(ready)
+    ready.run("status")
+    assert ready.claims == ["hopper/001-01"]
+    assert "001-01: merged, and its branch hopper/001-01 is deleted" in ready.run()
+    assert not ready.claims and "hopper/001-01" not in ready.run()
+    assert len(ready.events("merged")) == 1
+
+
+def test_a_refused_deletion_is_said_and_tried_again(ready):
+    merged_by_a_person(ready)
+    git("config", "receive.denyDeletes", "true", cwd=ready.bare)
+    assert "001-01: merged, and its branch hopper/001-01 stays: " in ready.run()
+    git("config", "receive.denyDeletes", "false", cwd=ready.bare)
+    ready.run()
+    assert not ready.claims and len(ready.events("merged")) == 1
+
+
+# What GitHub answers when asked for closed pull requests, with the commit of each. SHA is set by the test.
+CLOSED = """
+if parts == ['pulls'] and method == 'GET' and 'state=closed' in path:
+    answer = [{'number': p['number'], 'head': {'sha': SHA or git('rev-parse', p['head'])}} for p in data['pulls'] if p['state'] == 'closed']
+"""
+
+
+def killed_before_the_number_was_logged(world):
+    world.gh("if method == 'POST' and parts == ['pulls']: kill[:] = [str(len(data['calls'])), 'after']")
+    world.start("run").communicate(timeout=60)
+    assert world.claims == ["hopper/001-01"] and world.github["pulls"] and not world.events("pr")
+    git("update-ref", "refs/heads/main", "hopper/001-01", cwd=world.bare)
+    data = world.github
+    data["pulls"][0].update(state="closed", merged=True)
+    (world.bin / "github.json").write_text(json.dumps(data))
+
+
+def test_the_branch_goes_if_the_log_has_no_pull_number(ready):
+    killed_before_the_number_was_logged(ready)
+    ready.gh("SHA = None" + CLOSED)
+    assert "001-01: merged, and its branch hopper/001-01 is deleted" in ready.run()
+    ready.run()
+    assert not ready.claims and len(ready.events("merged")) == 1
+
+
+def test_a_merged_pull_request_of_another_commit_does_not_count(ready):
+    killed_before_the_number_was_logged(ready)
+    ready.gh("SHA = '0' * 40" + CLOSED)
+    ready.run()
+    assert ready.claims == ["hopper/001-01"] and not ready.events("merged")

@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_005_02.py
 needs: 005-01
 ---
@@ -24,3 +24,11 @@ hopper deletes the branch `hopper/<slice>` after a merge that it asked for itsel
 4. If GitHub gives no answer about one pull request, or refuses to delete a branch, the run goes on to what it would do otherwise, with the same exit code. The next run tries again.
 5. `hopper status`, with or without `--json`, never deletes anything.
 6. `hopper/` still has at most 950 lines of Python without empty ones. Code may be shortened for that, as the spec says under "Room". No test is weakened.
+
+## Notes
+
+- `Hopper.sweep` does it at the start of each `hopper run`. It writes the line `merged` before it deletes, so a kill in between leaves the line.
+- If hopper was killed after GitHub had opened the pull request and before the log had its number, it asks GitHub for the closed pull requests of the branch. Only one from the commit the branch
+  is at counts, so a merged one of an earlier claim does not. The fake `gh` of the tests lists only open ones, so these tests add the answer of the real one.
+- A few more statements in `run.py` were joined for room. No behaviour changed.
+- For room, a few statements in `walls.py` and `project.py` were joined onto fewer lines, and the sort key in `programs` is now a lambda. No behaviour changed.

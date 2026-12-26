@@ -90,13 +90,13 @@ class Hopper:
 
     def mine(self, slice_id, events=None):
         """The state of a claim that this computer made, or None. If the branch is elsewhere, somebody else has been at it."""
-        state = self.log.state(slice_id, events)
-        return state if state and self.project.claims.get(slice_id) in state.heads else None
+        return state if (state := self.log.state(slice_id, events)) and self.project.claims.get(slice_id) in state.heads else None
 
     def run(self, everything):
         project, seen, ended = self.project, set(), ""
         try:
             project.read()
+            self.sweep()
             self.prepare()
             while piece := next((s for s in self.left() + project.choose()[0] if s.id not in seen), None):
                 seen.add(piece.id)
@@ -118,6 +118,21 @@ class Hopper:
                 say(f"{piece.id}: not started. {ended}")
             if not ended:
                 say("that is all" if seen else "nothing to start")
+
+    def sweep(self):
+        """The branch of a merged slice goes, if it is still where hopper left it."""
+        for slice_id in sorted(self.project.done & self.project.claims.keys()):
+            try:
+                with locked(self.project.home / f"{slice_id}.lock", wait=False) as free:
+                    state, tip = free and self.mine(slice_id), self.project.claims[slice_id]
+                    pulls = state and ([state.pull] if state.pull else self.github.closed(f"hopper/{slice_id}", tip))  # killed too early
+                    if any(self.github.pull(x)[0] == "merged" for x in pulls or ()):
+                        if state.step != "merged":  # first: without the branch, only this line says it
+                            self.log.add("merged", slice_id, state.tries)
+                        flag, said = self.project.push("", slice_id, f"--force-with-lease={CLAIMS}{slice_id}:{tip}")  # nobody's push is lost
+                        say(f"{slice_id}: merged, and its branch hopper/{slice_id} " + (f"stays: {said}" if flag == "!" else "is deleted"))
+            except Exception as e:  # the run goes on, and the next one tries again
+                say(f"{slice_id}: the branch hopper/{slice_id} stays for now: {e}")
 
     def left(self):
         return [s for s in self.project.slices if s.status == "ready" and (state := self.mine(s.id)) and state.step not in OVER]
@@ -210,8 +225,7 @@ class Hopper:
             text += "An earlier try was refused. " + ("Its work is gone." if start == state.base else "Its work is on this branch: correct "
                     "it. If a reason is wrong, say why in the slice's `## Notes`.") + f" The reasons:\n{state.reason}\n"
         # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one, and no link does.
-        paths = [clone / name for name in ("CLAUDE.md", "AGENTS.md")]
-        return "".join(f"@{path.name}\n" for path in paths if path.is_file() and not path.is_symlink()) + text.replace("@", "(at)")
+        return "".join(f"@{x}\n" for x in ("CLAUDE.md", "AGENTS.md") if (clone / x).is_file() and not (clone / x).is_symlink()) + text.replace("@", "(at)")
 
     def look(self, piece, base, head):
         """What must not leave this computer, and whether the worker stopped at a decision."""
@@ -244,8 +258,7 @@ class Hopper:
             pull = self.github.api("POST", "/pulls", title=title, body=body, head=branch, base=self.project.branch, draft=True)
         if stopped:
             self.github.api("POST", f"/issues/{pull['number']}/labels", labels=["decision"])
-        words = f"try {state.tries} is {pull['html_url']}"
-        self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
+        self.done("stopped" if stopped else "pr", piece, state.tries, f"try {state.tries} is {pull['html_url']}", pr=pull["html_url"], pull=pull["number"])
 
     def check(self, piece, state):
         ended = trouble = None
