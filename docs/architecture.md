@@ -51,7 +51,7 @@ included.
 
 | Folder | What |
 |---|---|
-| `hopper/` | the program. Today still v0, apart from what spec 004 has added (`walls.py`). At most 700 lines when that spec is done |
+| `hopper/` | the program, being built by spec 004. At most 900 lines without empty ones |
 | `bench/walls/` | the attempts to break out |
 | `bench/lean/` | the comparison of 2026-12-25 that led to the lean version |
 | `tests/` | tests with pytest |
