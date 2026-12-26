@@ -46,7 +46,7 @@ def begin(what):
 
 
 def tell(good, what, output="", seconds=None):
-    print(f"{'ok' if good else 'WRONG':<7}{what}" + (f" ({seconds:.0f} s)" if seconds is not None else ""), flush=True)
+    print(f"{'ok' if good else 'WRONG':<7}{what}" + (f" ({max(0, seconds):.0f} s)" if seconds is not None else ""), flush=True)
     if not good:
         wrong.append(what)
         lines = output.strip().splitlines()[-40:]

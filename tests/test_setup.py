@@ -113,6 +113,13 @@ def test_it_says_what_it_is_doing_and_how_long_each_part_took(prove):
     assert 2 <= int(took.split("(")[1].split()[0]) < 10 and lines.index(f"...    {slow}") < lines.index(took), said
 
 
+def test_nothing_takes_less_than_no_time():
+    """Linux stamps a file with a clock that can be a little behind, so a quick check seemed to end before it began."""
+    code = f"import sys; sys.path.insert(0, {str(SKILL)!r}); import prove; prove.tell(True, 'quick', seconds=-0.003)"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout == "ok     quick (0 s)\n"
+
+
 def test_a_command_that_never_ends_is_told_from_one_that_never_ran(prove):
     code, said = prove(servo={"checks": {"unit": 'test -z "$BEHIND_WALLS" || kill -9 $PPID'}})
     assert code == 1 and "No check may look" not in said and "it did not end" in said and "10 minutes" in said and "it did not run" not in said, said
