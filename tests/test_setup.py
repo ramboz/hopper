@@ -126,6 +126,12 @@ def test_the_job_that_runs_the_projects_code_has_no_right_to_write():
     assert "pull_request_target" not in text and "secrets" not in text
 
 
+def test_a_late_event_for_an_old_commit_doesnt_cancel_the_check_of_the_new_one():
+    """GitHub may deliver the edit of a title after the push that followed it. In one group, the old commit's run would end the new one's."""
+    group = (SKILL / "servo.yml").read_text().split("concurrency:\n")[1].split("group: ")[1].split("\n")[0]
+    assert "pull_request.number" in group and "pull_request.head.sha" in group
+
+
 def test_the_branch_rules_let_nobody_around_them():
     rules = json.loads((SKILL / "ruleset.json").read_text())
     checks = next(r["parameters"] for r in rules["rules"] if r["type"] == "required_status_checks")
