@@ -43,7 +43,7 @@ When a slice is stuck, hopper writes the reasons of the last try in a comment on
      `x/private/tmp/hopabc/clone/y fails` → `x(a path) fails`, `file:///Users/bob/x fails` → `file://(a path) fails`
    - Without quotes and spaces, a path ends where it ends today: at white space, a quote, `` ` `` or `)`.
    - `@` becomes `(at)`, and `` ` `` becomes `'`.
-6. `hopper/` still has at most 950 lines of Python without empty ones. Code may be shortened for that, as the spec says under "Room". No test is weakened.
+6. `hopper/` still has at most 1050 lines of Python without empty ones (950 when it was built). Code may be shortened for that, as the spec says under "Room". No test is weakened.
 
 ## Notes
 

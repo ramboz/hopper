@@ -35,6 +35,8 @@ words. No behaviour may change by it, and no test may be weakened, skipped or ta
 
 `hosts/` has copies of `hopper/`. After a change, `python3 scripts/build_host_packages.py` writes them again, and the check `packages` compares them.
 
+**Changed after both slices were built:** the limit is 1050 now. 950 made the worker join unrelated lines, which are put back. The coordinator decided that within the plan.
+
 ## Decisions it touches
 
 - [ADR-0004](../../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md): a claim is the branch, and deleting it releases the claim. That does no harm once the slice is
