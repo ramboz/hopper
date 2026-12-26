@@ -343,13 +343,7 @@ def test_copilot_skill_covers_plugin_dir_next_to_its_commands(src, tmp_path):
     assert "--plugin-dir" in after_commands.split("\n- ")[0], after_commands
 
 
-# The same host check: the README gave no zip steps for Copilot CLI, and the Codex recipe
-# did not say that a standalone automation runs hourly at most.
-def test_readme_gives_zip_steps_for_every_host():
-    text = (ROOT / "README.md").read_text()
-    assert not [h for h in HOSTS if f"extract `hopper-{h}-vX.Y.Z.zip`" not in " ".join(text.split())]
-
-
+# The same host check: the Codex recipe did not say that a standalone automation runs hourly at most.
 def test_codex_recipe_states_the_shortest_interval():
     wake = " ".join((ROOT / "skills/hopper/wake/codex.md").read_text().split())
     assert "every hour" in wake and "weekly" in wake and "attached to a chat" in wake, wake

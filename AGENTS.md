@@ -1,91 +1,62 @@
-# hopper: agent guide
+# hopper: guide for agents
 
-hopper is a small dispatcher for AI coding work. Each pass chooses one ready jig slice,
-asks servo whether it may run unattended, claims it with a branch push, launches the
-command servo prints, records the outcome, and exits. Read [README.md](README.md) for
-where it sits among its sibling tools.
+You are on a lean branch (`v0-lean`, or `lean-pilot` cut from it), where a leaner hopper is built. It is not released.
+
+## What hopper does
+
+It builds approved slices with nobody present. It picks a ready slice, claims it with a branch, runs a worker (`claude -p`) in a separate clone away from all
+logins, takes its commits over, pushes them, opens a draft pull request, and asks servo for the review. It is one of four tools: jig guides,
+servo judges pull requests, hopper runs workers, gauge reports.
+
+## What hopper never does
+
+- It never builds, judges, or changes a slice's status. It never accepts a plan or a decision.
+- It never runs anything from a worker's clone, and never gives a worker a login.
+- It never uses `bypassPermissions`, never forces a push, never pushes to the default branch, and never goes around a branch rule.
+- It never merges, unless `hopper.json` on main says `"merge": "auto"` and both checks are green. Then it asks GitHub to.
 
 ## Read first
 
-| Document | Why |
+| File | For |
 |---|---|
-| [docs/releases/hopper-v0.md](docs/releases/hopper-v0.md) | Release plan: appetite, no-gos, cutline (status `candidate`) |
-| [docs/decisions/](docs/decisions/) | Recorded decisions. ADR-0001 sets what hopper owns and never does |
-| [docs/specs/](docs/specs/) | Specs and slices in jig v3 format |
+| [The plan](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/plan.md), in jig | What is being built across the four tools, and what must stay. It wins over everything older |
+| [The status](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md), in jig | What is done and what is next |
+| [docs/architecture.md](docs/architecture.md) | The way of a slice, the walls, the folders |
+| [ADR-0004](docs/decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) | Why it works this way |
+| [docs/lean/decisions.md](docs/lean/decisions.md) | Which earlier decisions still hold |
+| [Spec 004](docs/specs/004-unattended-run/spec.md) | The exact rules, slice by slice |
 
-## How we build: jig v3 as a plugin
+These, the [README](README.md) and the [vision](docs/product-vision.md) are current. **Specs 001 to 003, `docs/releases/`, `docs/runs/`, `skills/hopper/` and
+`CHANGELOG.md` describe v0.** Don't follow them, and don't correct them.
 
-jig is installed as a plugin, never copied into this repo.
+## How to work here
 
-- **Claude Code:** `.claude/settings.json` declares the `jig-v3` marketplace (pinned to a
-  release tag) and enables `jig-v3@jig-v3`. Trust the folder when asked, then install the
-  plugin once per clone: `claude plugin install jig-v3@jig-v3 --scope project`, then
-  `/reload-plugins` or start a new session. Cloud sessions ignore marketplaces declared by
-  a repo: add the plugin to your claude.ai account instead.
-- **GitHub Copilot CLI:**
-  `copilot plugin marketplace add ramboz/jig#v3.0.0-beta.16`, then
-  `copilot plugin install jig-v3@jig-v3`.
-- **Codex:** `codex plugin marketplace add ramboz/jig#v3.0.0-beta.16`, then
-  `codex plugin add jig-v3@jig-v3`.
+The plan replaces the old jig workflow on this branch.
 
-Run `jig where` once to print the exact `jig` command path for your host.
+1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
+2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
+3. Run the tests and ruff. A result that you haven't seen is not a pass, and what can't be determined is reported as unknown.
+4. A fresh agent that hasn't seen your reasoning reviews the change against the slice, at most twice.
+5. Set the slice to `done`. If the slice was wrong or silent somewhere, say what you chose under `## Notes`. Never weaken a criterion quietly.
+6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
-The workflow (the plugin's index and skills give the details):
+If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it. New decisions
+start at 0005; old files are not edited.
 
-1. **Features:** the `spec` skill writes `docs/specs/NNN-name/` with numbered acceptance
-   criteria. Then, per slice, `build` (test first, commit with `Jig-Spec: NNN-MM`), a fresh
-   `review` (`Jig-Review` trailer), and `status: done`.
-2. **Bugs:** the `fix` skill, with `jig teeth` proving the test fails before the fix.
-3. **Decisions:** the `decide` skill, in `docs/decisions/`.
-4. `jig lint` stays clean, and `jig check --turn` must print `jig check: ok` before you
-   say a turn is done.
-5. Only the owner moves a spec or slice from `draft` to `ready`.
+**No old workflow here:** no `Jig-*` trailers, no `jig check`, no `jig teeth`. `.claude/settings.json` still turns on the `jig-v3` plugin of
+v0. Where its messages ask for trailers or a check, this file counts. If a hook refuses something, don't work around it: tell the owner.
 
-CI (`.github/workflows/jig-check.yml`) runs `jig lint` and `jig check --pr --strict` with
-the jig checker fetched from ramboz/jig at a pinned commit. `--strict` makes a missing
-review, trailer or teeth proof fail the PR instead of only warning (owner, 2026-12-19:
-"Strict in hopper too"). When upgrading jig, bump `JIG_REF`
-there and the marketplace `ref` in `.claude/settings.json` together.
+**Not allowed:** changing another branch, tagging, releasing, force-pushing, getting past a failed check or a branch rule, and putting a real secret or a path
+from your computer in a file. Tests that need something like a token put it together when they run.
 
-## Hosts and release (spec 002)
+## Tests
 
-- hopper itself installs on three hosts: Claude Code, Codex and GitHub Copilot CLI (see
-  the README's Install section). A pass never launches a Codex worker in v0: servo
-  refuses `ready launch --host codex` without `--allow-codex`, and hopper never passes
-  it.
-- As in servo v1: host packages under `hosts/` are generated from `hopper/`,
-  `skills/hopper/` (one SKILL.md plus a wake recipe per host), LICENSE and the root
-  manifests by `python3 scripts/build_host_packages.py`. Never edit `hosts/` by hand;
-  rerun the build and commit, and `--check` (in CI) guards drift.
-  `scripts/validate_manifests.py` checks every manifest and marketplace, CI
-  (`.github/workflows/ci.yml`) runs tests on 3.9 and 3.12 plus ruff, and
-  `scripts/build_release_zip.py` builds and smoke-tests the per-host zips.
-- **Release flow:** every commit on `main` is a conventional commit with a scope
-  (`feat(claim): …`, `docs(specs): …`), because release-please reads them; pull request
-  titles are gated the same way. release-please keeps a release PR open; the owner
-  merges it to tag `vX.Y.Z`, and the release workflow builds, smoke-tests and uploads
-  `hopper-claude|codex|copilot-vX.Y.Z.zip`. Never tag or release by hand.
-- Release tooling under `scripts/` is counted separately from product code under
-  `hopper/` in the release plan's appetite.
+```bash
+python3 -m pytest -q                              # about 4 minutes; name a file in tests/ for one part
+uvx ruff@0.15.17 check .                          # style
+python3 scripts/validate_manifests.py
+python3 scripts/build_host_packages.py --check    # after a change in hopper/ or skills/, run it without --check first
+```
 
-## Stack
-
-Python 3.9+ (servo's floor; CI runs 3.9 and 3.12), standard library only; tests with
-pytest; ruff pinned in CI. This is the working default until a build slice says
-otherwise.
-
-## Boundaries (ADR-0001)
-
-hopper owns choosing, claiming ([ADR-0002](docs/decisions/adr-0002-claim-by-branch-push.md)),
-launching and recording passes. It never runs the agent loop, judges outcomes, changes a
-slice's `status:`, approves anything, merges, runs as a daemon, or depends on a
-particular sandbox.
-
-## Sibling contracts hopper relies on (in progress)
-
-- **jig v3:** `jig status --json`, to read ready slices.
-- **servo v1:** `servo ready check` taking a jig v3 slice, a spend ceiling across runs
-  enforced by `ready launch`, and a refusal to relaunch a goal that stalled with nothing
-  changed.
-- **Unattended signal:** `PEGBOARD_UNATTENDED=1` in the environment of unattended runs,
-  read by jig's and servo's Stop hooks. This is a working name, not settled.
+Python 3.9 has to work, with only the standard library. Tests use a stand-in for `claude`: a real one costs money and needs a cap that the plan allows. Pushing to
+this branch runs nothing on GitHub, so run the tests yourself.
