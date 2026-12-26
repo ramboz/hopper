@@ -185,6 +185,10 @@ class GitHub:
         how = None if pull["state"] == "open" else "merged" if pull.get("merged") else "closed"
         return how, "dirty" if pull.get("mergeable") is False else pull.get("mergeable_state")
 
+    def closed(self, branch, commit):  # the numbers of its closed pull requests from this commit
+        found = self.api("GET", f"/pulls?head={self.owner}:{branch}&state=closed")
+        return [x["number"] for x in found if x["head"]["sha"] == commit]
+
     def check(self, commit):
         """The last run of the job `servo` for this commit, and how it ended: success, failure, or None for all else."""
         found = self.api("GET", f"/commits/{commit}/check-runs?check_name=servo&per_page=100")["check_runs"]

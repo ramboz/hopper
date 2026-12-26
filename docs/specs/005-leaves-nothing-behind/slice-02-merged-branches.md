@@ -28,6 +28,7 @@ hopper deletes the branch `hopper/<slice>` after a merge that it asked for itsel
 ## Notes
 
 - `Hopper.sweep` does it at the start of each `hopper run`. It writes the line `merged` before it deletes, so a kill in between leaves the line.
-- One narrow case keeps its branch: hopper is killed after GitHub has opened the pull request and before the log has its number, and a person merges before any later `hopper run`. The log then
-  names no pull request to ask about.
+- If hopper was killed after GitHub had opened the pull request and before the log had its number, it asks GitHub for the closed pull requests of the branch. Only one from the commit the branch
+  is at counts, so a merged one of an earlier claim does not. The fake `gh` of the tests lists only open ones, so these tests add the answer of the real one.
+- A few more statements in `run.py` were joined for room. No behaviour changed.
 - For room, a few statements in `walls.py` and `project.py` were joined onto fewer lines, and the sort key in `programs` is now a lambda. No behaviour changed.
