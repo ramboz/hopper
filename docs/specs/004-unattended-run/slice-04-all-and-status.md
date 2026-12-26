@@ -15,6 +15,6 @@ status: ready
 5. A claim that this computer's log doesn't know is another computer's: it is shown as such and never touched.
 6. `hopper status` changes nothing and shows for each claimed, stopped or stuck slice what state it is in, its tries, its cost, its pull request and
    what will happen next; then the next slice; then what is used of the day's limit.
-7. `hopper status --json` has the same as data, for gauge.
+7. `hopper status --json` has the same as data, for gauge, and also the slices in this log that are merged or finished, with their tries and cost.
 8. Exit codes: 0 when hopper did what it could, also with a slice stuck; 2 when it couldn't work (not set up, no login, no network).
 9. `hopper/` has at most 700 lines of Python.

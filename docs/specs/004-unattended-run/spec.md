@@ -30,7 +30,8 @@ from the working copy:
 
 - `max_usd` caps one try of a worker. `max_usd_per_day` caps everything that hopper starts on this computer for this project in one day,
   the reviews included.
-- `hosts` are those the worker may reach. `setup` is optional: hopper runs it on the default branch's code before the worker starts, as
+- `hosts` are those the worker may reach. `tools` is optional: folders in the owner's home with programs that the project's tests need, such as
+  `["~/.pyenv"]`. The worker may read them, never write. `setup` is optional: hopper runs it on the default branch's code before the worker starts, as
   the worker has no network to install anything.
 - `merge` is `owner` (the default) or `auto`.
 

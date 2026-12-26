@@ -2,8 +2,8 @@
 
 > *hopper (noun): the funnel on a machine that feeds stock in at a steady rate.*
 
-hopper builds the work you have approved while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
-of your project, and leaves you a draft pull request that has been checked and reviewed.
+hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
+of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
 **This is the `v0-lean` branch. It is not released and still being built: you can't use it on a project yet.**
 [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what works today. The released version is on
@@ -29,7 +29,7 @@ For developers with a project on GitHub that has tests, who plan in small slices
 
 None of this works yet. It is what [spec 004](docs/specs/004-unattended-run/spec.md) asks for.
 
-You need a Mac, git, Python 3.9 or later, Claude Code and `gh`, both logged in, the plugin `jig-lean`, and a project on GitHub that is set up for servo.
+You need a Mac, git, Python 3.9 or later, Claude Code and `gh`, both logged in, the `servo` command, the plugin `jig-lean`, and a project on GitHub that is set up for servo.
 
 Then merge a `hopper.json` into your main branch:
 

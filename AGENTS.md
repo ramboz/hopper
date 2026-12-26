@@ -4,7 +4,7 @@ You are on a lean branch (`v0-lean`, or `lean-pilot` cut from it), where a leane
 
 ## What hopper does
 
-It builds approved slices with nobody present. It picks a ready slice, claims it with a branch, runs a worker (`claude -p`) in a separate clone away from all
+It has approved slices built with nobody present. It picks a ready slice, claims it with a branch, runs a worker (`claude -p`) in a separate clone away from all
 logins, takes its commits over, pushes them, opens a draft pull request, and asks servo for the review. It is one of four tools: jig guides,
 servo judges pull requests, hopper runs workers, gauge reports.
 
@@ -40,7 +40,7 @@ The plan replaces the old jig workflow on this branch.
 5. Set the slice to `done`. If the slice was wrong or silent somewhere, say what you chose under `## Notes`. Never weaken a criterion quietly.
 6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
-If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it. New decisions
+If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it, or the coordinator within the plan. New decisions
 start at 0005; old files are not edited.
 
 **No old workflow here:** no `Jig-*` trailers, no `jig check`, no `jig teeth`. `.claude/settings.json` still turns on the `jig-v3` plugin of

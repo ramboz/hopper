@@ -29,7 +29,7 @@ The worker may run any command in its own copy, so what holds it has to be outsi
 | reach a host that isn't listed | the sandbox; `hosts` in `hopper.json` is empty by default |
 | push, or open or merge a pull request | its clone has no remote, and it has no login |
 | run your hooks, servers, connectors or memory | it starts without your settings |
-| change its own rules | `.claude/` and `.mcp.json` come from main at each start |
+| change its own rules | the project's own `.claude/` and `.mcp.json` are not loaded, and a change to them is never pushed |
 | spend or run without end | a cap in dollars and a time limit for each try, and a limit for each day |
 | get out by asking | what isn't allowed is refused, not asked. Never `bypassPermissions`, and no start without the sandbox |
 
@@ -58,7 +58,7 @@ included.
 | `skills/hopper/`, `scripts/` | v0's skill, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh` and `claude`.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`.
 
 v0 is what `next`, `claim`, `claims`, `release` and `run --once` do today. They need jig v3 and servo v1, and spec 004 removes them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).
