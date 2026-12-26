@@ -52,7 +52,11 @@ def words(error):
 
 
 def servo(*args):
-    return [*shlex.split(os.environ.get("HOPPER_SERVO") or "servo"), *args]
+    try:
+        name, *more = shlex.split(os.environ.get("HOPPER_SERVO", "")) or ["servo"]
+    except ValueError as e:
+        raise Stop(f"$HOPPER_SERVO can't be read: {e}") from None
+    return [os.path.abspath(name) if "/" in name else name, *more, *args]  # it is started from another folder
 
 
 def public(text):
@@ -196,16 +200,16 @@ class Hopper:
         if state.reason:  # it has passed without a review: an owner's word for one commit only
             return False
         project, head = self.project, state.heads[-1]
-        project.read()
         if slice_id in self.updated and project.settings["merge"] == "owner":  # or main could cost a review with each of its steps
             return False
+        project.read()
         if project.claims.get(slice_id) != head:
             raise Stop(FOREIGN)
         if project.git("merge-base", "--is-ancestor", project.main, head, check=False).returncode == 0:
             return False
         merged = project.merge(head, slice_id)
         if not merged:
-            raise Stop(TROUBLE["dirty"])
+            raise Stop(f"{TROUBLE['dirty']}, or main has moved a file that it changes")
         self.log.add("taken", slice_id, state.tries, state.taken["cost"], head=merged, base=project.main)
         self.updated.add(slice_id)
         return True
@@ -240,6 +244,8 @@ class Hopper:
                 if how:
                     self.done(how, piece, state.tries, f"its pull request was {how}")
                     break
+                if trouble == "dirty" and state.step == "checked":  # a review holds for one commit, and this one can't be merged
+                    raise Stop(TROUBLE["dirty"])
                 if trouble == "behind" and state.step in ("pr", "checked", "reviewed") and self.update(piece.id, state):
                     continue
                 again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
@@ -525,7 +531,7 @@ class Hopper:
 
     def advice(self, state, trouble, first):
         """What comes next for a pull request that waits for the owner."""
-        if TROUBLE["dirty"] in (TROUBLE.get(trouble), state.waits):
+        if trouble == "dirty" or TROUBLE["dirty"] in (state.waits or ""):
             return "solve the conflict"
         if trouble != "behind":
             return "merge it"
@@ -536,13 +542,15 @@ class Hopper:
 
     def missing(self):
         """What `run` misses on this computer, in the words that it stops with. Nothing is run for it."""
-        wrong, name = [], servo()[0]
-        try:
-            worker.find_plugin()
-        except Stop as e:
-            wrong.append(str(e))
-        if not shutil.which(name):
-            wrong.append(f"the command {name} is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO")
+        def command():
+            if not shutil.which(name := servo()[0]):
+                raise Stop(f"the command {name} is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO")
+        wrong = []
+        for find in (worker.find_plugin, command):
+            try:
+                find()
+            except Stop as e:
+                wrong.append(str(e))
         return wrong
 
     def status(self, as_json):

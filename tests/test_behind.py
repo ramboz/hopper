@@ -407,8 +407,9 @@ def test_a_file_that_main_moved_does_not_take_a_workers_change_along(strict, pla
     git("rm", "-q", "tools/thing.txt", cwd=strict.seed)
     strict.plan({place: lines})
     assert "tools/thing.txt" not in git("ls-tree", "-r", "--name-only", "main", cwd=strict.bare)
-    assert "001-01: it conflicts with main" in strict.run()
+    assert "001-01: it conflicts with main, or main has moved a file that it changes" in strict.run()
     assert strict.tip("hopper/001-01") == before and len(reviews(strict)) == 1
+    assert "solve the conflict" in strict.run("status")
 
 
 def test_main_that_never_rests_costs_one_more_review_in_a_run(strict):
@@ -435,3 +436,14 @@ def test_one_that_is_closed_just_then_gets_no_second_pull_request(waiting):
     before = waiting.tip("hopper/001-01")
     waiting.run()
     assert len(waiting.github["pulls"]) == 1 and len(reviews(waiting)) == 1 and waiting.tip("hopper/001-01") == before
+
+
+@pytest.mark.parametrize("merge", ["owner", "auto"])
+def test_no_review_is_paid_for_what_conflicts_with_main(strict, merge):
+    strict.setting(merge=merge)
+    strict.gh("if 'mergeable_state' in answer: answer['mergeable'] = False")
+    out = strict.run()
+    assert "it conflicts with main" in out and "001-01: not finished" in out and not reviews(strict) and strict.events("checked")
+    strict.gh(STRICT)
+    assert "001-01: " + {"owner": "waiting for the owner", "auto": "merged"}[merge] in strict.run()
+    assert len(reviews(strict)) == len(strict.lines()) == 1

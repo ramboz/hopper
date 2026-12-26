@@ -22,6 +22,8 @@ status: done
   later run waits half an hour for it. It does the same if GitHub refuses.
 - **Found (4)** means that the command is there and can be started, not that it works. `run` now stops with the same words, from the same
   function: before, those for `servo` were the system's, and depended on the folders in `PATH`. `--json` always has `missing`, empty if nothing is.
+- **`$HOPPER_SERVO` (4)** can be a path from the current folder. One that can't be read is said like a missing one, and one with only spaces counts as not set.
+- **Tried on GitHub, 2026-12-26:** a job that is run again gets a new id. For about a second GitHub shows none at all, and then only the new one.
 - **Two tests of `status`** in `tests/test_all.py` hold all that it says. They have the new lines and the new field now.
 - **`CLAUDE_CONFIG_DIR` (5)** set to nothing counts as not set. The tests take it out of their environment.
 - **A test of 004-03** held that a `cancelled`, `timed_out`, `startup_failure` or `stale` job is not waited for. Its stand-in for GitHub now refuses to run it again. What it asserts is as before.

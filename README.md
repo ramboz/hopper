@@ -107,9 +107,11 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
   close ends its slice.
 - **If hopper is stopped or killed**, run it again. It goes on where it was. A try that was cut off counts, with its cap as the cost if that isn't known.
 - **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run asks again.
-  If GitHub says that it conflicts with main, hopper says so and takes the next slice.
+  If GitHub says that it conflicts with main, hopper says so, pays for no review, and takes the next slice.
 - **If GitHub says that a pull request is behind main**, hopper merges main into its branch, without running anything of your project, and has it checked and reviewed again. Of
   those that wait for you, each run does that for one, the first, and only if you can't merge another one yet: each merge puts the others behind again, and each review costs money.
+  If main has moved a file that the worker changed, hopper leaves that to you, also when GitHub sees no conflict: GitHub's button "Update branch" would take the worker's change along to the
+  new place, even into a workflow. So look at the result before you press it.
   It leaves alone what you have pushed to, what is stuck or stopped, and what you accepted without a review.
 - **If GitHub ended a check without a verdict**, as `cancelled`, `timed_out`, `startup_failure` or `stale`, hopper asks it once to run the job again, and waits for
   that. If there is still no verdict, GitHub refuses, or the job ended in another way without one, such as `skipped`, the pull request waits: start it again on GitHub, then `hopper run`.

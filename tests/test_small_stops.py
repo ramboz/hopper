@@ -159,6 +159,17 @@ def test_status_names_both_and_runs_neither(ready):
     assert len(data["missing"]) == 2 and "jig-lean" in data["missing"][0] and "/no/servo" in data["missing"][1]
     assert not (ready.bin / "ran").exists() and not ready.lines("servo-calls.jsonl")
 
+@pytest.mark.parametrize("words", [" ", "servo 'x"])
+def test_a_setting_that_names_no_command(ready, words):
+    out = ready.run("status", HOPPER_SERVO=words)
+    assert "next slice: 001-01" in out and ("HOPPER_SERVO" in out) == ("'" in words)
+
+
+def test_a_command_named_from_the_current_folder(ready):
+    (ready.work / "my-servo").symlink_to(ready.bin / "servo")
+    assert "waiting for the owner" in ready.run(HOPPER_SERVO="./my-servo")
+
+
 
 # 5. Where Claude Code keeps its plugins.
 def install(folder, path):
