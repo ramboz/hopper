@@ -497,7 +497,7 @@ class Hopper:
             tip, (how, trouble) = project.claims.get(slice_id), asked.get(slice_id, (None, None))
             costs = [(e["counts"], e["cost"]) for e in self.log.runs(events) if e["slice"] == slice_id]
             why, then = state and (state.waits or state.reason), f"to have it tried again, delete the branch hopper/{slice_id}"
-            if trouble in TROUBLE and not how and state.step not in ("stopped", "stuck") and TROUBLE[trouble] not in (why or ""):
+            if trouble in TROUBLE and not how and state.step not in ("stopped", "stuck") and not any(x in (why or "") for x in (TROUBLE[trouble], TROUBLE["dirty"])):
                 why = f"{why}; {TROUBLE[trouble]}" if why else TROUBLE[trouble]
             if state and ("merged" in (state.step, how) or slice_id in project.done):
                 what, why, then = "merged", None, None

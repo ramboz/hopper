@@ -228,7 +228,8 @@ def test_a_conflict_leaves_it_as_it_is(waiting):
     out = waiting.run()
     assert "001-01: it conflicts with main" in out and "001-01: waiting for the owner" in out
     assert waiting.tip("hopper/001-01") == before and waiting.github["pulls"] == pulls and len(reviews(waiting)) == len(waiting.lines()) == 1
-    assert "it conflicts with main" in waiting.run("status")
+    status = waiting.run("status")
+    assert "it conflicts with main" in status and "it is behind main" not in status  # that it is behind goes without saying
 
 
 def test_a_conflict_before_it_is_ready(strict):
