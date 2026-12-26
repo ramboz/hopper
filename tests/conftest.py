@@ -1,378 +1,332 @@
+"""A project on a stand-in for GitHub, and stand-ins for the programs that hopper calls. No login, no network."""
+
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.pop("HOPPER_BRANCH", None)  # that of whoever runs a pilot, and the tests
+os.environ.pop("CLAUDE_CONFIG_DIR", None)  # or their plugins would be found
+MODEL = "claude-haiku-4-5"
+HOPPER = {"model": MODEL, "max_usd": 2.0, "max_usd_per_day": 10.0}
+SERVO = {"checks": {"unit": "true"}, "run_tests": "true {report} {files}", "owner_files": ["servo.json", "acceptance/**"],
+         "docs": ["docs/**"], "owners": ["Bob"], "tests": ["tests/**"], "workers": ["hopper/**"]}
+REVIEW = {"model": MODEL, "max_usd": 0.5}
+GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+       "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
-GIT_ENV = {
-    "GIT_AUTHOR_NAME": "t",
-    "GIT_AUTHOR_EMAIL": "t@example.com",
-    "GIT_COMMITTER_NAME": "t",
-    "GIT_COMMITTER_EMAIL": "t@example.com",
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": os.devnull,
-    "GIT_TERMINAL_PROMPT": "0",
-}
+# Runs act.py beside it, which plays the worker: `cost`, `subtype` and `code` may be set, or `build()` called.
+CLAUDE = '''
+import json, os, pathlib, re, subprocess, sys, time
+here = pathlib.Path(__file__).resolve().parent
+prompt = sys.stdin.read()
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+def write(path, text):
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(path).write_text(text)
+def commit(message="work"):
+    git("add", "-A"); git("commit", "-qm", message)
+def build():
+    path = re.search(r"docs/specs/\\S+?\\.md", prompt).group()
+    write(path, pathlib.Path(path).read_text().replace("status: ready", "status: done"))
+    write("code.py", "x = 2\\n" if pathlib.Path("code.py").exists() else "x = 1\\n")
+    commit()
+with (here / "calls.jsonl").open("a") as f:
+    f.write(json.dumps({"prompt": prompt, "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
+                        "git": {k: git(*k.split()) for k in ("remote", "branch --format=%(refname:short)=%(objectname)",
+                                "rev-list --count HEAD", "status --short", "symbolic-ref HEAD")},
+                        "files": sorted(os.listdir())}) + "\\n")
+cost, subtype, code, say = 0.25, "success", 0, "done"
+print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+exec((here / "act.py").read_text())
+if subtype:
+    print(json.dumps({"type": "assistant"}))
+    print(json.dumps({"type": "result", "subtype": subtype, "is_error": subtype != "success" or code != 0,
+                      "total_cost_usd": cost, "result": say}))
+sys.exit(code)
+'''
+
+# Keeps pull requests in github.json beside it, and merges into the remote. gh.py beside it may change `answer`, or `refuse(why)`.
+GH = '''
+import fcntl, json, os, pathlib, subprocess, sys
+here = pathlib.Path(__file__).resolve().parent
+def refuse(why):
+    sys.exit(f"gh: {why}")
+if (here / "gh-broken").exists():
+    refuse("To get started with GitHub CLI, please run:  gh auth login")
+def git(*args):
+    return subprocess.run(["git", *args], cwd=here.parent / "remote.git", check=True, capture_output=True, text=True).stdout.strip()
+state = here / "github.json"
+lock = open(here / "gh.lock", "w")  # several hoppers may ask at once
+fcntl.flock(lock, fcntl.LOCK_EX)
+def save():
+    (here / "github.new").write_text(json.dumps(data))
+    (here / "github.new").replace(state)
+data = json.loads(state.read_text()) if state.exists() else {"calls": [], "pulls": []}
+args = sys.argv[1:]
+if args[:2] == ["pr", "ready"]:
+    method, path, parts, sent = "READY", args[2], ["ready", args[2].split("/")[-1]], None
+else:
+    assert args.pop(0) == "api", args
+    method = args[args.index("-X") + 1] if "-X" in args else "GET"
+    path = next(a for a in args if a.startswith("repos/") or a == "user")
+    parts = path.split("?")[0].split("/")[3:]
+    sent = json.loads(sys.stdin.read()) if "--input" in args else None
+data["calls"].append([method, path, sent])
+save()
+kill = (here / "kill-at").read_text().split() if (here / "kill-at").exists() else ["0", ""]
+def die(when):  # hopper is killed as it asks for this
+    if kill == [str(len(data["calls"])), when]:
+        os.kill(os.getppid(), 9)
+        os._exit(1)
+die("before")
+pull = data["pulls"][int(parts[1]) - 1] if len(parts) > 1 and parts[1].isdigit() else None
+answer, merge = {}, False
+if path == "user":
+    answer = {"login": "bob"}
+elif not parts:
+    answer = {"permissions": {"push": True}}
+elif parts == ["pulls"] and method == "GET":
+    head = path.split("head=")[1].split("&")[0].split(":")[1]
+    answer = [p for p in data["pulls"] if p["head"] == head and p["state"] == "open"]
+elif parts == ["pulls"]:
+    n = len(data["pulls"]) + 1
+    answer = {**sent, "number": n, "html_url": f"https://github.example/pull/{n}", "labels": [], "comments": [], "state": "open"}
+    data["pulls"].append(answer)
+elif parts[0] == "ready":
+    if pull["state"] != "open":
+        refuse("Pull request is closed. Only draft pull requests can be marked as ready for review")
+    pull["draft"] = False
+elif parts[0] == "pulls" and parts[2:] == ["merge"]:
+    if pull["draft"] or sent["sha"] != git("rev-parse", pull["head"]):
+        refuse("Head branch was modified. Review and try the merge again. (HTTP 409)")
+    merge = True
+elif parts[0] == "pulls" and method == "GET":
+    answer = {**pull, "mergeable_state": "draft" if pull["draft"] else "clean"}
+elif parts[0] == "pulls":
+    pull.update(sent)
+    answer = pull
+elif parts[0] == "issues":
+    pull[parts[2]] += sent["labels"] if parts[2] == "labels" else [sent["body"]]
+elif parts[0] == "commits":
+    answer = {"check_runs": [{"id": 7, "name": "servo", "conclusion": "success", "app": {"slug": "github-actions"}}]}
+elif parts[:2] == ["actions", "jobs"]:
+    answer = ""
+else:
+    refuse(f"not known here: {args}")
+if (here / "gh.py").exists():
+    exec((here / "gh.py").read_text())
+if merge:
+    main = git("symbolic-ref", "--short", "HEAD")
+    tree = git("merge-tree", "--write-tree", main, pull["head"])
+    git("update-ref", f"refs/heads/{main}", git("commit-tree", "-p", main, "-m", pull["title"], tree))
+    pull.update(state="closed", merged=True)
+save()
+die("after")
+print(answer if isinstance(answer, str) else json.dumps(answer))
+'''
+
+# As `servo check --static` and `servo review` answer when nothing is wrong. servo.py beside it may change `answer` and `code`.
+SERVO_STAND_IN = '''
+import json, pathlib, re, subprocess, sys
+here = pathlib.Path(__file__).resolve().parent
+args = sys.argv[1:]
+assert args[:3] == ["check", "--static", "--json"] or (args[0], args[2:]) == ("review", ["--json"]), args
+given = dict(zip(args[3::2], args[4::2])) if args[0] == "check" else {"review": int(args[1])}
+with (here / "servo-calls.jsonl").open("a") as f:
+    f.write(json.dumps(given) + "\\n")
+def git(*a):
+    return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+if "review" in given:
+    pull = json.loads((here / "github.json").read_text())["pulls"][given["review"] - 1]
+    commit = git("ls-remote", "origin", "refs/heads/" + pull["head"]).split()[0]
+    answer = {"verdict": "pass", "why": "pass in round 1 of 2", "blockers": [], "cost_usd": 0.1, "round": 1, "stuck": False, "commit": commit}
+    given.update({"--base": commit, "--head": commit})
+changed = git("diff", "--name-only", given["--base"], given["--head"]).split()
+done = [re.sub(r".*/(\\d+)-.*/slice-(\\d+)-.*", r"\\1-\\2", p) for p in changed
+        if "/slice-" in p and "status: done" in git("show", given["--head"] + ":" + p)]
+stopped = [p for p in changed if "/decisions/" in p]
+if "review" not in given:
+    answer = {"verdict": "pass", "static": True, "claims": {"slices": done, "fix": False}, "reasons": [], "not_checked": [],
+              "stopped": "0007" if stopped and stopped == changed else None}
+code = 0 if "review" in given else 3
+extra = here / "servo.py"
+if extra.exists():
+    exec(extra.read_text())
+print(answer if isinstance(answer, str) else json.dumps(answer))
+sys.exit(code)
+'''
 
 
-def env(path_prefix=None):
-    e = dict(os.environ, **GIT_ENV)
-    e["PYTHONPATH"] = str(ROOT) + os.pathsep + e.get("PYTHONPATH", "")
-    # A worker sees only named variables (B-worker-env): let a fake one commit as `t`,
-    # without the developer's own git setup, as a CI runner with no identity needs.
-    e["HOPPER_PASS_ENV"] = " ".join(GIT_ENV)
-    if path_prefix:
-        e["PATH"] = str(path_prefix) + os.pathsep + e["PATH"]
-    return e
+# hopper itself runs these tests too, when it has a worker build a slice. The walls around that worker close /tmp, `ps` and every port. There,
+# hopper gets another folder and a `ps` that sees nothing, and the tests in NEEDS_MORE are skipped. servo runs all of them on GitHub.
+BEHIND_WALLS = """import os, tempfile
+from hopper import walls
+tempfile.mkdtemp = (lambda make: lambda suffix=None, prefix=None, dir=None: make(suffix, prefix, dir if dir != "/tmp" else None))(tempfile.mkdtemp)
+walls.LONGEST_TMP = len(os.path.realpath(tempfile.gettempdir())) + 20
+"""
+NEEDS_MORE = {
+    # hopper has to see the processes that a worker left
+    "test_a_worker_that_is_left_over_is_stopped_and_counts", "test_a_worker_that_is_left_over_is_stopped_though_the_pull_request_is_closed",
+    "test_out_of_time_stops_everything_that_the_worker_started", "test_what_still_runs_after_a_good_end_is_stopped_too",
+    "test_a_stopped_hopper_stops_its_worker_and_counts_the_cap", "test_a_second_signal_does_not_save_the_worker",
+    "test_a_signal_as_the_time_is_up_does_not_save_the_worker", "test_the_time_goes_on_while_the_computer_sleeps",
+    # prove.py opens a port
+    "test_good_settings_pass", "test_what_is_wrong_is_said", "test_it_says_what_it_is_doing_and_how_long_each_part_took",
+    "test_a_command_that_never_ends_is_told_from_one_that_never_ran", "test_the_checks_behind_the_walls_run_with_the_projects_setting",
+    "test_a_check_that_fails_behind_the_walls_names_the_setting_if_it_is_off", "test_a_check_that_fails_outside_the_walls_does_not"}
+
+
+def _walled():
+    try:
+        os.rmdir(tempfile.mkdtemp(dir="/tmp"))
+    except PermissionError:
+        return True
+    return False
+
+
+WALLED = _walled()
+if WALLED:
+    exec(BEHIND_WALLS)
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if WALLED and item.originalname in NEEDS_MORE:
+            item.add_marker(pytest.mark.skip(reason="needs more than the walls around a worker let through"))
+
+
+# hopper, but without the pauses between its questions to GitHub.
+QUICK = BEHIND_WALLS * WALLED + """import sys
+import hopper.run
+from hopper.cli import main
+hopper.run.PAUSE, hopper.run.POLLS = 0, 3
+sys.exit(main(sys.argv[1:]))"""
 
 
 def git(*args, cwd):
-    out = subprocess.run(["git", *args], cwd=cwd, env=env(), check=True,
-                         capture_output=True, text=True)
-    return out.stdout.strip()
+    return subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **GIT}, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def hopper(*args, cwd, path_prefix=None, env_extra=None, keep_hopper_jig=True):
-    e = env(path_prefix)
-    if not keep_hopper_jig:
-        e.pop("HOPPER_JIG", None)
-    e.update(env_extra or {})
-    return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=cwd,
-                          env=e, capture_output=True, text=True, timeout=60)
+def a_slice(status="ready", tests="acceptance/test_a.py", needs=None, title="A thing"):
+    lines = [f"status: {status}"] + [f"{k}: {v}" for k, v in (("tests", tests), ("needs", needs)) if v is not None]
+    return "\n".join(["---", *lines, "---", "", f"# 001-01: {title}", "", "## Acceptance Criteria", "", "1. It is there.", ""])
 
 
-def start_hopper(*args, cwd):
-    return subprocess.Popen([sys.executable, "-m", "hopper", *args], cwd=cwd, env=env(),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+class World:
+    """`bare` is the remote, `work` the owner's checkout. `plan` puts files on main."""
 
+    def __init__(self, tmp):
+        self.tmp = tmp
+        self.bare, self.seed, self.work, self.bin = (tmp / name for name in ("remote.git", "seed", "work", "bin"))
+        self.bin.mkdir()
+        for name, text in (("claude", CLAUDE), ("gh", GH), ("servo", SERVO_STAND_IN)):
+            (self.bin / name).write_text(f"#!{sys.executable}\n{text}")
+            (self.bin / name).chmod(0o755)
+        (self.bin / "lsof").symlink_to("/usr/bin/true")  # the real one takes long, and only one test needs it
+        if WALLED:
+            (self.bin / "ps").symlink_to("/usr/bin/true")
+        self.act("build()")
+        self.plugin = tmp / "plugin"
+        (self.plugin / ".claude-plugin").mkdir(parents=True)
+        (self.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-lean"}')
+        git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        git("init", "-q", "-b", "main", str(self.seed), cwd=tmp)
+        git("remote", "add", "origin", str(self.bare), cwd=self.seed)
+        self.plan({"hopper.json": HOPPER, "servo.json": SERVO, "acceptance/test_a.py": "", "CLAUDE.md": "@AGENTS.md\n"})
+        git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+        self.env = {**os.environ, **GIT, "PYTHONPATH": str(ROOT), "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "HOPPER_JIG": str(self.plugin), "HOPPER_GH": str(self.bin / "gh"), "HOPPER_SERVO": str(self.bin / "servo")}
 
-def remote_ref(bare, ref):
-    """The SHA of ref on the bare remote, or None if it does not exist."""
-    out = git("for-each-ref", "--format=%(objectname)", ref, cwd=bare)
-    return out or None
+    def plan(self, files):
+        """Files on main: text, data for JSON, or None to delete. `001-01` stands for the path of that slice."""
+        for name, what in files.items():
+            path = self.seed / (self.path(name) if name[0].isdigit() else name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if what is None:
+                path.unlink()
+            else:
+                path.write_text(what if isinstance(what, str) else json.dumps(what))
+        git("add", "-A", cwd=self.seed)
+        git("commit", "-qm", "plan", cwd=self.seed)
+        git("push", "-q", "origin", "main", cwd=self.seed)
 
+    def path(self, slice_id):
+        spec, part = slice_id.split("-")
+        return f"docs/specs/{spec}-x/slice-{part}-y.md"
 
-def remote_refs(bare):
-    return git("for-each-ref", "--format=%(refname) %(objectname)", cwd=bare)
+    def act(self, code):
+        (self.bin / "act.py").write_text(code)
 
+    def start(self, *args, cwd=None, **env):
+        return subprocess.Popen([sys.executable, "-c", QUICK, *args], cwd=cwd or self.work, text=True,
+                                env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-def commit(clone, name):
-    (Path(clone) / name).write_text(name)
-    git("add", name, cwd=clone)
-    git("commit", "-qm", name, cwd=clone)
-    return git("rev-parse", "HEAD", cwd=clone)
+    def run(self, *args, code=0, **more):
+        process = self.start(*(args or ["run"]), **more)
+        out = process.communicate(timeout=120)[0]
+        assert process.returncode == code, out
+        assert "Traceback" not in out, out
+        return out
 
+    @property
+    def claims(self):
+        return git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/hopper", cwd=self.bare).split()
 
-@pytest.fixture
-def repo(tmp_path):
-    """A bare remote whose default branch is main, and a clone of it (`work`)."""
-    bare = tmp_path / "remote.git"
-    git("init", "-q", "--bare", "-b", "main", str(bare), cwd=tmp_path)
-    seed = tmp_path / "seed"
-    git("clone", "-q", str(bare), str(seed), cwd=tmp_path)
-    git("checkout", "-q", "-b", "main", cwd=seed)
-    commit(seed, "a")
-    git("push", "-q", "origin", "main", cwd=seed)
-    work = tmp_path / "work"
-    git("clone", "-q", str(bare), str(work), cwd=tmp_path)
+    def tip(self, ref="main"):
+        return git("rev-parse", ref, cwd=self.bare)
 
-    class Repo:
-        pass
+    def setting(self, **more):
+        self.plan({"hopper.json": {**HOPPER, **more}})
 
-    r = Repo()
-    r.tmp, r.bare, r.seed, r.work = tmp_path, bare, seed, work
-    r.tip = lambda: remote_ref(bare, "refs/heads/main")
-    return r
+    def servo(self, code):
+        (self.bin / "servo.py").write_text(code)
 
+    def gh(self, code):
+        (self.bin / "gh.py").write_text(code)
 
-def jig_status(*slices):
-    """`jig status --json` output (the v3.0.0-beta.12 shape) for (id, status) pairs."""
-    return {"version": 1, "specs": [{
-        "id": "001-x", "path": "docs/specs/001-x/spec.md", "status": "ready",
-        "release": None,
-        "slices": [{"id": i, "path": f"docs/specs/001-x/slice-{i}.md", "status": s,
-                    "repos": None, "spec_trailer": False, "review": None}
-                   for i, s in slices]}]}
+    def events(self, *what):
+        return [e for e in self.log if e["what"] in what]
 
+    def lines(self, name="calls.jsonl"):
+        path = self.bin / name
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
-@pytest.fixture
-def jig(tmp_path):
-    """A fake jig: `status --json` prints what set() wrote; anything else exits 9. In a
-    claim worktree it prints what set_worktree() wrote, if anything: the claim branch's
-    own slice files, which a worker may have changed."""
-    out = tmp_path / "jig-out"
-    out_wt = tmp_path / "jig-out-worktree"
-    script = tmp_path / "fakejig.py"
-    script.write_text(
-        "import os, sys\n"
-        f"OUT, WT = {str(out)!r}, {str(out_wt)!r}\n"
-        "if '/.hopper/worktrees/' in os.getcwd() and os.path.exists(WT):\n"
-        "    OUT = WT\n"
-        "if sys.argv[1:] != ['status', '--json']:\n"
-        "    sys.exit(9)\n"
-        "data = open(OUT).read()\n"
-        "if data.startswith('EXIT:'):\n"
-        "    sys.stderr.write('jig: broken\\n'); sys.exit(int(data[5:]))\n"
-        "sys.stdout.write(data)\n")
+    @property
+    def log_path(self):
+        return self.work / ".git/hopper/log.jsonl"
 
-    class Jig:
-        cmd = f"{sys.executable} {script}"
+    @property
+    def log(self):
+        return [json.loads(x) for x in self.log_path.read_text().splitlines()] if self.log_path.exists() else []
 
-        def set(self, data):
-            out.write_text(data if isinstance(data, str) else json.dumps(data))
-
-        def set_worktree(self, data):
-            out_wt.write_text(data if isinstance(data, str) else json.dumps(data))
-
-    return Jig()
-
-
-FAKE_SERVO = r'''#!PYTHON
-"""Fake servo ready.py: the v1.0.0-beta.3 launch and spend surface, scripted by a JSON
-config. Every call is logged to calls.jsonl."""
-import json, shlex, sys
-from pathlib import Path
-
-HOME = Path(__file__).resolve().parent.parent
-config = json.loads((HOME / "servo.json").read_text())
-args = sys.argv[1:]
-with open(HOME / "calls.jsonl", "a") as log:
-    log.write(json.dumps(args) + "\n")
-ledger = HOME / "ledger.json"
-book = json.loads(ledger.read_text()) if ledger.exists() else {}
-
-
-def opt(name):
-    return args[args.index(name) + 1] if name in args else None
-
-
-def refuse(code, msg):
-    print(f"ready: refused ({code}): {msg}", file=sys.stderr)
-    sys.exit(2)
-
-
-if args[0] == "launch":
-    goal, host = opt("--goal"), opt("--host")
-    if host == "codex" and "--allow-codex" not in args:
-        refuse("codex_refused", "unattended Codex has no native spend cap; "
-                                "pass --allow-codex only for an attended run")
-    rule = config.get(goal, {})
-    if "refuse" in rule:
-        refuse(rule["refuse"], f"{goal} refused for testing")
-    for cmd in rule.get("before", []):
-        __import__("subprocess").run(cmd, check=True)
-    run_id = f"run{goal.replace('-', '')}"
-    cap = opt("--budget-usd") or opt("--credits")
-    book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None,
-                    "end": rule.get("end", "pass")}
-    ledger.write_text(json.dumps(book))
-    objective = rule.get("objective", f"objective {goal}")
-    if host == "claude":
-        cmd = [host, "-p", objective, "--max-budget-usd", cap]
-    else:
-        cmd = [host, "-p", objective, "--max-ai-credits", cap]
-    prefix = [] if rule.get("no_prefix") else [
-        "env", "PEGBOARD_UNATTENDED=1", f"PEGBOARD_RUN_ID={run_id}"]
-    print(rule.get("raw") or " ".join(shlex.quote(p) for p in prefix + cmd))
-elif args[:2] == ["spend", "record"]:
-    run_id = opt("--run")
-    if run_id not in book:
-        refuse("unknown_run", f"no launched run {run_id!r}")
-    book[run_id]["settled"] = float(opt("--usd") or opt("--credits"))
-    ledger.write_text(json.dumps(book))
-    print(f"ready: recorded spend for run {run_id}")
-elif args[:2] == ["spend", "status"]:
-    if config.get("status_raw") is not None:  # a broken status, verbatim
-        print(config["status_raw"])
-        sys.exit(config.get("status_exit", 0))
-    spent = sum(r["reserved"] if r["settled"] is None else r["settled"]
-                for r in book.values())
-    # The real v1 shape (ready.py cmd_spend): runs is a list of objects.
-    print(json.dumps({"ledger": str(ledger), "ceiling": {},
-                      "spent": {"usd": spent, "credits": 0},
-                      "remaining": {"usd": None, "credits": None}, "unknown_runs": 0,
-                      "runs": [{"run_id": k, "goal": r["goal"], "reserved": r["reserved"],
-                                "settled": r["settled"], "end": r.get("end")}
-                               for k, r in book.items()]}, indent=2))
-else:
-    refuse("unexpected", " ".join(args))
-'''
-
-FAKE_HOST = r'''#!PYTHON
-"""Fake host CLI: logs its argv, cwd, branch, PEGBOARD_* env and the names of every other
-variable (never their values), makes a commit if asked, then exits HOST_EXIT."""
-import json, os, subprocess, sys
-from pathlib import Path
-
-HOME = Path(__file__).resolve().parent.parent
-NAME = Path(sys.argv[0]).name
-if sys.argv[1:3] == ["plugin", "list"]:  # slice 001-05: what plugins.json scripts
-    with open(HOME / "plugins.jsonl", "a") as log:
-        log.write(json.dumps({"host": NAME, "argv": sys.argv[1:], "cwd": os.getcwd(),
-                              "names": sorted(os.environ)}) + "\n")
-    path = HOME / f"plugins-{NAME}.json"
-    plan = json.loads(path.read_text()) if path.exists() else {"entries": []}
-    if plan.get("sleep"):
-        __import__("time").sleep(plan["sleep"])
-    sys.stdout.write(plan["raw"] if "raw" in plan else json.dumps(plan["entries"]))
-    sys.exit(plan.get("exit", 0))
-branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                        capture_output=True, text=True).stdout.strip()
-with open(HOME / "host.jsonl", "a") as log:
-    log.write(json.dumps({"argv": [Path(sys.argv[0]).name] + sys.argv[1:],
-                          "cwd": os.getcwd(), "branch": branch,
-                          "env": {k: v for k, v in os.environ.items()
-                                  if k.startswith("PEGBOARD_")},
-                          "names": sorted(os.environ)}) + "\n")
-actions = HOME / "host-actions.json"
-for act in (json.loads(actions.read_text()) if actions.exists() else []):
-    if act == "commit":
-        Path("work.txt").write_text("built\n")
-        subprocess.run(["git", "add", "work.txt"], check=True)
-        subprocess.run(["git", "commit", "-qm", "feat(calc): the work"], check=True)
-    elif act == "untracked":
-        Path("stray.txt").write_text("x\n")
-    elif act == "modified":
-        Path("work.txt").write_text("changed\n")
-    elif act == "detach":
-        subprocess.run(["git", "checkout", "-q", "--detach"], check=True)
-    elif act == "sleep":
-        import time
-        time.sleep(60)
-    elif act == "pause":
-        import time
-        time.sleep(2.2)
-    elif isinstance(act, list):
-        subprocess.run(act, check=True)
-code = HOME / "host-exit"
-sys.exit(int(code.read_text()) if code.exists() else 0)
-'''
-
-FAKE_GH = r'''#!PYTHON
-"""Fake gh, as a Claude Code cloud session serves it: `gh pr ...` (GraphQL) is refused,
-and `gh api` reaches the REST pulls endpoint, scripted by gh.json. Every call is logged."""
-import json, sys
-from pathlib import Path
-
-HOME = Path(__file__).resolve().parent.parent
-path = HOME / "gh.json"
-config = json.loads(path.read_text()) if path.exists() else {}
-args = sys.argv[1:]
-with open(HOME / "gh.jsonl", "a") as log:
-    log.write(json.dumps(args) + "\n")
-if args[:1] == ["pr"]:
-    print("HTTP 403: GitHub GraphQL is not available from Claude Code sessions; "
-          "use the REST API", file=sys.stderr)
-    sys.exit(1)
-if args[:1] != ["api"] or not any("/pulls" in a for a in args):
-    print("unexpected gh call", file=sys.stderr); sys.exit(9)
-if "POST" in args:
-    if config.get("create_fail"):
-        print(config["create_fail"], file=sys.stderr); sys.exit(1)
-    print("https://github.com/acme/calc/pull/7")
-else:
-    if config.get("list_fail"):
-        print("gh: not logged in", file=sys.stderr); sys.exit(4)
-    query = next((a for a in args if "head=" in a), "")
-    head = query.split("head=", 1)[1].split("&")[0].split(":", 1)[-1] if query else ""
-    by_head = config.get("open_by_head")
-    print("\n".join(by_head.get(head, []) if by_head is not None else config.get("open", [])))
-'''
+    @property
+    def github(self):
+        path = self.bin / "github.json"
+        return json.loads(path.read_text()) if path.exists() else {"calls": [], "pulls": []}
 
 
 @pytest.fixture
-def servo(tmp_path):
-    """Fake `ready.py`, `claude` and `copilot` on a bin dir; read back what they saw."""
-    home = tmp_path / "fakes"
-    bindir = home / "bin"
-    bindir.mkdir(parents=True)
-    for name, body in (("ready.py", FAKE_SERVO), ("claude", FAKE_HOST),
-                       ("copilot", FAKE_HOST),
-                       ("codex", FAKE_HOST), ("gh", FAKE_GH)):
-        path = bindir / name
-        path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
-        path.chmod(0o755)
-    (home / "servo.json").write_text("{}")
-
-    class Servo:
-        bin = bindir
-
-        def configure(self, **rules):
-            (home / "servo.json").write_text(json.dumps(rules))
-
-        def host_exit(self, code):
-            (home / "host-exit").write_text(str(code))
-
-        def plugins(self, host, entries=(), **plan):
-            """What `<host> plugin list --json` prints: entries, or raw text; exit, sleep."""
-            (home / f"plugins-{host}.json").write_text(json.dumps({"entries": list(entries),
-                                                                    **plan}))
-
-        def plugin_calls(self):
-            path = home / "plugins.jsonl"
-            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
-
-        def host_actions(self, *actions):
-            (home / "host-actions.json").write_text(json.dumps(list(actions)))
-
-        def gh(self, **config):
-            (home / "gh.json").write_text(json.dumps(config))
-
-        def status(self, raw, code=0):
-            data = json.loads((home / "servo.json").read_text())
-            data.update(status_raw=raw, status_exit=code)
-            (home / "servo.json").write_text(json.dumps(data))
-
-        def gh_calls(self):
-            path = home / "gh.jsonl"
-            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
-
-        def calls(self):
-            path = home / "calls.jsonl"
-            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
-
-        def hosts(self):
-            path = home / "host.jsonl"
-            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
-
-        def ledger(self):
-            path = home / "ledger.json"
-            return json.loads(path.read_text()) if path.exists() else {}
-
-    return Servo()
+def world(tmp_path):
+    return World(tmp_path)
 
 
 @pytest.fixture
-def world(repo, jig, servo):
-    """A clone with a remote, a fake jig, and fake servo and hosts on PATH."""
-    class World:
-        pass
-
-    w = World()
-    w.repo, w.jig, w.servo = repo, jig, servo
-    w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
-    return w
-
-
-PR = "https://github.com/acme/calc/pull/12"
+def ready(world):
+    """One slice, and a review in servo.json."""
+    world.plan({"001-01": a_slice(title="A discount"), "servo.json": {**SERVO, "review": REVIEW}})
+    return world
 
 
 @pytest.fixture
-def claimed(repo, jig, servo):
-    """001-01 empty, 001-02 with two commits of work, 001-03 with an open PR."""
-    git("push", "-q", "origin", "main:refs/heads/hopper/001-01", cwd=repo.seed)
-    git("checkout", "-q", "-b", "w2", "main", cwd=repo.seed)
-    commit(repo.seed, "w2a")
-    commit(repo.seed, "w2b")
-    git("push", "-q", "origin", "w2:refs/heads/hopper/001-02", cwd=repo.seed)
-    git("checkout", "-q", "-b", "w3", "main", cwd=repo.seed)
-    commit(repo.seed, "w3a")
-    git("push", "-q", "origin", "w3:refs/heads/hopper/001-03", cwd=repo.seed)
-    git("checkout", "-q", "main", cwd=repo.seed)
-    servo.gh(open_by_head={"hopper/001-03": [PR]})
-    jig.set(jig_status(("001-01", "ready"), ("001-02", "ready"), ("001-03", "done")))
-    return repo
+def inside(world, monkeypatch):
+    """This process works in the owner's checkout, without the settings of whoever runs the tests."""
+    monkeypatch.chdir(world.work)
+    for name, value in world.env.items():
+        monkeypatch.setenv(name, value)

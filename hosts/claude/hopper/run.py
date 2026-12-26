@@ -1,213 +1,573 @@
-"""hopper run --once: one dispatch pass, then exit.
-
-Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
-until one gives a launch command; claim that slice, run the command as-is in a new
-worktree on the claim branch, publish a passed run as a draft pull request (001-04),
-and record the pass in `.hopper/passes.jsonl` (a `started` line, then its end). A person
-runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
-"""
+"""The way of a slice, and what is going on."""
 
 import json
 import os
 import re
 import shlex
-import subprocess
+import shutil
 import sys
-from datetime import datetime, timezone
+import tempfile
+from collections import Counter
+from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
+from time import sleep
 
-from hopper import claim, versions
-from hopper.publish import publish
-from hopper.next import NextError, eligible, env_command
+from hopper import walls, worker
+from hopper.log import Log, NotStarted, Stop, is_amount, locked
+from hopper.project import CLAIMS, GitHub, Project, check_limit, last_line, run, tries
 
-HOSTS = ("claude", "copilot", "codex")
-DEFAULT_SERVO = "ready.py"
-RUN_ID = "PEGBOARD_RUN_ID="
-# What a worker gets of the caller's environment: enough to run programs, reach the user's
-# git setup and credential helpers, and agree with `ready.py launch` on servo's ledger and
-# time limits.
-WORKER_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
-              "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "DBUS_SESSION_BUS_ADDRESS",
-              "SERVO_LEDGER", "SERVO_GATE_TIMEOUT", "SERVO_CHECK_TIMEOUT")
-# Where each host keeps its sign-in. No token: the owner names one in $HOPPER_PASS_ENV.
-HOST_ENV = {"claude": ("CLAUDE_CONFIG_DIR",),
-            "copilot": ("COPILOT_HOME", "COPILOT_GH_HOST", "GH_HOST")}
+# Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
+TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
+OVER = {"ready": "waiting for the owner", "stopped": "stopped at a decision", "stuck": "stuck", "merged": "merged", "closed": "closed"}
+TROUBLE = {"dirty": "it conflicts with main", "behind": "it is behind main"}
+PREFIX = re.compile(r"(feat|fix|perf|docs|chore|refactor|test|build|ci|style|revert)(\([^)]*\))?!?\s*:(?!:)\s*(?=\S)", re.I)
+LONGEST_TITLE = 256  # GitHub refuses a longer one
+FOREIGN = "somebody else has pushed to its branch"
+AGAIN = "start it again on GitHub, then `hopper run`"
+NO_VERDICT = ("cancelled", "timed_out", "startup_failure", "stale")  # GitHub ended the job, not servo
+PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 
 
-def worker_env(host):
-    """The named variables a worker may see, plus those the owner lists in $HOPPER_PASS_ENV.
-    What servo sets in its own `env` prefix comes on top."""
-    extra = os.environ.get("HOPPER_PASS_ENV", "").replace(",", " ").split()
-    # Neither message repeats a word: the value of a token may be there instead of its name.
-    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in extra):
-        raise NextError("$HOPPER_PASS_ENV must list variable names only, such as GH_TOKEN")
-    unset = [str(i) for i, name in enumerate(extra, 1) if name not in os.environ]
-    if unset:
-        say(f"$HOPPER_PASS_ENV: not set, so not passed: name {', '.join(unset)} of "
-            f"{len(extra)}", err=True)
-    names = (*WORKER_ENV, *HOST_ENV.get(host, ()), *extra)
-    return {name: os.environ[name] for name in names if name in os.environ}
+class Failed(Exception):
+    """The try has failed. The reasons are for the next worker, one on each line."""
+
+
+def clean(text):
+    """Without what a terminal would take for an order, or what hides or turns text round."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+
+
+def say(text):
+    print(clean(f"{datetime.now():%H:%M:%S} {text}".replace("\n", "; ")), flush=True)
+
+
+def cut(text):
+    """Reasons go into a prompt and a comment."""
+    return text[:6000] + "\n(and more)" * (len(text) > 6000)
+
+
+def words(error):
+    return str(error) if isinstance(error, Stop) else "hopper was stopped" if isinstance(error, SystemExit) else repr(error)
 
 
 def servo(*args):
-    cmd = env_command("HOPPER_SERVO", DEFAULT_SERVO)
     try:
-        return subprocess.run([*cmd, *args], capture_output=True, text=True)
-    except OSError as e:
-        raise NextError(f"servo not found ({cmd[0]}): {e.strerror or e}") from None
+        name, *more = shlex.split(os.environ.get("HOPPER_SERVO", "")) or ["servo"]
+    except ValueError as e:
+        raise Stop(f"$HOPPER_SERVO can't be read: {e}") from None
+    return [os.path.abspath(name) if "/" in name else name, *more, *args]  # it is started from another folder
 
 
-def refusal(r):
-    lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
-    return lines[-1] if lines else f"ready.py launch exited {r.returncode} with no command"
+def public(text):
+    """Reasons as others may see them: no path of this computer, nobody called, and no way out of the code block."""
+    url = r"""(https?://(?:(?!/(?:Users|private/(?:tmp|var))/)[^\s'"`)?#])*)"""  # it stays, up to where a path is hidden even in a URL
+    before = r"(?:((?:(?<![\w./-])|(?<=\\[nt]))--?[a-zA-Z][a-zA-Z\d-]*)|(?<=\\[nt])|(?<![\w.])|(?=/(?:Users|private/(?:tmp|var))/))"
+    top = r"(?:/(?:Users|home|root|srv|mnt|tmp|var|opt|private|Volumes|usr/local)|(?<!/)~(?:[a-zA-Z][\w.-]*)?)(?=/)"
+    part = r"""(?:/(?:\\ |[^\s/.:,;'"`)])+ (?=[^\W_][\w.-]*/)|\\ |[^\s'"`)])"""  # a folder with a space in its name, or one more sign
+    path = rf"""{before}(?:(?<=(?P<quote>['"`]))|){top}(?:(?:(?!(?P=quote)).)*(?=(?P=quote))|{part}*)"""
+    return re.sub(f"{url}|{path}", lambda m: m[1] or f"{m[2] or ''}(a path)", text).replace("@", "(at)").replace("`", "'")
 
 
-def run_id(argv):
-    """The run id in servo's `env ... PEGBOARD_RUN_ID=<id>` prefix, or None."""
-    if not argv or argv[0] != "env":
-        return None
-    for word in argv[1:]:
-        if word.startswith(RUN_ID):
-            return word[len(RUN_ID):]
-        if "=" not in word:
-            break
-    return None
+def judge(project, head, *more):
+    """Ask `servo check --static`. Returns the claimed slices, whether the worker stopped, and what is wrong: only a clear answer counts."""
+    done = run(*servo("check", "--static", "--json", "--base", project.main, "--head", head, *more), cwd=project.repo)
+    why = last_line(done.stderr)
+    with suppress(ValueError, KeyError, TypeError, AttributeError):
+        answer = json.loads(done.stdout)
+        wrong = [x.strip() for x in answer["reasons"]]
+        if (done.returncode, answer["verdict"], answer["static"], bool(wrong)) in ((3, "pass", True, False), (1, "fail", True, True)):
+            return answer["claims"]["slices"], bool(answer["stopped"]), wrong
+        why = "; ".join(wrong) or why
+    raise Stop(f"`servo check` gave no clear answer (exit {done.returncode}): {why}")
 
 
-def release(root, host, rid, record):
-    """Return servo's reservation for a run that will not start (AC 11)."""
-    if rid is None:
-        return
-    unit = "--credits" if host == "copilot" else "--usd"
-    r = servo("spend", "record", "--target", root, "--run", rid, unit, "0")
-    if r.returncode != 0:
-        record["reasons"].append(f"spend release failed: {refusal(r)}")
+class Hopper:
+    """Each step ends with a line in the log, and `drive` finds the next step there. So a run goes on where a killed one was."""
 
+    def __init__(self):
+        self.project = Project()
+        self.log = Log(self.project.home)
+        self.updated = set()  # the slices that this run has brought up to date
+        self.github = GitHub(self.project.git("remote", "get-url", "origin"))
 
-def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def prepare(self):
+        """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
+        project = self.project
+        check_limit(project.settings, project.review_cap, project.rounds, project.branch)
+        if gone := self.missing():
+            raise Stop(gone[0])
+        self.plugin = worker.find_plugin()
+        if wrong := judge(project, project.main)[2]:
+            raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")
+        if not (self.github.api("GET").get("permissions") or {}).get("push"):
+            raise Stop("the login of `gh` may not push to this repository")
+        if project.review_cap and (me := json.loads(self.github.gh("api", "user"))["login"]).lower() not in project.owners:
+            raise Stop(f"{me} is not one of the `owners` in servo.json on {project.branch}, so `servo review` would refuse to work")
 
+    def mine(self, slice_id, events=None):
+        """The state of a claim that this computer made, or None. If the branch is elsewhere, somebody else has been at it."""
+        state = self.log.state(slice_id, events)
+        return state if state and self.project.claims.get(slice_id) in state.heads else None
 
-def write(root, record):
-    """Append one line, stamped with the time it is written (RUN-002 F6)."""
-    path = Path(root) / ".hopper" / "passes.jsonl"
-    path.parent.mkdir(exist_ok=True)
-    with path.open("a") as f:
-        f.write(json.dumps({**record, "at": now()}) + "\n")
+    def run(self, everything):
+        project, seen, ended = self.project, set(), ""
+        try:
+            project.read()
+            self.sweep()
+            self.prepare()
+            self.refresh()
+            while piece := next((s for s in self.left() + project.choose()[0] if s.id not in seen), None):
+                seen.add(piece.id)
+                with locked(project.home / f"{piece.id}.lock", wait=False) as free:
+                    project.read()  # another hopper here may just have let go of it
+                    over = free and (piece in self.left() or self.claim(piece)) and self.drive(piece)
+                project.read()
+                if over and not everything:
+                    break
+        except (Exception, SystemExit) as e:
+            ended = words(e)
+            self.log.add("ended", None, reason=ended)
+            raise
+        finally:
+            for row in self.rows():
+                if row["slice"] in seen or row["state"] != "merged":
+                    say(line({**row, "reason": row["reason"] or ended * (row["state"] == "not finished")}))
+            for piece in project.choose()[0] if ended else ():
+                say(f"{piece.id}: not started. {ended}")
+            if not ended:
+                say("that is all" if seen else "nothing to start")
 
+    def sweep(self):
+        """The branch of a merged slice goes, if it is still where hopper left it."""
+        for slice_id in sorted(self.project.done & self.project.claims.keys()):
+            try:
+                with locked(self.project.home / f"{slice_id}.lock", wait=False) as free:
+                    state, tip = free and self.mine(slice_id), self.project.claims[slice_id]
+                    pulls = state and ([state.pull] if state.pull else self.github.closed(f"hopper/{slice_id}", tip))  # killed too early
+                    if any(self.github.pull(x)[0] == "merged" for x in pulls or ()):
+                        if state.step != "merged":  # first: without the branch, only this line says it
+                            self.log.add("merged", slice_id, state.tries)
+                        flag, said = self.project.push("", slice_id, f"--force-with-lease={CLAIMS}{slice_id}:{tip}")  # nobody's push is lost
+                        say(f"{slice_id}: merged, and its branch hopper/{slice_id} " + (f"stays: {said}" if flag == "!" else "is deleted"))
+            except Exception as e:  # the run goes on, and the next one tries again
+                say(f"{slice_id}: the branch hopper/{slice_id} stays for now: {e}")
 
-def say(message, err=False):
-    print(f"hopper: {message}", file=sys.stderr if err else sys.stdout)
-
-
-def main(host, caps, remote):
-    if host not in HOSTS:
-        say(f"--host must be one of {', '.join(HOSTS)}", err=True)
-        return 2
-    try:
-        env = worker_env(host)
-        root = claim.git("rev-parse", "--show-toplevel").strip()
-        slices = eligible(remote)
-    except (claim.GitError, NextError) as e:
-        say(str(e), err=True)
-        return 2
-    record = {"v": 1, "at": now(),
-              "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
-              "branch": None, "run_id": None, "command": None, "exit": None,
-              "publish": None, "pr": None}
-    code, command = 0, None
-    if slices and host != "codex":  # servo refuses Codex anyway (AC 9)
-        refusals, warnings, compared = versions.compare(host, root, remote, env)
-        if refusals:  # the worker would follow other rules than CI checks with (001-05)
-            record.update(outcome="launch-refused", reasons=refusals)
-            write(root, record)
-            for reason in refusals:
-                say(reason, err=True)
-            return 2
-        record["reasons"].extend(warnings)
-        for warning in warnings:
-            say(warning, err=True)
-        if not compared and not warnings:
-            say("versions not compared: the repo pins no jig or servo plugin", err=True)
-    try:
-        for slice_id, _ in slices:
-            r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
-            # The whole of stdout is the command: servo quotes the slice text into the
-            # prompt, so it spans several lines.
-            if r.returncode == 0 and r.stdout.strip():
-                command = r.stdout.strip()
+    def refresh(self):
+        """Merge main into the first pull request that waits for the owner and is behind. `drive` pushes it, and has it checked and reviewed.
+        One in a run is enough: each merge puts the others behind again, and each review costs money."""
+        held = self.held()
+        for n in range(5):  # GitHub may need a moment to know
+            sleep(PAUSE * bool(n))
+            seen = self.asked({x: state for x, state in held.items() if state.step == "ready"})
+            if (None, "unknown") not in seen.values():
                 break
-            why = refusal(r)
-            record["outcome"] = "launch-refused"
-            record["reasons"].append(f"{slice_id}: {why}")
-            if "(codex_refused)" in why:  # recurs for every slice: stop (AC 9)
-                print(why, file=sys.stderr)
-                record["slice"] = slice_id
-                code = 2
+        for slice_id in self.due(held, seen):
+            with locked(self.project.home / f"{slice_id}.lock", wait=False) as free:
+                state = free and self.mine(slice_id)
+                try:
+                    if state and state.step == "ready":
+                        self.update(slice_id, state)
+                    break
+                except Stop as e:  # a conflict, say: then the next one
+                    self.log.add("waits", slice_id, reason=str(e))
+                    say(f"{slice_id}: {e}")
+
+    def asked(self, states):
+        """What GitHub says of their pull requests. If it gives no answer, that one is left out."""
+        found = {}
+        for slice_id, state in states.items():
+            if state and state.pull and slice_id in self.project.claims:
+                with suppress(Stop):
+                    found[slice_id] = self.github.pull(state.pull)
+        return found
+
+    def due(self, held, seen):
+        """The slices whose pull requests wait for the owner and are behind main. None of them, if one can be merged or is being brought up to date."""
+        behind = []
+        for slice_id, state in held.items():
+            how, trouble = seen.get(slice_id, (None, None))
+            if state.step == "ready" and not how:
+                if trouble not in TROUBLE:
+                    return []
+                behind += [slice_id] * (trouble == "behind" and not state.reason)  # with a reason, it has passed without a review
+            elif state.step not in OVER and state.taken and state.taken["base"]:
+                return []
+        return behind
+
+    def update(self, slice_id, state):
+        """GitHub says that it is behind: merge main into it, for `publish` to push. False if that is done, and GitHub is late to see it."""
+        if state.reason:  # it has passed without a review: an owner's word for one commit only
+            return False
+        project, head = self.project, state.heads[-1]
+        if slice_id in self.updated and project.settings["merge"] == "owner":  # or main could cost a review with each of its steps
+            return False
+        project.read()
+        if project.claims.get(slice_id) != head:
+            raise Stop(FOREIGN)
+        if project.git("merge-base", "--is-ancestor", project.main, head, check=False).returncode == 0:
+            return False
+        merged = project.merge(head, slice_id)
+        if not merged:
+            raise Stop(f"{TROUBLE['dirty']}, or main has moved a file that it changes")
+        self.log.add("taken", slice_id, state.tries, state.taken["cost"], head=merged, base=project.main)
+        self.updated.add(slice_id)
+        return True
+
+    def held(self, events=None):
+        """The claims of this computer whose slices are `ready` on main, in order."""
+        return {s.id: state for s in self.project.slices if s.status == "ready" and (state := self.mine(s.id, events))}
+
+    def left(self):
+        held = self.held()
+        return [s for s in self.project.slices if s.id in held and held[s.id].step not in OVER]
+
+    def claim(self, piece):
+        """Only in the log. `attempt` makes the branch when a worker could start, so nothing has to be taken back."""
+        if piece not in self.project.choose()[0]:
+            return False
+        self.log.check_room(self.project.settings["max_usd"], self.project.settings["max_usd_per_day"])
+        self.log.add("claim", piece.id, base=self.project.main)
+        return True
+
+    def drive(self, piece):
+        """Go on with a slice until it is over: True, or has to wait: False."""
+        steps = {"claim": self.attempt, "start": self.clear, "failed": self.attempt, "taken": self.publish, "pr": self.check,
+                 "checked": self.review, "reviewed": self.finish}
+        try:
+            while (state := self.log.state(piece.id)) and state.step in steps:
+                for n in range(5):
+                    sleep(PAUSE * bool(n))
+                    how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
+                    if trouble != "unknown" or state.step != "checked":  # before it pays for a review, GitHub gets a moment to know
+                        break
+                if how:
+                    self.done(how, piece, state.tries, f"its pull request was {how}")
+                    break
+                if trouble == "dirty" and state.step == "checked":  # a review holds for one commit, and this one can't be merged
+                    raise Stop(TROUBLE["dirty"])
+                if trouble == "behind" and state.step in ("pr", "checked", "reviewed") and self.update(piece.id, state):
+                    continue
+                again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
+                steps["pr" if again else state.step](piece, state)
+            return bool(state)
+        except NotStarted:
+            raise
+        except Exception as e:  # one slice's surprise doesn't end the others
+            self.log.add("waits", piece.id, reason=words(e))
+            say(f"{piece.id} waits: {e}")
+            self.prepare()  # this ends it all if the trouble isn't with this slice alone
+            return False
+
+    def clear(self, piece, state):
+        """The hopper that started this worker was killed. Stop what it left."""
+        worker.stop({}, Path(state.place, "clone"))
+        worker.remove(Path(state.place))
+        self.failed(piece, state.tries, "hopper was stopped before the try had ended")
+
+    def attempt(self, piece, state):
+        """One try, from where the slice's branch is on GitHub: at main, if nothing was pushed yet."""
+        project, number = self.project, state.tries + 1
+        if state.tries:  # the last one took a while, and main says what this one may be
+            project.read()
+        check_limit(project.settings, project.review_cap, project.rounds, project.branch)
+        wanted, start = project.settings, project.claims.get(piece.id, state.base)
+        if state.tries and start not in state.heads:
+            raise Stop(FOREIGN)
+        if state.tries >= len(tries(wanted)):
+            return self.stuck(piece, state)
+        model, cap = (tries(wanted)[state.tries][k] for k in ("model", "max_usd"))
+        minutes, cost, why, void = wanted["minutes"], None, None, None
+        place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()  # the walls want a short path
+        try:
+            clone, temp = worker.make_clone(project, place, piece.id, state.base, start)
+            argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"], wanted["local_servers"])
+            if piece.id not in project.claims and not project.claim(piece.id, state.base):
+                return self.log.add("lost", piece.id, reason="claimed by another computer")
+            opens = ". The worker can reach what listens on this computer, and open ports" * wanted["local_servers"]
+            say(f"{piece.id}: try {number} starts, with {model}{opens}")
+            run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place), model)
+            try:
+                done = worker.supervise(argv, clone, env, minutes, self.prompt(piece, state, clone, start), clone)
+                cost, why = worker.outcome(*done, cap)
+            except NotStarted:
+                cost, void = 0, True
+                raise
+            finally:
+                self.log.add("end", piece.id, number, cost, why, void=void, **run)
+            if why:
+                raise Failed(why)
+            head = worker.take_over(clone, place / "copy.git", project.repo, f"hopper/{piece.id}")
+            if head == start:
+                raise Failed("nothing was committed")
+            if not head or project.git("merge-base", "--is-ancestor", start, head, check=False).returncode:
+                raise Failed("its commits can't be read, or don't build on where it started")
+        except Failed as e:
+            return self.failed(piece, number, str(e))
+        except walls.WallsError as e:
+            raise NotStarted(e) from None
+        finally:
+            worker.remove(place)
+        self.log.add("taken", piece.id, number, cost, head=head)
+
+    def done(self, what, piece, number, words, **more):
+        self.log.add(what, piece.id, number, **more)
+        say(f"{piece.id}: {words}")
+
+    def failed(self, piece, number, reason):
+        reason = cut(clean(reason))
+        self.done("failed", piece, number, f"try {number} failed: {reason}", reason=reason)
+
+    def prompt(self, piece, state, clone, start):
+        text = (f"Use the `build` skill to build slice {piece.id}, {piece.path}. Its plan is merged. You are alone: nobody answers "
+                "questions, and you can't start another agent. Stay on this branch, and commit there.\n")
+        if state.tries > 1:
+            reasons = cut("\n".join(f"Try {number}:\n{reason}" for number, reason in state.failed))
+            text += (f"{state.tries} others have failed at this slice. " + ("Their work is gone." if start == state.base else "Their work is on this "
+                     "branch.") + " You may correct it, or drop their approach and do it another way. If a reason is wrong, say why in the "
+                     f"slice's `## Notes`. The reasons, those of the last try first:\n{reasons}\n")
+        elif state.reason:
+            text += "An earlier try was refused. " + ("Its work is gone." if start == state.base else "Its work is on this branch: correct "
+                    "it. If a reason is wrong, say why in the slice's `## Notes`.") + f" The reasons:\n{state.reason}\n"
+        # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one, and no link does.
+        paths = [clone / name for name in ("CLAUDE.md", "AGENTS.md")]
+        return "".join(f"@{path.name}\n" for path in paths if path.is_file() and not path.is_symlink()) + text.replace("@", "(at)")
+
+    def look(self, piece, base, head):
+        """What must not leave this computer, and whether the worker stopped at a decision."""
+        changed = self.project.git("diff-tree", "-r", "-z", "--name-only", "--no-renames", base, head).split("\0")
+        wrong = [f"changes {path}, which no worker may" for path in changed if TOOL_SETTINGS.fullmatch(path)]
+        claimed, stopped, reasons = judge(self.project, head, "--branch", f"hopper/{piece.id}", "--title", self.title(piece))
+        if not wrong + reasons and not stopped and piece.id not in claimed:
+            wrong = [f"slice {piece.id} is not set to `done`, and no proposed decision says why"]
+        return "\n".join(wrong + reasons), stopped
+
+    def title(self, piece, stopped=False):
+        """As the usual checks for conventional titles want it. The `fix` in front has servo ask for the proof of a bug fix."""
+        begin, subject, end = "stopped at a decision: ", piece.title, f" ({piece.id})"
+        if not stopped:
+            kind = "fix" if re.match(r"fix\b", subject, re.I) else "feat"
+            begin = f"{kind}({re.sub(r'^[0-9]+-', '', Path(piece.path).parent.name)[:100]}): "
+            subject = PREFIX.sub("", subject, 1) if PREFIX.match(subject) else subject
+            subject = re.sub(r"^fix\s+(?=[^\s:])", "", subject, flags=re.I) if kind == "fix" else subject
+            word = re.match(r"\w*", subject)[0]
+            if len(word) == 1 or word[1:].islower():  # not JSON, S3 or GitHub
+                subject = subject[0].lower() + subject[1:]
+        room = LONGEST_TITLE - len(begin + end)
+        if len(subject) > room:
+            cut = subject[:room - 1]
+            subject = (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
+        return begin + subject + end
+
+    def publish(self, piece, state):
+        branch, cost, update = f"hopper/{piece.id}", state.taken["cost"], state.taken["base"]
+        # Both sides of a merge are on GitHub already. servo judges the two together there, and the next worker starts from it.
+        wrong, stopped = ("", False) if update else self.look(piece, state.base, state.heads[-1])
+        if wrong:
+            return self.failed(piece, state.tries, wrong)
+        title = self.title(piece, stopped)
+        model = f" with {state.models[-1]}" if state.models[-1] else ""
+        body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}{model}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
+                + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
+                + "Built by hopper with nobody present. No person has looked at it yet.")
+        pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
+        if update and not pull:
+            raise Stop("its pull request isn't open any more")
+        if pull and not update:  # edited before the push, as an edit starts the job `servo` again
+            self.github.api("PATCH", f"/pulls/{pull['number']}", title=title, body=body)
+        flag, words = self.project.push(state.heads[-1], piece.id)
+        if flag == "!" and update:  # no worker could do better
+            raise Stop(f"the remote refused the push of {self.project.branch}, merged into it: {words}")
+        if flag == "!":
+            return self.failed(piece, state.tries, f"the remote refused the push: {words}")
+        if not pull:
+            pull = self.github.api("POST", "/pulls", title=title, body=body, head=branch, base=self.project.branch, draft=True)
+        if stopped:
+            self.github.api("POST", f"/issues/{pull['number']}/labels", labels=["decision"])
+        words = f"{self.project.branch} is merged into it" if update else f"try {state.tries} is {pull['html_url']}"
+        self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
+
+    def check(self, piece, state):
+        job = ended = trouble = None
+        head = state.heads[-1]
+        old = state.reruns.get(head)  # the job that hopper asked GitHub to run again
+        for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
+            sleep(PAUSE * bool(n))
+            with suppress(Stop):  # GitHub may be back in a moment
+                job, ended = self.github.check(head)
+                ended = None if job == old else ended  # for a moment GitHub shows only the old run
+                trouble = None if job else self.github.pull(state.pull)[1]
+            if ended or trouble == "dirty":
                 break
-    except NextError as e:
-        say(str(e), err=True)
-        record["reasons"].append(str(e))
-        code = 2
-    if command is None:
-        write(root, record)
-        for reason in record["reasons"]:
-            say(reason, err=True)
-        say(record["outcome"])
-        return code
-    branch = f"hopper/{slice_id}"
-    record["slice"] = slice_id
-    try:
-        argv = shlex.split(command)
-    except ValueError as e:  # servo reserved spend for it: give it back (AC 11)
-        rid = next((w[len(RUN_ID):] for w in command.split() if w.startswith(RUN_ID)), None)
-        record.update(outcome="launch-failed", run_id=rid,
-                      reasons=[f"cannot parse servo's launch command: {e}", *record["reasons"]])
-        release(root, host, rid, record)
-        write(root, record)
-        say(f"launch-failed: {slice_id}: cannot parse servo's launch command: {e}", err=True)
-        return 2
-    rid = run_id(argv)
-    record["run_id"] = rid
-    won, detail = claim.take(slice_id, remote)
-    if won != claim.WON:
-        release(root, host, rid, record)
-        if won == claim.CLAIMED:
-            record["outcome"] = "claimed-elsewhere"
+            if trouble == "behind" and self.update(piece.id, state):
+                return
+        if not ended and old and job == old:
+            self.rerun(piece, state, 0)
+            raise Stop(f"GitHub hasn't started the job `servo` again: {AGAIN}")
+        if not ended:
+            why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
+            raise Stop(f"the job `servo` hasn't ended, or there is none: {why}")
+        if ended in NO_VERDICT and old is None:
+            return self.restart(piece, state, job, ended)
+        if ended not in ("success", "failure"):  # again, or skipped, say. GitHub does nothing more by itself
+            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict: {AGAIN}")
+        if ended == "success":
+            return state.step == "reviewed" or self.done("checked", piece, state.tries, "the check has passed")
+        reasons = None
+        with suppress(Stop):
+            reasons = self.github.refusals(job)
+        self.failed(piece, state.tries, reasons or "the check `servo` has failed, and its reasons can't be read. Run all that servo.json "
+                    "names, and compare the work with the slice again")
+
+    def restart(self, piece, state, job, ended):
+        """Ask GitHub to run the job again, once for a commit. `drive` then waits for the new run."""
+        self.rerun(piece, state, job)  # first: a hopper that is killed here mustn't ask a second time
+        try:
+            self.github.gh("api", "-X", "POST", f"{self.github.root}/actions/jobs/{job}/rerun")
+        except Stop as e:
+            self.rerun(piece, state, 0)
+            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict, and it can't be run again ({e}): {AGAIN}") from None
+        say(f"{piece.id}: the job `servo` ended as `{ended}`, which is no verdict: GitHub is asked to run it again")
+
+    def rerun(self, piece, state, job):
+        """In the log as the last line once more, so that it stays the step, for gauge too."""
+        self.log.add(state.step, piece.id, state.tries, reason=state.reason, pr=state.pr, pull=state.pull, rerun={state.heads[-1]: job})
+
+    def review(self, piece, state):
+        cost, cap, limit = None, self.project.review_cap, self.project.settings["max_usd_per_day"]
+        run = self.log.start(piece.id, state.tries, "review", cap, 65, limit)
+        say(f"{piece.id}: the review starts")
+        try:
+            code, out, err = worker.supervise(servo("review", str(state.pull), "--json"), self.project.repo, None, 65)
+            answer = json.loads(out)
+            cost = answer["cost_usd"] if is_amount(answer["cost_usd"]) else None
+            verdict, why = (code, answer["verdict"], answer["commit"] == state.heads[-1]), answer["why"]
+            reviewed = answer["round"] > 0
+            blockers = "\n".join(["The review found:", *answer["blockers"]])
+        except (ValueError, KeyError, TypeError):
+            verdict, why = None, f"no clear answer from `servo review`: {last_line(err)}"
+        finally:
+            self.log.add("end", piece.id, state.tries, cost, **run)
+        if verdict == (1, "fail", True):
+            return self.failed(piece, state.tries, blockers)
+        if verdict != (0, "pass", True):
+            raise Stop(f"the review has no verdict: {why}")
+        self.done("reviewed", piece, state.tries, f"the review: {why}", reason=None if reviewed else why)
+
+    def finish(self, piece, state):
+        """Both are green. The owner merges, or GitHub if main says so now and there was a review."""
+        self.project.read()
+        for n in range(5):  # GitHub may need a moment to see the status
+            sleep(PAUSE * bool(n))
+            try:
+                self.github.gh("pr", "ready", state.pr)
+                if state.reason or self.project.settings["merge"] == "owner":
+                    return self.log.add("ready", piece.id, state.tries, reason=state.reason)
+                seen = self.github.pull(state.pull)[1]
+                if seen == "behind" and self.update(piece.id, state):
+                    return None
+                why = TROUBLE.get(seen, f"it says `{seen}`")
+                if seen in ("clean", "has_hooks", "unstable"):  # asked first, as GitHub lets some admins merge what is blocked
+                    if self.github.check(state.heads[-1])[1] != "success":
+                        return None  # `drive` looks into it
+                    # Without these two, GitHub takes the messages of the worker's commits.
+                    text = f"Slice {piece.id}, {piece.path}. Built by hopper, checked and reviewed by servo."
+                    self.github.api("PUT", f"/pulls/{state.pull}/merge", sha=state.heads[-1], merge_method="squash",
+                                    commit_title=f"{self.title(piece)} (#{state.pull})", commit_message=text)
+                    break
+            except Stop as e:
+                why = e
         else:
-            record.update(outcome="claim-failed", reasons=[detail, *record["reasons"]])
-            code = 2
-        write(root, record)
-        say(f"{record['outcome']}: {slice_id}", err=code != 0)
-        return code
-    worktree = Path(root) / ".hopper" / "worktrees" / slice_id
-    try:
-        claim.git("worktree", "add", "--quiet", "-b", branch, str(worktree), detail)
-    except claim.GitError as e:
-        release(root, host, rid, record)
-        record.update(outcome="launch-failed", branch=branch,
-                      reasons=[f"worktree: {e}", *record["reasons"]])
-        write(root, record)
-        say(f"launch-failed: {slice_id}: {e}", err=True)
-        return 2
-    record.update(branch=branch, command=command)
-    write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
-    try:
-        record["exit"] = subprocess.run(argv, cwd=worktree, env=env).returncode
-        record["outcome"] = "launched"
-    except OSError as e:
-        release(root, host, rid, record)
-        record.update(outcome="launch-failed", command=None,
-                      reasons=[f"{argv[0]}: {e.strerror or e}", *record["reasons"]])
-        write(root, record)
-        say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
-        return 2
-    done, pr, why, code = publish(servo, root, remote, worktree, slice_id, branch, detail,
-                                  rid, record["exit"])
-    record.update(publish=done, pr=pr, reasons=[*why, *record["reasons"]])
-    write(root, record)
-    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}: {done}"
-        + (f" {pr}" if pr else ""))
-    for reason in why if code else []:
-        say(reason, err=True)
-    return code
+            raise Stop(f"GitHub refuses it: {why}")
+        self.done("merged", piece, state.tries, "merged")
+        self.project.push("", piece.id, f"--force-with-lease={CLAIMS}{piece.id}:{state.heads[-1]}")  # GitHub may have been faster
+
+    def stuck(self, piece, state):
+        if state.pull:
+            models = ", ".join(f"{n} with {model or 'a model that is not known'}" for model, n in Counter(state.models).items())
+            self.github.api("POST", f"/issues/{state.pull}/labels", labels=["stuck"])
+            self.github.api("POST", f"/issues/{state.pull}/comments", body=f"hopper: {state.tries} tries have failed: {models}. There is no "
+                            f"other. The reasons of the last one:\n\n```\n{public(state.reason)}\n```")
+        self.log.add("stuck", piece.id, state.tries, reason=state.reason)
+
+    def rows(self):
+        """Each slice that is or was claimed, or that can't be started: what it is at, and what happens next."""
+        project, events, rows = self.project, self.log.read(), []
+        if self.log.unreadable:
+            print(f"{self.log.unreadable} lines of the log can't be read, so a cost may be missing", file=sys.stderr)
+        passed, ready = project.choose()[1], {s.id for s in project.slices if s.status == "ready"}
+        states = {x: self.log.state(x, events) for x in sorted({*project.claims, *passed, *(e["slice"] for e in events if e["slice"])})}
+        asked = self.asked(states)  # without an answer it is as the log says
+        due = self.due(self.held(events), asked)
+        for slice_id, state in states.items():
+            tip, (how, trouble) = project.claims.get(slice_id), asked.get(slice_id, (None, None))
+            costs = [(e["counts"], e["cost"]) for e in self.log.runs(events) if e["slice"] == slice_id]
+            why, then = state and (state.waits or state.reason), f"to have it tried again, delete the branch hopper/{slice_id}"
+            if trouble in TROUBLE and not how and state.step not in ("stopped", "stuck") and not any(x in (why or "") for x in (TROUBLE[trouble], TROUBLE["dirty"])):
+                why = f"{why}; {TROUBLE[trouble]}" if why else TROUBLE[trouble]
+            if state and ("merged" in (state.step, how) or slice_id in project.done):
+                what, why, then = "merged", None, None
+            elif not tip or slice_id in project.done:
+                why = passed.get(slice_id) or (state and state.step == "claim" and state.waits) or None
+                what, then, state = "not started", None, None
+            elif not state or tip not in state.heads:
+                what, then = "changed by somebody" if state else "claimed by another computer", f"hopper leaves it alone; {then}"
+            elif how or state.step in OVER:
+                what = OVER[how or state.step]
+                if not how and state.step == "ready":
+                    then = f"{self.advice(state, trouble, slice_id in due[:1])}; {then}"
+            elif slice_id not in ready:
+                what, then = "not finished", f"hopper goes on when it is `ready` on {project.branch} again; {then}"
+            else:
+                with locked(project.home / f"{slice_id}.lock", wait=False) as free:
+                    first = "brings it up to date, and " * (trouble == "behind" and not state.reason)
+                    what, then = ("not finished", f"the next `hopper run` {first}goes on") if free else ("being built or reviewed", None)
+                    then = f"{then} when that is done" if then and AGAIN in (why or "") else then
+            row = {"slice": slice_id, "state": what, "reason": why, "next": then, "tries": state.tries if state else 0,
+                   "pr": state and state.pr, "cost_usd": round(sum(x for x, _ in costs), 4),
+                   "cost_known": None not in {x for _, x in costs}}
+            rows += [row] if what != "not started" or why else []
+        return rows
+
+    def advice(self, state, trouble, first):
+        """What comes next for a pull request that waits for the owner."""
+        if trouble == "dirty" or TROUBLE["dirty"] in (state.waits or ""):
+            return "solve the conflict"
+        if trouble != "behind":
+            return "merge it"
+        if state.reason:
+            return "bring it up to date yourself, as it has passed without a review"
+        return "the next `hopper run` brings it up to date, and has it checked and reviewed again" if first else (
+            "hopper brings it up to date when no other one waits that can be merged")
+
+    def missing(self):
+        """What `run` misses on this computer, in the words that it stops with. Nothing is run for it."""
+        def command():
+            if not shutil.which(name := servo()[0]):
+                raise Stop(f"the command {name} is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO")
+        wrong = []
+        for find in (worker.find_plugin, command):
+            try:
+                find()
+            except Stop as e:
+                wrong.append(str(e))
+        return wrong
+
+    def status(self, as_json):
+        self.project.read()
+        rows, free = self.rows(), self.project.choose()[0]
+        used, limit = round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
+        if as_json:
+            return print(json.dumps({"slices": rows, "next": free[0].id if free else None, "used_today_usd": used, "max_usd_per_day": limit,
+                                     "unreadable_lines": self.log.unreadable, "missing": self.missing()}, indent=2))
+        for row in rows:
+            if row["state"] != "merged":
+                print(clean(line(row) + f"\n  next: {row['next']}" * bool(row["next"])))
+        for words in self.missing():
+            print(clean(words))
+        print(clean(f"next slice: {f'{free[0].id}, {free[0].title}' if free else 'none'}") + f"\nused today: ${used:.2f} of ${limit:.2f}")
+
+
+def line(row):
+    spent = f"tries: {row['tries']}, ${row['cost_usd']:.2f}{'' if row['cost_known'] else ' at most'}"
+    return ". ".join(x for x in (f"{row['slice']}: {row['state']}", spent * bool(row["tries"]), row["pr"], row["reason"]) if x)

@@ -1,1 +1,1 @@
-"""hopper: choose, claim, launch and record one pass of AI coding work."""
+"""hopper: from a merged plan to a reviewed draft, with nobody present."""

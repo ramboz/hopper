@@ -72,10 +72,10 @@ def smoke_test(host, zip_path):
         if manifest.get("name") != "hopper" or not manifest.get("version"):
             return fail(f"manifest {manifest_rel}: needs name 'hopper' and a version")
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        r = subprocess.run([sys.executable, str(tmp / entry_rel), "claim", "--help"],
+        r = subprocess.run([sys.executable, str(tmp / entry_rel), "run", "--help"],
                            cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
-        if r.returncode != 0 or "NNN-MM" not in r.stdout:
-            return fail(f"{entry_rel} claim --help exited {r.returncode}: {r.stderr.strip()}")
+        if r.returncode != 0 or "usage: hopper run" not in r.stdout:
+            return fail(f"{entry_rel} run --help exited {r.returncode}: {r.stderr.strip()}")
     print(f"OK: {zip_path} ({host} {manifest['version']})")
     return 0
 

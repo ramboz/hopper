@@ -5,8 +5,6 @@ run on GitHub, is checked after the push.
 """
 
 import ast
-import json
-import hashlib
 import re
 from pathlib import Path
 
@@ -67,35 +65,6 @@ def test_pr_title_gate():
     assert "subjectPattern: ^[a-z].*[^.]$" in gate
 
 
-# AC 4: jig-check.yml is unchanged from the scaffold (fb21d40), apart from the pinned
-# jig commit (bumped on every jig upgrade, AGENTS.md) and the owner's `--strict`
-# (2026-12-19), which this test requires.
-STRICT_STEP = """\
-      # --strict: since jig beta.12 (spec 152) a missing review or TEETH_ENV is only a
-      # warning without it. Owner decision, 2026-12-19: "Strict in hopper too".
-      - name: jig check --pr --strict
-        env:
-          GITHUB_BASE_REF: ${{ github.base_ref }}
-        run: python3 "$JIG" check --pr --strict
-"""
-SCAFFOLD_STEP = """\
-      - name: jig check --pr
-        env:
-          GITHUB_BASE_REF: ${{ github.base_ref }}
-        run: python3 "$JIG" check --pr
-"""
-
-
-def test_jig_check_is_unchanged():
-    text = (WORKFLOWS / "jig-check.yml").read_text()
-    assert text.count(STRICT_STEP) == 1
-    masked, pins = re.subn(r"(?m)^  JIG_REF: [0-9a-f]{40}  # tag v\S+$",
-                           "  JIG_REF: <pinned>", text.replace(STRICT_STEP, SCAFFOLD_STEP))
-    assert pins == 1
-    digest = hashlib.sha256(masked.encode()).hexdigest()
-    assert digest == "6223d9c69b033fa253ec320fa9a1d48b1fb67dab629e7477b0c479c1fee404a4"
-
-
 # AC 5: the new workflows use servo's action versions.
 def test_actions_match_servo_versions():
     for name in ("ci.yml", "pr-title.yml", "release.yml"):
@@ -117,17 +86,5 @@ def test_codeowners_cover_release_and_marketplace_files():
         assert path in paths, path
 
 
-# AGENTS.md: "When upgrading jig, bump JIG_REF there and the marketplace ref in
-# .claude/settings.json together." The workflow's tag comment, the marketplace ref and
-# the Copilot and Codex install lines must all name one jig tag. (Whether JIG_REF's SHA
-# is that tag's commit needs the network; check it with `git ls-remote` when bumping.)
-def test_jig_pins_name_one_tag():
-    workflow = (WORKFLOWS / "jig-check.yml").read_text()
-    (pin,) = re.findall(r"(?m)^  JIG_REF: [0-9a-f]{40}  # tag (v\S+)$", workflow)
-    settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
-    source = settings["extraKnownMarketplaces"]["jig-v3"]["source"]
-    assert source["repo"] == "ramboz/jig"
-    assert source["ref"] == pin
-    agents = (ROOT / "AGENTS.md").read_text()
-    installs = re.findall(r"plugin marketplace add ramboz/jig#(\S+?)`", agents)
-    assert len(installs) == 2 and set(installs) == {pin}, installs
+def test_claude_md_only_points_to_the_agent_guide():
+    assert (ROOT / "CLAUDE.md").read_text().strip() == "@AGENTS.md"

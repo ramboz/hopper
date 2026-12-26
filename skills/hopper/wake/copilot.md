@@ -1,17 +1,11 @@
-On GitHub Copilot CLI, use `/every <interval> <prompt>` in a session you keep open.
+Use `/every <interval> <prompt>` in a session that stays open.
 
-- **Working folder:** a clone of the target repository; start `copilot` inside it.
-- **Environment:** export `HOPPER_JIG` (the jig command, from `jig where`) and
-  `HOPPER_SERVO` (servo's `ready.py`) in the shell before you start `copilot`. Add
-  `HOPPER_PASS_ENV` if the worker needs a token or proxy passed on.
-- **Prompt**, with its cap:
+- **Folder:** start `copilot` inside a clone of the project.
+- **Environment:** set `HOPPER_SERVO` and `HOPPER_JIG` in the shell before that, if the project needs them.
+- **Prompt:**
 
   ```
-  /every 30m Use the hopper skill to run one pass in this folder: hopper run --once --host copilot --credits 40. Report its exit code and the line it added to .hopper/passes.jsonl, if it added one. Do nothing else.
+  /every 1h Use the hopper skill to run hopper once in this folder. Report its exit code and what it printed. Do nothing else.
   ```
 
-  Name the skill, not a path: the skill knows where this host installed hopper, and a
-  pasted install path can point at the wrong place or nowhere.
-
-One wake is one pass: the schedule repeats, hopper does not loop. Overlapping wakes are
-safe: a second pass that reaches the same slice finds it claimed, and moves on or exits 0.
+  Name the skill, not a path: the skill knows where hopper is installed.

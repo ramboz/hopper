@@ -1,63 +1,44 @@
 ---
 name: hopper
-description: Run one hopper dispatch pass (choose, claim, launch, record, exit) and set up this host's schedule to wake hopper. Use when the user says "claim this slice", "run a hopper pass", or "wake hopper on a schedule".
+description: Have the approved slices of this project built with nobody present, show how that stands, or set up this host's schedule to wake hopper. Use when the user says "run hopper", "build the slices while I'm away", "what is hopper doing", or "wake hopper on a schedule".
 ---
 
-# hopper: one dispatch pass
+# hopper: build approved slices
 
-hopper takes one ready jig v3 slice per pass: it asks servo whether the slice may run
-unattended, claims it with a branch push, launches the command servo prints, records the
-outcome, and exits. It never runs the agent loop, judges outcomes, changes a slice's
-`status:`, approves or merges anything, or runs as a daemon.
-
-Run the CLI from inside a clone of the target repository. It finds jig with
-`$HOPPER_JIG` (default `jig`) and servo's `ready.py` with `$HOPPER_SERVO` (default
-`ready.py` on `PATH`).
+hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
+Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo`, and then has servo review it. If one of
+them fails, a second worker gets the reasons, and then a stronger model gets two tries if `hopper.json` names one in `escalate`. It merges only if
+`hopper.json` on main says so, and never changes the user's checkout.
 
 ```sh
-{{HOPPER}} next --verbose                                  # which slice a pass would take
-{{HOPPER}} run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
-{{HOPPER}} claim <NNN-MM>                                  # claim one slice by hand
-{{HOPPER}} claims                                         # claim branches and what each holds
-{{HOPPER}} release <NNN-MM>                                # delete a claim that holds nothing
+{{HOPPER}} run    # one slice
 ```
+
+In place of `run`: `run --all` takes one slice after the other until none can be started. `status` costs nothing and changes nothing: what is claimed,
+stopped or stuck and why, what is next, what was spent today, and whether `servo` or the plugin isn't found.
+
 {{CLI_NOTE}}
 
-- `run --once` takes ready, unclaimed slices in jig's order and asks
-  `ready.py launch` for each until one gives a command. A person must already have run
-  `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
-  unapproved slice is refused and the pass moves on.
-- Before asking servo, it compares the jig and servo plugins the worker will load (the
-  host's `plugin list --json`) with the versions the repo pins in `.claude/settings.json`
-  on its default branch. If one differs, or a pinned one is not installed, the pass stops
-  with exit 2 and nothing is claimed: update the plugin, or the pin. With no pin, or a
-  version it cannot read, it says so and goes on.
-- It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
-  servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
-- If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
-  on the claim branch, it pushes the claim branch (a normal push) and opens one draft
-  pull request through GitHub's REST API (`gh api`), using the login `gh` already has
-  (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
-  appends the pass's final line, with `publish` and `pr`.
-- If the slice's status on the claim branch is not `done`, or cannot be read, it still
-  publishes: the draft says so at the top, and so do the final line's `reasons`. CI may
-  have skipped that slice's checks, so do not read a green draft as finished work.
-- The worker does not get your whole environment: only the basics (`HOME`, `PATH`, `USER`,
-  locale, `TMPDIR`, `SSH_AUTH_SOCK` and the like) and where its host keeps its sign-in. To
-  pass more, such as a token or a proxy setting, list the names, never the values, in
-  `$HOPPER_PASS_ENV`: `HOPPER_PASS_ENV="GH_TOKEN HTTPS_PROXY"`.
-- Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
-  ready, nothing to publish); exit 2 for a failed push or draft, a jig or servo plugin that differs from the
-  repo's pins, a bad host, servo's
-  Codex refusal, a failed claim or launch, or a
-  jig, git or servo error.
-- `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
-  or 2 with nothing claimed.
-- `claims` lists each claim as `empty`, `work (N commits)` or `pr <url>` with the
-  slice's jig status, and changes nothing. `release` deletes only an `empty` claim with
-  no open pull request, so the slice can be taken again; it refuses work or a PR with
-  exit 1. Releasing is a person's call: a pass never releases a claim.
+- **It costs money.** Each try may cost up to `max_usd`, a slice has two, and two more with the model and `max_usd` of `escalate` if that is set. Each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
+  user asks for it, or a schedule that they set up does.
+- **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
+  them unless the user asks. In Claude Code, the skill `setup` does it with them.
+- **`local_servers` in `hopper.json`** lets the worker open a port, and so reach all that listens on this computer. Don't turn it on unless the user asks for it.
+- **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
+  another command for servo, and `$HOPPER_JIG` another folder for the plugin.
+- It first looks after pull requests that wait for the user: if none can be merged and one is behind main, it merges main into the first one and pays for a new review.
+- If GitHub ends the check without a verdict (cancelled, say), hopper asks it once to run it again, and waits.
+- It takes a while: for each try up to `minutes` for the worker, the same again for `setup`, and then the check and the review. Wait for it in the
+  background, and don't start the work yourself. If it was stopped, run it again: it goes on where it was.
+- It says why each other ready slice is passed over. "nothing to start" is a normal end.
+- **Exit code 0:** it did what it could. That can be a pull request that is ready, a slice that is stuck or has to wait, nothing to start, or the day's limit.
+  **2:** it couldn't work, and the last line says why.
+- Tell the user what it printed. A pull request that is ready has been checked and reviewed by programs, not by a person. Don't merge it.
+- A slice keeps its claim. The user can close its pull request and delete the branch `hopper/<slice id>` on the remote to have it tried again.
 
 ## Waking hopper on a schedule
 
 {{WAKE}}
+
+The worker is always Claude Code on this computer, whatever wakes hopper. One wake is one slice, or what was left of an
+earlier one. Overlapping wakes are safe: a second run that reaches the same slice finds it claimed, and takes the next.
