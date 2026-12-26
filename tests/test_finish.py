@@ -422,7 +422,7 @@ def test_half_an_hour():
     assert hopper.run.PAUSE * hopper.run.POLLS == 1800
 
 
-@pytest.mark.parametrize("runs", ["[]", "[{**answer['check_runs'][0], 'conclusion': None}]", "[{**answer['check_runs'][0], 'conclusion': 'cancelled'}]"])
+@pytest.mark.parametrize("runs", ["[]", "[{**answer['check_runs'][0], 'conclusion': None}]"])
 def test_a_job_that_does_not_end_is_neither_pass_nor_failure(ready, runs):
     ready.gh(f"if 'check-runs' in path: answer['check_runs'] = {runs}")
     out = ready.run()
@@ -431,6 +431,36 @@ def test_a_job_that_does_not_end_is_neither_pass_nor_failure(ready, runs):
     ready.gh("")
     ready.run()
     assert ready.events("ready") and len(ready.lines()) == 1 and len(ready.github["pulls"]) == 1
+
+
+ENDINGS = ["cancelled", "timed_out", "action_required", "startup_failure", "skipped", "stale", "neutral"]
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_a_job_that_ended_without_a_verdict_is_not_waited_for(ready, how):
+    ready.gh("if 'check-runs' in path: " + RED % how)
+    out = ready.run()
+    assert f"the job `servo` ended as `{how}`" in out and "start it again on GitHub, then `hopper run`" in out and "30 minutes" not in out
+    assert sum("check-runs" in c[1] for c in ready.github["calls"]) == 1
+    assert "goes on when that is done" in ready.run("status")
+    assert not ready.events("failed", "checked") and not reviews(ready) and ready.github["pulls"][0]["draft"]
+
+
+def test_a_job_that_was_started_again_is_waited_for(ready):
+    ready.gh("if 'check-runs' in path: " + RED % "cancelled")
+    ready.run()
+    before = sum("check-runs" in c[1] for c in ready.github["calls"])
+    ready.gh(f"if 'check-runs' in path and sum('check-runs' in c[1] for c in data['calls']) < {before + 3}: " + RED % None)
+    ready.run()
+    assert ready.events("ready") and len(ready.lines()) == 1 and len(ready.github["pulls"]) == 1
+
+
+def test_a_job_that_was_cancelled_after_it_passed_is_never_merged(ready):
+    ready.setting(merge="auto")
+    ready.servo("if 'review' in given: (here / 'reviewed').touch()")
+    ready.gh("if 'check-runs' in path and (here / 'reviewed').exists(): " + RED % "cancelled")
+    assert "ended as `cancelled`" in ready.run()
+    assert not merges(ready) and not ready.events("failed")
 
 
 @pytest.mark.parametrize("trouble,words", [("dirty", "it conflicts with main"), ("behind", "it is behind main")])

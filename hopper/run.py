@@ -19,6 +19,7 @@ from hopper.project import CLAIMS, GitHub, Project, last_line, run
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
 OVER = {"ready": "waiting for the owner", "stopped": "stopped at a decision", "stuck": "stuck", "merged": "merged", "closed": "closed"}
 TROUBLE = {"dirty": "it conflicts with main", "behind": "it is behind main"}
+AGAIN = "start it again on GitHub, then `hopper run`"
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 
 
@@ -271,7 +272,7 @@ class Hopper:
 
     def check(self, piece, state):
         ended = trouble = None
-        for n in range(1 if state.waits else POLLS):  # an earlier run has waited long enough
+        for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
             sleep(PAUSE * bool(n))
             with suppress(Stop):  # GitHub may be back in a moment
                 job, ended = self.github.check(state.heads[-1])
@@ -281,6 +282,8 @@ class Hopper:
         if not ended:
             why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
             raise Stop(f"the job `servo` hasn't ended, or there is none: {why}")
+        if ended not in ("success", "failure"):  # cancelled, say. GitHub does nothing more by itself
+            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict: {AGAIN}")
         if ended == "success":
             return state.step == "reviewed" or self.done("checked", piece, state.tries, "the check has passed")
         reasons = None
@@ -370,6 +373,7 @@ class Hopper:
             else:
                 with locked(project.home / f"{slice_id}.lock", wait=False) as free:
                     what, then = ("not finished", "the next `hopper run` goes on") if free else ("being built or reviewed", None)
+                    then = f"{then} when that is done" if then and AGAIN in (why or "") else then
             row = {"slice": slice_id, "state": what, "reason": why, "next": then, "tries": state.tries if state else 0,
                    "pr": state and state.pr, "cost_usd": round(sum(x for x, _ in costs), 4),
                    "cost_known": None not in {x for _, x in costs}}

@@ -191,10 +191,10 @@ class GitHub:
         return [x["number"] for x in found if x["head"]["sha"] == commit]
 
     def check(self, commit):
-        """The last run of the job `servo` for this commit, and how it ended: success, failure, or None for all else."""
+        """The last run of the job `servo` for this commit, and how it ended, in GitHub's words: None if it hasn't."""
         found = self.api("GET", f"/commits/{commit}/check-runs?check_name=servo&per_page=100")["check_runs"]
         last = max((x for x in found if x["app"]["slug"] == "github-actions"), key=lambda x: x["id"], default={})
-        return last.get("id"), last["conclusion"] if last.get("conclusion") in ("success", "failure") else None
+        return last.get("id"), last.get("conclusion")
 
     def refusals(self, job):
         """What servo refused, from the log of its job."""

@@ -96,6 +96,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 - **If hopper is stopped or killed**, run it again. It goes on where it was. A try that was cut off counts, with its cap as the cost if that isn't known.
 - **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run asks again.
   If GitHub says that it conflicts with main or is behind it, hopper says so and takes the next slice.
+- **If a check ended without a verdict**, because it was cancelled, say, hopper doesn't wait for it. Start it again on GitHub, then `hopper run`.
 - **If a check is started again** after it passed, hopper waits for it again. It merges nothing whose check isn't green at that moment.
 - **If the whole run ends early**, by the day's limit or because something is wrong, it names each slice that it kept back, and why. The log has a line
   `ended` with the reason.

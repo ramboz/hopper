@@ -36,6 +36,8 @@ status: done
 - **The squashed commit** has the pull request's title and one line by hopper, so nothing from a worker's commit messages gets to main, where it could close an issue.
 - **No job for a commit (8):** if GitHub says that the pull request conflicts with main or is behind it, hopper says so within a minute and goes on to the next slice. After a slice has waited
   once, each later run asks once.
+- **A job that ended in any way but success or failure (8)**, such as `cancelled` or `timed_out`, is no verdict and no failed try. Waiting is of no use, as GitHub doesn't start
+  it again by itself. hopper stops waiting at once and says how it ended and what to do: start it again on GitHub, then `hopper run`, which waits for it as in 8.
 - **No clear answer from `servo check --static`** isn't the worker's fault. The work is kept, the slice waits, and the next run asks servo again.
 - **Reasons are cut** at 6000 characters, for the second prompt and the comment.
 - **A pull request that somebody closed** ends its slice as `closed`, without a second worker, and gets no second one.
