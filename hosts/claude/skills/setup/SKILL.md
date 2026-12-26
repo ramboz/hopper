@@ -60,7 +60,7 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
   "owners": ["the login that `gh api user --jq .login` prints"],
   "workers": ["hopper/**"],
   "timeout_minutes": 10,
-  "review": {"model": "claude-sonnet-5-6", "max_usd": 0.5}
+  "review": {"model": "claude-sonnet-5-6", "max_usd": 0.5, "rounds": 4}
 }
 ```
 
@@ -82,6 +82,8 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
   as a committed one would be run. So do the project's scripts that `checks` call, or a worker could have them say that all is well.
   hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers included.
   With `"merge": "auto"` nobody has looked at that code. Tell the user this before they choose `auto`.
+- **`review`**: `rounds` is how many failed reviews a pull request may have. hopper gives a slice four tries with the settings below, so it has to be 4: with fewer, hopper
+  doesn't start. servo may ask twice for a review, so each costs at most twice its `max_usd`.
 - **`tests`** and **`docs`** are the project's folders. Take `**/*.test.*` if tests lie beside the code. Specs and decisions stay in `docs/`.
 
 | Python project | What its tests need to import it |
@@ -110,12 +112,15 @@ jest needs the package `jest-junit`: add ` && npm install --no-save jest-junit@1
 place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`, `binding.gyp`, the scripts that `npm ci` runs, `tsconfig*.json`, and the
 settings of the runner and of babel (`vitest.config.*`, `vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`). ESLint: `--ignore-pattern 'acceptance/**'`.
 
-**`hopper.json`**. `max_usd` caps one try, and a slice gets at most two, each with a review. So with these numbers a slice costs at most $8:
+**`hopper.json`**. `max_usd` caps one try. A slice gets two tries with `model`, and if both fail, two more with the model and the cap of `escalate`, each with a review.
+So with these numbers a slice costs at most $13: $9 for the tries and $4 for the reviews. Most need one or two tries. `max_usd_per_day` holds first: a slice that would go
+over it waits for the next day. Tell the user both numbers.
 
 ```json
 {
-  "model": "claude-opus-5-6",
-  "max_usd": 3,
+  "model": "claude-sonnet-5-6",
+  "max_usd": 1.5,
+  "escalate": {"model": "claude-opus-5-6", "max_usd": 3},
   "max_usd_per_day": 10,
   "minutes": 30,
   "hosts": [],
@@ -124,8 +129,8 @@ settings of the runner and of babel (`vitest.config.*`, `vite.config.*`, `jest.c
 }
 ```
 
-Why this model: in our demo, `claude-sonnet-5-6` left two of six slices stuck after several tries, and `claude-opus-5-6` got both merged, for about $0.70 a try instead of
-$0.25. That is a hint from one project. For small slices with clear limits, `claude-sonnet-5-6` is the cheaper choice. The review stays on it either way.
+Why two models: in our demo, `claude-sonnet-5-6` got four of six slices merged and left two stuck after several tries. `claude-opus-5-6` got those two merged, for about $0.70
+a try instead of $0.25. That is a hint from one project. Without `escalate`, a slice gets two tries, and `rounds` may be left out.
 
 **`AGENTS.md` and `CLAUDE.md`** go into the worker's prompt, so the test commands in them have to work behind the walls: `.venv/bin/…`, not `uvx` or the system's
 pytest. Offer to correct them, in a pull request of its own if `owner_files` names them.
@@ -171,7 +176,7 @@ with. If there are rules already, show how the two add up.
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input "${CLAUDE_PLUGIN_ROOT}/skills/setup/ruleset.json"
-gh label create stuck --color b60205 --description "Two tries failed. The owner decides"
+gh label create stuck --color b60205 --description "All tries failed. The owner decides"
 gh label create decision --color fbca04 --description "Goes against a decision. The owner decides"
 gh api -X PATCH repos/OWNER/REPO --input - <<'EOF'
 {"security_and_analysis": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "enabled"}}}
@@ -184,4 +189,4 @@ The last one has GitHub refuse a push with a token it knows. It is free for publ
 ## 6. Say what comes next
 
 Say what was set up, what wasn't and why. Next is a plan: the `spec` skill of jig-lean writes slices and their acceptance tests, and merging it is the approval. Then
-`hopper run` builds the first slice, for at most `max_usd` a try, and the review. Don't start it yourself.
+`hopper run` builds the first slice, for at most the `max_usd` of each try, and the reviews. Don't start it yourself.

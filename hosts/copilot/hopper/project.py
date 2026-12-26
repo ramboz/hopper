@@ -59,10 +59,11 @@ def _texts(value):
     return isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value)
 
 
-DEFAULTS = {"minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner"}
+DEFAULTS = {"escalate": None, "minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner"}
 RULES = {
     "model": (lambda v: isinstance(v, str) and re.search(r"claude-.*\d", v), "a full model name, such as claude-haiku-4-5"),
     "max_usd": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
+    "escalate": (lambda v: v is None or isinstance(v, dict), "an object with `model` and `max_usd`"),
     "max_usd_per_day": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
     "minutes": (lambda v: is_amount(v) and v > 0, "a number above 0"),
     "hosts": (_texts, "a list of hosts"),
@@ -72,32 +73,47 @@ RULES = {
 }
 
 
+def _wrong(found, rules, inside=""):
+    return ([f"`{inside}{k}` is not a setting" for k in found if k not in rules]
+            + [f"`{inside}{k}` has to be {what}" for k, (good, what) in rules.items() if not good(found.get(k))])
+
+
 def settings(text, branch="main"):
     try:
         found = {**DEFAULTS, **json.loads(text)}
     except (ValueError, TypeError, RecursionError):
         raise Stop(f"hopper.json on {branch} is not a JSON object") from None
-    wrong = [f"`{k}` is not a setting" for k in found if k not in RULES]
-    wrong += [f"`{k}` has to be {what}" for k, (good, what) in RULES.items() if not good(found.get(k))]
+    wrong = _wrong(found, RULES)
+    if isinstance(found["escalate"], dict):
+        wrong += _wrong(found["escalate"], {k: RULES[k] for k in ("model", "max_usd")}, "escalate.")
     if wrong:
         raise Stop(f"hopper.json on {branch}: {', '.join(wrong)}")
     return found
 
 
+def tries(wanted):
+    """The model and the cap of each try that a slice can get."""
+    return [x for x in (wanted, wanted["escalate"]) if x for _ in range(2)]
+
+
 def review_rules(text):
-    """From servo.json: what a review may cost at most, and who may ask for one."""
-    cap, owners = 0, []
+    """From servo.json: what a review may cost at most, how many a slice can get, and who may ask for one."""
+    cap, rounds, owners = 0, 2, []
     with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it
         rules = json.loads(text)
         cap = 2 * rules["review"]["max_usd"]  # it asks a second time if it gets no verdict
+        rounds = rules["review"].get("rounds", 2)
         owners = [x.lower() for x in rules["owners"]]
-    return cap, owners
+    return cap, rounds, owners
 
 
-def check_limit(wanted, review_cap, branch="main"):
-    if max(wanted["max_usd"], review_cap) > wanted["max_usd_per_day"]:
-        raise Stop(f"hopper.json on {branch}: `max_usd_per_day` has to be at least `max_usd`, and at least twice the `max_usd` "
-                   "of a review in servo.json, as servo may ask twice")
+def check_limit(wanted, review_cap, rounds, branch="main"):
+    if max(review_cap, *(x["max_usd"] for x in tries(wanted))) > wanted["max_usd_per_day"]:
+        raise Stop(f"hopper.json on {branch}: `max_usd_per_day` has to be at least `max_usd`, also that of `escalate`, and at least twice the "
+                   "`max_usd` of a review in servo.json, as servo may ask twice")
+    if review_cap and is_amount(rounds) and rounds < len(tries(wanted)):  # servo itself refuses what is no number
+        raise Stop(f"`rounds` of the review in servo.json has to be at least {len(tries(wanted))} on {branch}, as hopper.json gives a slice that "
+                   "many tries, and each may need a review")
 
 
 class Project:
@@ -141,7 +157,7 @@ class Project:
         servo = texts.pop("servo.json")
         if '"hopper/' not in servo:
             raise Stop(f"servo.json on {self.branch}: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
-        self.review_cap, self.owners = review_rules(servo)
+        self.review_cap, self.rounds, self.owners = review_rules(servo)
         self.slices = [read_slice(path, text) for path, text in texts.items()]
         self.done = {s.id for s in self.slices if "done" in s.status.split()}
 

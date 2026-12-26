@@ -6,6 +6,7 @@ import re
 import shlex
 import sys
 import tempfile
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from time import sleep
 
 from hopper import walls, worker
 from hopper.log import Log, NotStarted, Stop, is_amount, locked
-from hopper.project import CLAIMS, GitHub, Project, check_limit, last_line, run
+from hopper.project import CLAIMS, GitHub, Project, check_limit, last_line, run, tries
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
@@ -36,6 +37,11 @@ def clean(text):
 
 def say(text):
     print(clean(f"{datetime.now():%H:%M:%S} {text}".replace("\n", "; ")), flush=True)
+
+
+def cut(text):
+    """Reasons go into a prompt and a comment."""
+    return text[:6000] + "\n(and more)" * (len(text) > 6000)
 
 
 def words(error):
@@ -80,7 +86,7 @@ class Hopper:
     def prepare(self):
         """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
         project = self.project
-        check_limit(project.settings, project.review_cap, project.branch)
+        check_limit(project.settings, project.review_cap, project.rounds, project.branch)
         self.plugin = worker.find_plugin()
         if wrong := judge(project, project.main)[2]:
             raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")
@@ -175,19 +181,25 @@ class Hopper:
 
     def attempt(self, piece, state):
         """One try, from where the slice's branch is on GitHub: at main, if nothing was pushed yet."""
-        if state.tries > 1:
+        project, number = self.project, state.tries + 1
+        if state.tries:  # the last one took a while, and main says what this one may be
+            project.read()
+            check_limit(project.settings, project.review_cap, project.rounds, project.branch)
+        wanted, start = project.settings, project.claims.get(piece.id, state.base)
+        if state.tries and start not in state.heads:
+            raise Stop("somebody else has pushed to its branch")
+        if state.tries >= len(tries(wanted)):
             return self.stuck(piece, state)
-        number, project, wanted = state.tries + 1, self.project, self.project.settings
-        cap, minutes, cost, why, void = wanted["max_usd"], wanted["minutes"], None, None, None
-        start = project.claims.get(piece.id, state.base)
+        model, cap = (tries(wanted)[state.tries][k] for k in ("model", "max_usd"))
+        minutes, cost, why, void = wanted["minutes"], None, None, None
         place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()  # the walls want a short path
         try:
             clone, temp = worker.make_clone(project, place, piece.id, state.base, start)
-            argv, env = walls.command(clone, temp, wanted["model"], cap, wanted["hosts"], self.plugin, wanted["tools"])
+            argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"])
             if piece.id not in project.claims and not project.claim(piece.id, state.base):
                 return self.log.add("lost", piece.id, reason="claimed by another computer")
-            say(f"{piece.id}: try {number} starts")
-            run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place))
+            say(f"{piece.id}: try {number} starts, with {model}")
+            run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place), model)
             try:
                 done = worker.supervise(argv, clone, env, minutes, self.prompt(piece, state, clone, start), clone)
                 cost, why = worker.outcome(*done, cap)
@@ -216,14 +228,18 @@ class Hopper:
         say(f"{piece.id}: {words}")
 
     def failed(self, piece, number, reason):
-        reason = clean(reason)
-        reason = reason[:6000] + "\n(and more)" * (len(reason) > 6000)  # it goes into a prompt and a comment
+        reason = cut(clean(reason))
         self.done("failed", piece, number, f"try {number} failed: {reason}", reason=reason)
 
     def prompt(self, piece, state, clone, start):
         text = (f"Use the `build` skill to build slice {piece.id}, {piece.path}. Its plan is merged. You are alone: nobody answers "
                 "questions, and you can't start another agent. Stay on this branch, and commit there.\n")
-        if state.reason:
+        if state.tries > 1:
+            reasons = cut("\n".join(f"Try {number}:\n{reason}" for number, reason in state.failed))
+            text += (f"{state.tries} others have failed at this slice. " + ("Their work is gone." if start == state.base else "Their work is on this "
+                     "branch.") + " You may correct it, or drop their approach and do it another way. If a reason is wrong, say why in the "
+                     f"slice's `## Notes`. The reasons, those of the last try first:\n{reasons}\n")
+        elif state.reason:
             text += "An earlier try was refused. " + ("Its work is gone." if start == state.base else "Its work is on this branch: correct "
                     "it. If a reason is wrong, say why in the slice's `## Notes`.") + f" The reasons:\n{state.reason}\n"
         # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one, and no link does.
@@ -262,7 +278,8 @@ class Hopper:
             return self.failed(piece, state.tries, wrong)
         branch, cost = f"hopper/{piece.id}", state.taken["cost"]
         title = self.title(piece, stopped)
-        body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
+        model = f" with {state.models[-1]}" if state.models[-1] else ""
+        body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}{model}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
                 + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
                 + "Built by hopper with nobody present. No person has looked at it yet.")
         pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
@@ -349,9 +366,10 @@ class Hopper:
 
     def stuck(self, piece, state):
         if state.pull:
+            models = ", ".join(f"{n} with {model or 'a model that is not known'}" for model, n in Counter(state.models).items())
             self.github.api("POST", f"/issues/{state.pull}/labels", labels=["stuck"])
-            self.github.api("POST", f"/issues/{state.pull}/comments",
-                            body=f"hopper: the second try has failed too, and there is no third.\n\n```\n{public(state.reason)}\n```")
+            self.github.api("POST", f"/issues/{state.pull}/comments", body=f"hopper: {state.tries} tries have failed: {models}. There is no "
+                            f"other. The reasons of the last one:\n\n```\n{public(state.reason)}\n```")
         self.log.add("stuck", piece.id, state.tries, reason=state.reason)
 
     def rows(self):

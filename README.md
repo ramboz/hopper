@@ -15,7 +15,7 @@ of your project, and leaves you a pull request that has been checked and reviewe
 2. You run `hopper run --all`, or let a scheduler run it, and leave.
 3. For each slice, a worker builds it in its own clone, without your logins and within a cost cap.
 4. [servo](https://github.com/ramboz/servo/tree/v1-lean) checks the pull request by the rules on your main branch, and a fresh agent reviews it. If one of them
-   fails, a second worker gets the reasons.
+   fails, a second worker gets the reasons. If that fails too, a stronger model gets two tries, if you name one.
 5. You come back to pull requests that are ready to merge, labelled `stuck` with the reasons, or stopped with a proposed decision, because the
    slice went against an earlier one.
 
@@ -56,7 +56,8 @@ Then merge a `hopper.json` into your main branch:
 ```json
 {
   "model": "<full model name>",
-  "max_usd": 2.0,
+  "max_usd": 1.5,
+  "escalate": {"model": "<full name of a stronger model>", "max_usd": 3.0},
   "max_usd_per_day": 10.0,
   "minutes": 30,
   "hosts": [],
@@ -68,7 +69,8 @@ Then merge a `hopper.json` into your main branch:
 | Key | Meaning |
 |---|---|
 | `model` | the worker's model, by its full name |
-| `max_usd`, `minutes` | the cap for one try. A slice gets at most two |
+| `max_usd`, `minutes` | the cap for one try. A slice gets two |
+| `escalate` | a stronger `model` with a `max_usd` of its own, for two more tries if both have failed. Optional. It needs `"rounds": 4` in `review` of `servo.json`, a review for each try |
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
@@ -121,6 +123,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 | [Vision](docs/product-vision.md) | Why hopper exists, and what it won't become |
 | [Architecture](docs/architecture.md) | The way of a slice, the walls, the files |
 | [ADR-0004](docs/decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) | Why hopper starts the worker itself |
+| [ADR-0005](docs/decisions/adr-0005-a-stronger-model-after-two-tries.md) | Why a stronger model gets the later tries |
 | [AGENTS.md](AGENTS.md) | How to work on hopper |
 
 Other pages in `docs/` describe v0. License: [MIT](LICENSE).

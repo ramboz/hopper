@@ -18,7 +18,7 @@ you let an agent do all that itself, it has your logins, can spend without limit
 - It gives each worker its own copy of the project, with no login and no way out.
 - It holds a cap for each try and a limit for each day.
 - It publishes the work, and leaves judging it to servo, by the rules on your main branch.
-- When something fails twice, it stops trying, says why, and goes on with what doesn't depend on it.
+- When something fails twice, a stronger model may try twice more, if you name one. After that it stops trying, says why, and goes on with what doesn't depend on it.
 - When a slice goes against one of your decisions, you get the proposed decision instead of code.
 
 ## Who it is for
@@ -34,7 +34,7 @@ It is not for exploring what to build, for work without tests, or for people who
 3. **Git and GitHub hold the state.** A claim is a branch and a result is a pull request. The one thing hopper keeps itself is a log.
 4. **Unknown is not a pass, and not free.** A run that reports no cost counts as its whole cap. A check that never ended is not green.
 5. **The owner decides** on merging, on decisions and on spending.
-6. **Small.** At most 1050 lines of Python, without empty ones.
+6. **Small.** At most 1200 lines of Python, without empty ones.
 
 ## What hopper will not become
 

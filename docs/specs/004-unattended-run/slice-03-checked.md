@@ -39,6 +39,7 @@ status: done
 - **A job that ended in any way but success or failure (8)**, such as `cancelled` or `timed_out`, is no verdict and no failed try. Waiting is of no use, as GitHub doesn't start
   it again by itself. hopper stops waiting at once and says how it ended and what to do: start it again on GitHub, then `hopper run`, which waits for it as in 8.
 - **No clear answer from `servo check --static`** isn't the worker's fault. The work is kept, the slice waits, and the next run asks servo again.
+- **After the second failed try (4)** there are two more since [006-01](../006-fewer-stops/slice-01-escalate.md), if `hopper.json` has `escalate`.
 - **Reasons are cut** at 6000 characters, for the second prompt and the comment.
 - **A pull request that somebody closed** ends its slice as `closed`, without a second worker, and gets no second one.
 - **No path of this computer** is in the comment, and nobody is called by an at sign.

@@ -118,6 +118,9 @@ def test_a_command_that_never_ends_is_told_from_one_that_never_ran(prove):
     ({"servo": {"checks": {"unit": "for test in acceptance/*; do sh $test || exit 1; done"}}}, "No check may look into acceptance/"),
     ({"hopper": {"max_usd_per_day": 1.5}}, "`max_usd_per_day` has to be at least `max_usd`"),
     ({"servo": {"review": {**REVIEW, "max_usd": 6}}}, "`max_usd_per_day` has to be at least `max_usd`"),
+    ({"hopper": {"escalate": {"model": "claude-opus-5-6", "max_usd": 11}}}, "`max_usd_per_day` has to be at least `max_usd`, also that of `escalate`"),
+    ({"hopper": {"escalate": {"model": "claude-opus-5-6", "max_usd": 3}}, "servo": {"review": REVIEW}}, "`rounds` of the review in servo.json has to be"),
+    ({"hopper": {"escalate": {"model": "opus", "max_usd": 3}}}, "`escalate.model` has to be a full model name"),
     ({"servo": {"owners": ["the login that `gh api user --jq .login` prints"], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
     ({"servo": {"owners": ["bob", "your-login"], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
     ({"servo": {"owners": [], "review": REVIEW}}, "`owners` in servo.json has to name a GitHub login"),
@@ -135,8 +138,11 @@ def test_the_skills_settings_are_ones_that_hopper_takes():
     blocks = [json.loads(b.split("```")[0]) for b in (SKILL / "SKILL.md").read_text().split("```json\n")[1:]]
     servo, hopper = blocks
     wanted = project.settings(json.dumps(hopper))
-    assert wanted["merge"] == "owner" and (wanted["model"], servo["review"]["model"]) == ("claude-opus-5-6", "claude-sonnet-5-6")
-    assert 2 * (wanted["max_usd"] + 2 * servo["review"]["max_usd"]) <= wanted["max_usd_per_day"]  # one slice at its worst fits in a day
+    assert (wanted["model"], wanted["max_usd"], wanted["escalate"]) == ("claude-sonnet-5-6", 1.5, {"model": "claude-opus-5-6", "max_usd": 3})
+    assert wanted["merge"] == "owner" and servo["review"] == {"model": "claude-sonnet-5-6", "max_usd": 0.5, "rounds": 4}
+    project.check_limit(wanted, *project.review_rules(json.dumps(servo))[:2])
+    worst = 2 * (wanted["max_usd"] + wanted["escalate"]["max_usd"]) + 4 * 2 * servo["review"]["max_usd"]
+    assert f"a slice costs at most ${worst:.0f}" in (SKILL / "SKILL.md").read_text()
     assert "hopper/**" in servo["workers"] and servo["owners"]
 
 

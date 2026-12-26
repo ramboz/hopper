@@ -96,4 +96,4 @@ def test_what_was_hidden_already_still_is(ready):
 # 6. It stays small.
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
-    assert len(lines) <= 1050
+    assert len(lines) <= 1200

@@ -36,6 +36,6 @@ status: done
 - **What is printed** has no control characters and nothing that hides or turns text.
 - **After a merge** the branch is deleted if it is still where it was. If hopper is killed between the two, or a person merges, the branch stays, and does no harm.
 - **`status`** shows a merged slice only with `--json`. A slice that was given up and is free again isn't shown, but its costs are in the sum of the next try.
-- **Size (9):** 900 at first, then 950. See the spec.
+- **Size (9):** 900 at first, then 950 and 1050. Since spec 006 it is 1200. See the spec.
 - **Two computers** that claim the same slice at the same commit: the log is what tells them apart. If hopper is killed as it pushes a claim, and another computer then
   claims that slice before main moves, both take it for theirs. The second push is refused, so nothing is lost but the cost of a try.

@@ -189,8 +189,8 @@ def main():
         if tell(wanted.is_file() and rules.is_file(), f"{branch} has servo.json and hopper.json"):
             wanted = project.settings(wanted.read_text())
             tell('"hopper/' in rules.read_text(), "servo.json names `hopper/**` in `workers`")
-            cap, owners = project.review_rules(rules.read_text())
-            project.check_limit(wanted, cap)
+            cap, rounds, owners = project.review_rules(rules.read_text())
+            project.check_limit(wanted, cap, rounds)
             if cap and not owners or any(x == "your-login" or not re.fullmatch(r"[a-z\d][\w-]*", x) for x in owners):
                 raise Stop("`owners` in servo.json has to name a GitHub login, or `servo review` refuses to work")
             plan(copy, name, test)

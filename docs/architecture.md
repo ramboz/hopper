@@ -14,7 +14,7 @@ has the picture of all four. What has been tried for real is in
 | 4 | Build, commit and set the slice to `done`. Or stop, and add a proposed decision that says why | worker |
 | 5 | Take the commits over. Refuse secrets, changes to the owner's files, and changes to `.claude/`, `.mcp.json`, `.github/`, `servo.json` or `hopper.json`. Then push, and open a draft pull request | hopper |
 | 6 | Run the check `servo` on GitHub. When it passes, hopper calls `servo review`, which sets `servo-review` | servo |
-| 7 | If either fails, start a second worker with the reasons. If that fails too, label the pull request `stuck` and go on | hopper |
+| 7 | If either fails, start a second worker with the reasons. If that fails too and `hopper.json` has `escalate`, that stronger model gets two more tries. After the last one, label the pull request `stuck` and go on | hopper |
 | 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green | owner |
 
 [Spec 004](specs/004-unattended-run/spec.md) has the exact rules: what counts as the next slice, what is refused, and what happens when hopper is killed halfway.
@@ -49,7 +49,7 @@ holds, the merged work of earlier workers included, so whatever it runs belongs 
 
 | File | Where | What |
 |---|---|---|
-| `hopper.json` | the project's root, read from main | model, cap per try, limit per day, minutes, hosts, set-up command, merge |
+| `hopper.json` | the project's root, read from main | model, cap per try, a stronger model for later tries, limit per day, minutes, hosts, set-up command, merge |
 | `servo.json` | the project's root, read from main | servo's rules, the owner's files among them |
 | slices and decisions | as jig writes them | what is ready and what has been decided |
 | hopper's log | the project's shared `.git` folder | one line per event, with its cost. Never committed. gauge reads it |
@@ -69,7 +69,7 @@ holds, the merged work of earlier workers included, so whatever it runs belongs 
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1050 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1200 lines, without empty ones.
 
 v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).

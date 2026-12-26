@@ -46,12 +46,13 @@ A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until th
 - prove.py plans a second slice whose test is no code at all. A check that looks into `acceptance/` fails on it, as it would on the first of two real slices, where both tries
   would be paid for nothing. It also refuses the limits and owners that `hopper run` would refuse.
 - For setuptools, the skill names packages with `packages.find`, as `packages = ["app"]` leaves subpackages out of the wheel, which an editable install hides.
-- The skill `setup` names `claude-opus-5-6` as the worker's model, with `max_usd` 3. In the demo, `claude-sonnet-5-6` left two of six slices stuck, and Opus got both merged.
+- The skill `setup` named `claude-opus-5-6` as the worker's model, with `max_usd` 3. In the demo, `claude-sonnet-5-6` left two of six slices stuck, and Opus got both merged. Since
+  006-01 it names Sonnet with 1.5 and Opus in `escalate`.
 
 ## Words used here
 
 - **main:** the default branch of the remote, whatever its name.
-- **Try:** one worker on one slice. A slice gets at most two.
+- **Try:** one worker on one slice. A slice gets two, or four with `escalate` in `hopper.json` ([006-01](../006-fewer-stops/slice-01-escalate.md)).
 - **Take over:** fetch the worker's commits out of its clone.
 
 ## Slices
@@ -68,7 +69,8 @@ A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until th
 At most 1050 lines of Python in `hopper/`, without empty lines, held by a test. The plan said 700. Slices 01 and 02 need 717 with the walls (188), which
 were not foreseen at that size, and nothing in them is unasked for. The coordinator raised it to 900 on 2026-12-25, and to 950 after the
 last review: asking for the check again before the merge, naming what a run kept back, and pull requests that were closed or get no job. It reports both. 1050 is
-from the same day: with 950 and no line to spare, a worker joined unrelated lines to make room for its change. The modules that served
+from the same day: with 950 and no line to spare, a worker joined unrelated lines to make room for its change.
+Spec 006 raised it to 1200. The modules that served
 servo v1 (`run`, `publish`, `versions`, `claims`, `release`, `next`, `claim`) are gone, with their tests and commands.
 
 ## Not in scope

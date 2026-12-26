@@ -7,7 +7,8 @@ description: Have the approved slices of this project built with nobody present,
 
 hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
 Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo`, and then has servo review it. If one of
-them fails, a second worker gets the reasons. It merges only if `hopper.json` on main says so, and never changes the user's checkout.
+them fails, a second worker gets the reasons, and then a stronger model gets two tries if `hopper.json` names one in `escalate`. It merges only if
+`hopper.json` on main says so, and never changes the user's checkout.
 
 ```sh
 {{HOPPER}} run    # one slice
@@ -18,7 +19,7 @@ stopped or stuck and why, what is next, and what was spent today.
 
 {{CLI_NOTE}}
 
-- **It costs money.** Each try may cost up to `max_usd`, a slice has at most two, each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
+- **It costs money.** Each try may cost up to `max_usd`, a slice has two, and two more with the model and `max_usd` of `escalate` if that is set. Each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
   user asks for it, or a schedule that they set up does.
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
   them unless the user asks. In Claude Code, the skill `setup` does it with them.
