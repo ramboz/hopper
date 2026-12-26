@@ -33,7 +33,8 @@ status: done
 ## Notes
 
 - **The title (7)** was `feat: <slice's title>` at first, which the usual checks for conventional titles refuse. The scope is the name of the spec's folder without its number.
-  "Fix" isn't said twice, and the first letter becomes small, but not in `JSON`, `S3` or `GitHub`.
+  "Fix" isn't said twice, and the first letter becomes small, but not in `JSON`, `S3` or `GitHub`. A prefix that the slice's title has already, such as `feat:` or
+  `Fix!:`, goes. GitHub refuses more than 256 characters, so a long title is cut at a word, before the id.
 - **Stopping the worker (3).** Claude Code starts commands in process groups of their own. hopper follows the family tree while the worker runs, and at the
   end also stops what works in the clone. A program that cuts all ties within a moment *and* moves to another folder isn't found. It stays in the sandbox.
 - **Taking over (4).** git never runs in the clone. Only plain files with objects, and the slice's branch, are copied into a new repository, none through a link.

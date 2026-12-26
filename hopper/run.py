@@ -19,6 +19,8 @@ from hopper.project import CLAIMS, GitHub, Project, last_line, run
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
 OVER = {"ready": "waiting for the owner", "stopped": "stopped at a decision", "stuck": "stuck", "merged": "merged", "closed": "closed"}
 TROUBLE = {"dirty": "it conflicts with main", "behind": "it is behind main"}
+PREFIX = re.compile(r"(feat|fix|perf|docs|chore|refactor|test|build|ci|style|revert)(\([^)]*\))?!?\s*:(?!:)\s*(?=\S)", re.I)
+LONGEST_TITLE = 256  # GitHub refuses a longer one
 AGAIN = "start it again on GitHub, then `hopper run`"
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 
@@ -241,15 +243,20 @@ class Hopper:
 
     def title(self, piece, stopped=False):
         """As the usual checks for conventional titles want it. The `fix` in front has servo ask for the proof of a bug fix."""
-        if stopped:
-            return f"stopped at a decision: {piece.title} ({piece.id})"
-        kind = "fix" if re.match(r"fix\b", piece.title, re.I) else "feat"
-        scope = re.sub(r"^\d+-", "", Path(piece.path).parent.name)
-        subject = re.sub(r"^fix(\s*:\s*|\s+)(?=\S)", "", piece.title, flags=re.I)
-        word = re.match(r"\w*", subject)[0]
-        if len(word) == 1 or word[1:].islower():  # not JSON, S3 or GitHub
-            subject = subject[0].lower() + subject[1:]
-        return f"{kind}({scope}): {subject} ({piece.id})"
+        begin, subject, end = "stopped at a decision: ", piece.title, f" ({piece.id})"
+        if not stopped:
+            kind = "fix" if re.match(r"fix\b", subject, re.I) else "feat"
+            begin = f"{kind}({re.sub(r'^[0-9]+-', '', Path(piece.path).parent.name)[:100]}): "
+            subject = PREFIX.sub("", subject, 1) if PREFIX.match(subject) else subject
+            subject = re.sub(r"^fix\s+(?=[^\s:])", "", subject, flags=re.I) if kind == "fix" else subject
+            word = re.match(r"\w*", subject)[0]
+            if len(word) == 1 or word[1:].islower():  # not JSON, S3 or GitHub
+                subject = subject[0].lower() + subject[1:]
+        room = LONGEST_TITLE - len(begin + end)
+        if len(subject) > room:
+            cut = subject[:room - 1]
+            subject = (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
+        return begin + subject + end
 
     def publish(self, piece, state):
         wrong, stopped = self.look(piece, state.base, state.heads[-1])
