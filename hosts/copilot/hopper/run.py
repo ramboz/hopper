@@ -97,6 +97,7 @@ class Hopper:
         project, seen, ended = self.project, set(), ""
         try:
             project.read()
+            self.sweep()
             self.prepare()
             while piece := next((s for s in self.left() + project.choose()[0] if s.id not in seen), None):
                 seen.add(piece.id)
@@ -118,6 +119,21 @@ class Hopper:
                 say(f"{piece.id}: not started. {ended}")
             if not ended:
                 say("that is all" if seen else "nothing to start")
+
+    def sweep(self):
+        """The branch of a merged slice goes, if it is still where hopper left it."""
+        for slice_id in sorted(self.project.done & self.project.claims.keys()):
+            try:
+                with locked(self.project.home / f"{slice_id}.lock", wait=False) as free:
+                    state = free and self.mine(slice_id)
+                    if state and state.pull and self.github.pull(state.pull)[0] == "merged":
+                        if state.step != "merged":  # first: without the branch, only this line says it
+                            self.log.add("merged", slice_id, state.tries)
+                        lease = f"--force-with-lease={CLAIMS}{slice_id}:{self.project.claims[slice_id]}"  # nobody's push is lost
+                        flag, said = self.project.push("", slice_id, lease)
+                        say(f"{slice_id}: merged, and its branch hopper/{slice_id} " + (f"stays: {said}" if flag == "!" else "is deleted"))
+            except Exception as e:  # the run goes on, and the next one tries again
+                say(f"{slice_id}: the branch hopper/{slice_id} stays for now: {e}")
 
     def left(self):
         return [s for s in self.project.slices if s.status == "ready" and (state := self.mine(s.id)) and state.step not in OVER]

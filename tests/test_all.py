@@ -405,3 +405,30 @@ def test_not_set_up(ready):
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
     assert len(lines) <= 950
+
+
+# Slice 005-02: the branch of a merged slice goes.
+def merged_by_a_person(world):
+    world.run()
+    git("update-ref", "refs/heads/main", "hopper/001-01", cwd=world.bare)  # as GitHub would, with a commit on top of main
+    data = world.github
+    data["pulls"][0].update(state="closed", merged=True)
+    (world.bin / "github.json").write_text(json.dumps(data))
+
+
+def test_the_branch_of_a_merged_slice_goes_once(ready):
+    merged_by_a_person(ready)
+    ready.run("status")
+    assert ready.claims == ["hopper/001-01"]
+    assert "001-01: merged, and its branch hopper/001-01 is deleted" in ready.run()
+    assert not ready.claims and "hopper/001-01" not in ready.run()
+    assert len(ready.events("merged")) == 1
+
+
+def test_a_refused_deletion_is_said_and_tried_again(ready):
+    merged_by_a_person(ready)
+    git("config", "receive.denyDeletes", "true", cwd=ready.bare)
+    assert "001-01: merged, and its branch hopper/001-01 stays: " in ready.run()
+    git("config", "receive.denyDeletes", "false", cwd=ready.bare)
+    ready.run()
+    assert not ready.claims and len(ready.events("merged")) == 1
