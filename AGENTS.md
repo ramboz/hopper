@@ -53,7 +53,7 @@ from your computer in a file. Tests that need something like a token put it toge
 
 ```bash
 python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest==8.4.2 pytest-xdist==3.8.0 ruff==0.15.17    # once; a worker of hopper has it
-.venv/bin/python -m pytest -q -n 3 tests                # 5 minutes, so allow 10; name a file for one part
+.venv/bin/pytest -q -n 3 tests                          # 5 minutes, so allow 10; name a file for one part
 .venv/bin/ruff check . --extend-exclude acceptance      # style
 python3 scripts/validate_manifests.py
 python3 scripts/build_host_packages.py --check          # after a change in hopper/ or skills/, run it without --check first
