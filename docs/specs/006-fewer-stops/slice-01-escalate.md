@@ -23,8 +23,8 @@ By [ADR-0005](../../decisions/adr-0005-a-stronger-model-after-two-tries.md). It 
 
 - **`"escalate": null`** counts as not set (1), as with `setup`.
 - **Fewer rounds than tries (5)** is also refused without `escalate`: `rounds: 1` with two tries. If `rounds` is no number at all, hopper leaves it to servo to say so.
-- **Reading main again (7).** Before each further try hopper reads main, looks at the limits as in 5, and takes all settings from there. Until now it kept those from the start of
-  the slice. So it also sees that somebody has pushed to the branch meanwhile. Then no further worker starts, and the slice is shown as changed by somebody.
+- **Reading main again (7).** Before each further try hopper reads main and takes all settings from there. Until now it kept those from the start of
+  the slice. The limits of 5 are looked at before every try, also the first one of a later slice in `run --all`. So it also sees that somebody has pushed to the branch meanwhile. Then no further worker starts, and the slice is shown as changed by somebody.
 - **The day's limit.** If a third try doesn't fit in the day, the run ends, as with a second one or a review before. A smaller slice that would still fit is not started instead.
 - **The prompt (4).** The fourth try hears the same as the third: all reasons, and that it may do it another way. The second one hears what it did before. All reasons
   together are cut at 6000 characters, so those of the oldest tries go first.

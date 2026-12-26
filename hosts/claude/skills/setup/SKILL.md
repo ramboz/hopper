@@ -170,7 +170,8 @@ the new `origin/MAIN` that only adds `servo-trial.txt`, and a pull request to `M
 ## 5. Branch rules, only after a clear yes
 
 Before you ask, show the commands, with the names filled in, and the file `ruleset.json`, and say what they do: **nobody can go around them, the user
-included.** No more pushes to main, only pull requests, and each merges only when `servo` and `servo-review` are green and it is up to date with main. This
+included.** No more pushes to main, only pull requests, and each merges only when `servo` and `servo-review` are green and it is up to date with main. hopper brings its own pull requests up to date, one in each run, and each costs
+another review. This
 also holds for pull requests that are open now, for release and dependency bots, and in a hurry. Without them servo is advice, which is fine to begin
 with. If there are rules already, show how the two add up.
 

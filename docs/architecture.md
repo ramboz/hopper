@@ -23,7 +23,8 @@ Each step ends with a line in the log, and the next step is found from there. So
 log doesn't know is another computer's, and is left alone.
 
 Before the review and right before the merge, hopper asks for the check `servo` again, as somebody may have started it once more. The review holds the lock of its slice, so
-if hopper is killed, no other hopper pays for a second one beside it. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
+if hopper is killed, no other hopper pays for a second one beside it. If GitHub says that the pull request is behind main, hopper merges main into it, in a repository without settings,
+so that no merge driver or hook runs, and goes back to step 6. The log then has a line `taken` with `base`, main's commit: what came from there isn't the worker's work. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
 
 ## The walls
 

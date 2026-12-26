@@ -168,6 +168,14 @@ def test_limits_that_came_since_are_looked_at_too(ready):
     assert len(ready.lines()) == 2 and not ready.events("stuck")
 
 
+def test_and_before_the_first_try_of_a_later_slice(ready):
+    ready.plan({"001-02": a_slice()})
+    change = later(ready, escalate=ESCALATE)
+    ready.act(f"build(); {change}")
+    out = ready.run("run", "--all", code=2)
+    assert "`rounds` of the review" in out and len(ready.lines()) == 1 and ready.claims == ["hopper/001-01"]
+
+
 @pytest.mark.parametrize("stuck", [False, True])
 def test_one_that_waits_gets_the_other_two_and_a_stuck_one_does_not(ready, stuck):
     ready.act(TWO)

@@ -29,10 +29,10 @@ def last_line(text):
     return (text.strip() or "no reason given").splitlines()[-1]
 
 
-def git(*args, repo=None, closed=False, check=True, **more):
+def git(*args, repo=None, closed=False, check=True, around=(), **more):
     """Run git without hooks: as the owner, or with `closed` without any setting of theirs."""
     env = {k: v for k, v in os.environ.items() if not (closed and k.startswith("GIT_"))}
-    env.update(CLOSED if closed else {"GIT_TERMINAL_PROMPT": "0"})
+    env.update(CLOSED if closed else {"GIT_TERMINAL_PROMPT": "0"}, **dict(around))
     done = run("git", *QUIET, *(["-c", "core.bare=true", f"--git-dir={repo}"] if repo else []), *args, env=env, **more)
     if check and done.returncode:
         raise Stop(f"git {args[0]}: {last_line(done.stderr)}")
@@ -158,14 +158,15 @@ class Project:
         if '"hopper/' not in servo:
             raise Stop(f"servo.json on {self.branch}: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
         self.review_cap, self.rounds, self.owners = review_rules(servo)
-        self.slices = [read_slice(path, text) for path, text in texts.items()]
+        found = (read_slice(path, text) for path, text in texts.items())
+        self.slices = sorted(found, key=lambda s: (*map(int, re.findall(r"\d+", s.id)), s.id))
         self.done = {s.id for s in self.slices if "done" in s.status.split()}
 
     def choose(self):
         """The slices that can be started, in order, and why each other ready one can't."""
         ids = Counter(s.id for s in self.slices)
         free, passed = [], {}
-        for s in sorted(self.slices, key=lambda s: (*map(int, re.findall(r"\d+", s.id)), s.id)):
+        for s in self.slices:
             why = ["two slices have this id"] * (ids[s.id] > 1) + ["no `tests:`"] * (not s.tests)
             why += [f"{self.branch} has no {t}" for t in s.tests if t not in self.files]
             why += [f"waits for {n}" if n in ids else f"needs {n}, which doesn't exist" for n in s.needs if n not in self.done]
@@ -175,6 +176,23 @@ class Project:
             elif s.status == "ready":
                 free.append(s)
         return free, passed
+
+    def merge(self, head, slice_id):
+        """A commit that merges main into `head`, or None if they conflict. An empty repository with the same objects makes it: with no settings
+        and no attributes there, no merge driver, filter or hook can run, neither the project's nor the owner's."""
+        empty, around = str(self.home / "empty.git"), {"GIT_OBJECT_DIRECTORY": f"{self.repo}/objects"}
+        with locked(self.home / "repo.lock"):
+            git("init", "-q", "--bare", "--template=", empty, closed=True)
+            done = git("-c", "core.attributesFile=/dev/null", "merge-tree", "--write-tree", "--no-messages", head, self.main,
+                       repo=empty, closed=True, check=False, around=around)
+            if done.returncode not in (0, 1):
+                raise Stop(f"git merge-tree: {last_line(done.stderr)}")
+            if done.returncode:
+                return None
+            commit = git("-c", "user.name=hopper", "-c", "user.email=hopper@hopper.invalid", "commit-tree", "-p", head, "-p", self.main,
+                         "-m", f"Merge {self.branch} into hopper/{slice_id}", done.stdout.strip(), repo=empty, closed=True, around=around).strip()
+            self.git("update-ref", f"refs/taken/hopper/{slice_id}", commit)
+        return commit
 
     def push(self, what, slice_id, *more):
         """Push to a slice's branch. Returns git's flag, `*` new, ` ` moved on, `-` gone, `=` as it was, `!` refused, and its words."""

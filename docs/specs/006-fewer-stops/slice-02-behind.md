@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 006-02: A pull request that is behind main is brought up to date
@@ -17,3 +17,21 @@ The branch rules take only what is up to date with main. So each merge puts the 
 6. Left alone are: a branch that somebody else has pushed to, a pull request that is a stopped or stuck slice's, and one that passed without a review, as an owner's `servo: accept` holds for one commit only.
 7. If hopper is killed at any point of this, the next run goes on, and nothing is merged twice or lost. A review that doesn't fit into the day's limit waits for the next day.
 8. `hopper status` shows a waiting pull request that is behind main as such, and what will happen next.
+
+## Notes
+
+- **When hopper asks (1).** Before the check, before the review, before the merge, and while there is no job yet. While a job runs, it lets it end and asks then. It takes
+  GitHub's word `behind`, and looks itself only whether main is in the branch already, as GitHub may be late to see a push.
+- **GitHub's word has limits.** It has one word for a pull request, and `draft` or `blocked` may hide that it is behind. Then hopper notices only when it is marked ready:
+  before the merge with `auto`, or at the next run if it waits for the owner. That costs a second review.
+- **How the log says it (5, 7).** As a line `taken` with `base`, the commit of main that was merged in, and `head`, the merge. It is written before the push, and the steps after it
+  are those of a try, so a killed run goes on as after one. From then on `base` counts as the main that the worker's work is compared with. There is no new kind of line, so gauge needs no change.
+- **The merge (4)** is made by `git merge-tree` in an empty repository, `empty.git` beside `repo.git`, that uses the same objects and has no settings and no attributes. So `merge=union` in
+  the project's `.gitattributes` doesn't count either, and such a file may conflict.
+- **`hopper run` without `--all` (2)** ends after the pull request that it brought up to date, as after any other work that was left. The next run starts new work.
+- **Of those that wait for the owner (2)**, one with a conflict is named and passed over. If one was brought up to date in an earlier run and still waits for its check or review,
+  none is touched. If GitHub doesn't know the state of one of them after a minute, none is touched either.
+- **`servo check --static` isn't asked before the push of a merge.** The worker's part was looked at when it was pushed, and the rest is main's. If a new rule on main refuses the two together, the job
+  on GitHub says so. That is a failed try, and the next worker starts from the merge, with main's changes.
+- **If the remote refuses the push**, that is no failed try, as no worker could do better. The slice waits. Title and text of the pull request stay as they are, also if the owner has changed them.
+- **A conflict (4)** is said again by each run until the owner has solved it. A pull request that isn't finished waits until then, without a review.

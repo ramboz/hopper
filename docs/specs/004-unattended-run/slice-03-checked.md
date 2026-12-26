@@ -35,7 +35,7 @@ status: done
   running, hopper waits as in 8. If it has failed, that is a failed try. GitHub's own `unstable` isn't enough, as `servo` may not be a required check.
 - **The squashed commit** has the pull request's title and one line by hopper, so nothing from a worker's commit messages gets to main, where it could close an issue.
 - **No job for a commit (8):** if GitHub says that the pull request conflicts with main or is behind it, hopper says so within a minute and goes on to the next slice. After a slice has waited
-  once, each later run asks once.
+  once, each later run asks once. Since [006-02](../006-fewer-stops/slice-02-behind.md) hopper brings one that is behind up to date.
 - **A job that ended in any way but success or failure (8)**, such as `cancelled` or `timed_out`, is no verdict and no failed try. Waiting is of no use, as GitHub doesn't start
   it again by itself. hopper stops waiting at once and says how it ended and what to do: start it again on GitHub, then `hopper run`, which waits for it as in 8.
 - **No clear answer from `servo check --static`** isn't the worker's fault. The work is kept, the slice waits, and the next run asks servo again.

@@ -22,6 +22,7 @@ OVER = {"ready": "waiting for the owner", "stopped": "stopped at a decision", "s
 TROUBLE = {"dirty": "it conflicts with main", "behind": "it is behind main"}
 PREFIX = re.compile(r"(feat|fix|perf|docs|chore|refactor|test|build|ci|style|revert)(\([^)]*\))?!?\s*:(?!:)\s*(?=\S)", re.I)
 LONGEST_TITLE = 256  # GitHub refuses a longer one
+FOREIGN = "somebody else has pushed to its branch"
 AGAIN = "start it again on GitHub, then `hopper run`"
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 
@@ -106,6 +107,7 @@ class Hopper:
             project.read()
             self.sweep()
             self.prepare()
+            self.refresh()
             while piece := next((s for s in self.left() + project.choose()[0] if s.id not in seen), None):
                 seen.add(piece.id)
                 with locked(project.home / f"{piece.id}.lock", wait=False) as free:
@@ -142,8 +144,71 @@ class Hopper:
             except Exception as e:  # the run goes on, and the next one tries again
                 say(f"{slice_id}: the branch hopper/{slice_id} stays for now: {e}")
 
+    def refresh(self):
+        """Merge main into the first pull request that waits for the owner and is behind. `drive` pushes it, and has it checked and reviewed.
+        One in a run is enough: each merge puts the others behind again, and each review costs money."""
+        held = self.held()
+        for n in range(5):  # GitHub may need a moment to know
+            sleep(PAUSE * bool(n))
+            seen = self.asked({x: state for x, state in held.items() if state.step == "ready"})
+            if (None, "unknown") not in seen.values():
+                break
+        for slice_id in self.due(held, seen):
+            with locked(self.project.home / f"{slice_id}.lock", wait=False) as free:
+                state = free and self.mine(slice_id)
+                try:
+                    if state and state.step == "ready":
+                        self.update(slice_id, state)
+                    break
+                except Stop as e:  # a conflict, say: then the next one
+                    self.log.add("waits", slice_id, reason=str(e))
+                    say(f"{slice_id}: {e}")
+
+    def asked(self, states):
+        """What GitHub says of their pull requests. If it gives no answer, that one is left out."""
+        found = {}
+        for slice_id, state in states.items():
+            if state and state.pull and slice_id in self.project.claims:
+                with suppress(Stop):
+                    found[slice_id] = self.github.pull(state.pull)
+        return found
+
+    def due(self, held, seen):
+        """The slices whose pull requests wait for the owner and are behind main. None of them, if one can be merged or is being brought up to date."""
+        behind = []
+        for slice_id, state in held.items():
+            how, trouble = seen.get(slice_id, (None, None))
+            if state.step == "ready" and not how:
+                if trouble not in TROUBLE:
+                    return []
+                behind += [slice_id] * (trouble == "behind" and not state.reason)  # with a reason, it has passed without a review
+            elif state.step not in OVER and state.taken and state.taken["base"]:
+                return []
+        return behind
+
+    def update(self, slice_id, state):
+        """GitHub says that it is behind: merge main into it, for `publish` to push. False if that is done, and GitHub is late to see it."""
+        if state.reason:  # it has passed without a review: an owner's word for one commit only
+            return False
+        project, head = self.project, state.heads[-1]
+        project.read()
+        if project.claims.get(slice_id) != head:
+            raise Stop(FOREIGN)
+        if project.git("merge-base", "--is-ancestor", project.main, head, check=False).returncode == 0:
+            return False
+        merged = project.merge(head, slice_id)
+        if not merged:
+            raise Stop(TROUBLE["dirty"])
+        self.log.add("taken", slice_id, state.tries, state.taken["cost"], head=merged, base=project.main)
+        return True
+
+    def held(self, events=None):
+        """The claims of this computer whose slices are `ready` on main, in order."""
+        return {s.id: state for s in self.project.slices if s.status == "ready" and (state := self.mine(s.id, events))}
+
     def left(self):
-        return [s for s in self.project.slices if s.status == "ready" and (state := self.mine(s.id)) and state.step not in OVER]
+        held = self.held()
+        return [s for s in self.project.slices if s.id in held and held[s.id].step not in OVER]
 
     def claim(self, piece):
         """Only in the log. `attempt` makes the branch when a worker could start, so nothing has to be taken back."""
@@ -159,9 +224,12 @@ class Hopper:
                  "checked": self.review, "reviewed": self.finish}
         try:
             while (state := self.log.state(piece.id)) and state.step in steps:
-                if state.pull and state.step != "start" and (how := self.github.pull(state.pull)[0]):
+                how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
+                if how:
                     self.done(how, piece, state.tries, f"its pull request was {how}")
                     break
+                if trouble == "behind" and state.step in ("pr", "checked", "reviewed") and self.update(piece.id, state):
+                    continue
                 again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
                 steps["pr" if again else state.step](piece, state)
             return bool(state)
@@ -184,10 +252,10 @@ class Hopper:
         project, number = self.project, state.tries + 1
         if state.tries:  # the last one took a while, and main says what this one may be
             project.read()
-            check_limit(project.settings, project.review_cap, project.rounds, project.branch)
+        check_limit(project.settings, project.review_cap, project.rounds, project.branch)
         wanted, start = project.settings, project.claims.get(piece.id, state.base)
         if state.tries and start not in state.heads:
-            raise Stop("somebody else has pushed to its branch")
+            raise Stop(FOREIGN)
         if state.tries >= len(tries(wanted)):
             return self.stuck(piece, state)
         model, cap = (tries(wanted)[state.tries][k] for k in ("model", "max_usd"))
@@ -273,26 +341,29 @@ class Hopper:
         return begin + subject + end
 
     def publish(self, piece, state):
-        wrong, stopped = self.look(piece, state.base, state.heads[-1])
+        branch, cost, update = f"hopper/{piece.id}", state.taken["cost"], state.taken["base"]
+        # Both sides of a merge are on GitHub already. servo judges the two together there, and the next worker starts from it.
+        wrong, stopped = ("", False) if update else self.look(piece, state.base, state.heads[-1])
         if wrong:
             return self.failed(piece, state.tries, wrong)
-        branch, cost = f"hopper/{piece.id}", state.taken["cost"]
         title = self.title(piece, stopped)
         model = f" with {state.models[-1]}" if state.models[-1] else ""
         body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}{model}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
                 + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
                 + "Built by hopper with nobody present. No person has looked at it yet.")
         pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
-        if pull:  # edited before the push, as an edit starts the job `servo` again
+        if pull and not update:  # edited before the push, as an edit starts the job `servo` again
             self.github.api("PATCH", f"/pulls/{pull['number']}", title=title, body=body)
         flag, words = self.project.push(state.heads[-1], piece.id)
+        if flag == "!" and update:  # no worker could do better
+            raise Stop(f"the remote refused the push of {self.project.branch}, merged into it: {words}")
         if flag == "!":
             return self.failed(piece, state.tries, f"the remote refused the push: {words}")
         if not pull:
             pull = self.github.api("POST", "/pulls", title=title, body=body, head=branch, base=self.project.branch, draft=True)
         if stopped:
             self.github.api("POST", f"/issues/{pull['number']}/labels", labels=["decision"])
-        words = f"try {state.tries} is {pull['html_url']}"
+        words = f"{self.project.branch} is merged into it" if update else f"try {state.tries} is {pull['html_url']}"
         self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
 
     def check(self, piece, state):
@@ -302,8 +373,10 @@ class Hopper:
             with suppress(Stop):  # GitHub may be back in a moment
                 job, ended = self.github.check(state.heads[-1])
                 trouble = None if job else self.github.pull(state.pull)[1]
-                if ended or trouble == "dirty" or (trouble == "behind" and n > 1):  # a job may take a moment to show up
-                    break
+            if ended or trouble == "dirty":
+                break
+            if trouble == "behind" and self.update(piece.id, state):
+                return
         if not ended:
             why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
             raise Stop(f"the job `servo` hasn't ended, or there is none: {why}")
@@ -348,6 +421,8 @@ class Hopper:
                 if state.reason or self.project.settings["merge"] == "owner":
                     return self.log.add("ready", piece.id, state.tries, reason=state.reason)
                 seen = self.github.pull(state.pull)[1]
+                if seen == "behind" and self.update(piece.id, state):
+                    return None
                 why = TROUBLE.get(seen, f"it says `{seen}`")
                 if seen in ("clean", "has_hooks", "unstable"):  # asked first, as GitHub lets some admins merge what is blocked
                     if self.github.check(state.heads[-1])[1] != "success":
@@ -378,13 +453,15 @@ class Hopper:
         if self.log.unreadable:
             print(f"{self.log.unreadable} lines of the log can't be read, so a cost may be missing", file=sys.stderr)
         passed, ready = project.choose()[1], {s.id for s in project.slices if s.status == "ready"}
-        for slice_id in sorted({*project.claims, *passed, *(e["slice"] for e in events if e["slice"])}):
-            state, tip, how = self.log.state(slice_id, events), project.claims.get(slice_id), None
+        states = {x: self.log.state(x, events) for x in sorted({*project.claims, *passed, *(e["slice"] for e in events if e["slice"])})}
+        asked = self.asked(states)  # without an answer it is as the log says
+        due = self.due(self.held(events), asked)
+        for slice_id, state in states.items():
+            tip, (how, trouble) = project.claims.get(slice_id), asked.get(slice_id, (None, None))
             costs = [(e["counts"], e["cost"]) for e in self.log.runs(events) if e["slice"] == slice_id]
             why, then = state and (state.waits or state.reason), f"to have it tried again, delete the branch hopper/{slice_id}"
-            if tip and state and state.pull:
-                with suppress(Stop):  # then it is as the log says
-                    how = self.github.pull(state.pull)[0]
+            if trouble in TROUBLE and not how and state.step not in ("stopped", "stuck") and TROUBLE[trouble] not in (why or ""):
+                why = f"{why}; {TROUBLE[trouble]}" if why else TROUBLE[trouble]
             if state and ("merged" in (state.step, how) or slice_id in project.done):
                 what, why, then = "merged", None, None
             elif not tip or slice_id in project.done:
@@ -393,18 +470,32 @@ class Hopper:
             elif not state or tip not in state.heads:
                 what, then = "changed by somebody" if state else "claimed by another computer", f"hopper leaves it alone; {then}"
             elif how or state.step in OVER:
-                what, then = OVER[how or state.step], "merge it; " * (not how and state.step == "ready") + then
+                what = OVER[how or state.step]
+                if not how and state.step == "ready":
+                    then = f"{self.advice(state, trouble, slice_id in due[:1])}; {then}"
             elif slice_id not in ready:
                 what, then = "not finished", f"hopper goes on when it is `ready` on {project.branch} again; {then}"
             else:
                 with locked(project.home / f"{slice_id}.lock", wait=False) as free:
-                    what, then = ("not finished", "the next `hopper run` goes on") if free else ("being built or reviewed", None)
+                    first = "brings it up to date, and " * (trouble == "behind" and not state.reason)
+                    what, then = ("not finished", f"the next `hopper run` {first}goes on") if free else ("being built or reviewed", None)
                     then = f"{then} when that is done" if then and AGAIN in (why or "") else then
             row = {"slice": slice_id, "state": what, "reason": why, "next": then, "tries": state.tries if state else 0,
                    "pr": state and state.pr, "cost_usd": round(sum(x for x, _ in costs), 4),
                    "cost_known": None not in {x for _, x in costs}}
             rows += [row] if what != "not started" or why else []
         return rows
+
+    def advice(self, state, trouble, first):
+        """What comes next for a pull request that waits for the owner."""
+        if TROUBLE["dirty"] in (TROUBLE.get(trouble), state.waits):
+            return "solve the conflict"
+        if trouble != "behind":
+            return "merge it"
+        if state.reason:
+            return "bring it up to date yourself, as it has passed without a review"
+        return "the next `hopper run` brings it up to date, and has it checked and reviewed again" if first else (
+            "hopper brings it up to date when no other one waits that can be merged")
 
     def status(self, as_json):
         self.project.read()
