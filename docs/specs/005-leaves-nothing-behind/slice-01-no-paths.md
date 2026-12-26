@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_005_01.py
 ---
 
@@ -44,3 +44,9 @@ When a slice is stuck, hopper writes the reasons of the last try in a comment on
    - Without quotes and spaces, a path ends where it ends today: at white space, a quote, `` ` `` or `)`.
    - `@` becomes `(at)`, and `` ` `` becomes `'`.
 6. `hopper/` still has at most 950 lines of Python without empty ones. Code may be shortened for that, as the spec says under "Room". No test is weakened.
+
+## Notes
+
+- Chosen where the slice is silent: an option right after a written-out line end or tab (`\n-L/srv/x`) counts as an option, so its path is hidden.
+- "Right after a quote" is read strictly. In `'-I/opt/my dir/x'` the quote stands before the option, so the rules for a path without quotes count.
+- `hopper/` is at 950 lines again, so 005-02 has to make its own room.

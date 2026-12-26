@@ -45,8 +45,12 @@ def servo(*args):
 
 def public(text):
     """Reasons as others may see them: no path of this computer, nobody called, and no way out of the code block."""
-    outside = r"(/Users|/private/(tmp|var)|(?<![\w.])(-\w)?/(home|root|srv|mnt|tmp|var|opt|private|Volumes))/[^\s'\"`)]*"
-    return re.sub(outside, "(a path)", text).replace("@", "(at)").replace("`", "'")
+    url = r"""(https?://(?:(?!/(?:Users|private/(?:tmp|var))/)[^\s'"`)?#])*)"""  # it stays, up to where a path is hidden even in a URL
+    before = r"(?:((?:(?<![\w./-])|(?<=\\[nt]))--?[a-zA-Z][a-zA-Z\d-]*)|(?<=\\[nt])|(?<![\w.])|(?=/(?:Users|private/(?:tmp|var))/))"
+    top = r"(?:/(?:Users|home|root|srv|mnt|tmp|var|opt|private|Volumes|usr/local)|(?<!/)~(?:[a-zA-Z][\w.-]*)?)(?=/)"
+    part = r"""(?:/(?:\\ |[^\s/.:,;'"`)])+ (?=[^\W_][\w.-]*/)|\\ |[^\s'"`)])"""  # a folder with a space in its name, or one more sign
+    path = rf"""{before}(?:(?<=(?P<quote>['"`]))|){top}(?:(?:(?!(?P=quote)).)*(?=(?P=quote))|{part}*)"""
+    return re.sub(f"{url}|{path}", lambda m: m[1] or f"{m[2] or ''}(a path)", text).replace("@", "(at)").replace("`", "'")
 
 
 def judge(project, head, *more):
@@ -226,8 +230,7 @@ class Hopper:
         wrong, stopped = self.look(piece, state.base, state.heads[-1])
         if wrong:
             return self.failed(piece, state.tries, wrong)
-        branch, cost = f"hopper/{piece.id}", state.taken["cost"]
-        title = self.title(piece, stopped)
+        branch, cost, title = f"hopper/{piece.id}", state.taken["cost"], self.title(piece, stopped)
         body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
                 + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
                 + "Built by hopper with nobody present. No person has looked at it yet.")
@@ -272,8 +275,7 @@ class Hopper:
             code, out, err = worker.supervise(servo("review", str(state.pull), "--json"), self.project.repo, None, 65)
             answer = json.loads(out)
             cost = answer["cost_usd"] if is_amount(answer["cost_usd"]) else None
-            verdict, why = (code, answer["verdict"], answer["commit"] == state.heads[-1]), answer["why"]
-            reviewed = answer["round"] > 0
+            verdict, why, reviewed = (code, answer["verdict"], answer["commit"] == state.heads[-1]), answer["why"], answer["round"] > 0
             blockers = "\n".join(["The review found:", *answer["blockers"]])
         except (ValueError, KeyError, TypeError):
             verdict, why = None, f"no clear answer from `servo review`: {last_line(err)}"
@@ -313,9 +315,9 @@ class Hopper:
 
     def stuck(self, piece, state):
         if state.pull:
-            text = f"hopper: the second try has failed too, and there is no third.\n\n```\n{public(state.reason)}\n```"
             self.github.api("POST", f"/issues/{state.pull}/labels", labels=["stuck"])
-            self.github.api("POST", f"/issues/{state.pull}/comments", body=text)
+            self.github.api("POST", f"/issues/{state.pull}/comments",
+                            body=f"hopper: the second try has failed too, and there is no third.\n\n```\n{public(state.reason)}\n```")
         self.log.add("stuck", piece.id, state.tries, reason=state.reason)
 
     def rows(self):
@@ -353,8 +355,7 @@ class Hopper:
 
     def status(self, as_json):
         self.project.read()
-        rows, free = self.rows(), self.project.choose()[0]
-        used, limit = round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
+        rows, free, used, limit = self.rows(), self.project.choose()[0], round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
         if as_json:
             return print(json.dumps({"slices": rows, "next": free[0].id if free else None, "used_today_usd": used, "max_usd_per_day": limit,
                                      "unreadable_lines": self.log.unreadable}, indent=2))
