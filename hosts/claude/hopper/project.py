@@ -72,15 +72,15 @@ RULES = {
 }
 
 
-def settings(text):
+def settings(text, branch="main"):
     try:
         found = {**DEFAULTS, **json.loads(text)}
     except (ValueError, TypeError, RecursionError):
-        raise Stop("hopper.json on main is not a JSON object") from None
+        raise Stop(f"hopper.json on {branch} is not a JSON object") from None
     wrong = [f"`{k}` is not a setting" for k in found if k not in RULES]
     wrong += [f"`{k}` has to be {what}" for k, (good, what) in RULES.items() if not good(found.get(k))]
     if wrong:
-        raise Stop(f"hopper.json on main: {', '.join(wrong)}")
+        raise Stop(f"hopper.json on {branch}: {', '.join(wrong)}")
     return found
 
 
@@ -121,10 +121,10 @@ class Project:
             texts[path], data = data[:size].decode("utf-8-sig", "replace"), data[size + 1:]
         if missing := {"hopper.json", "servo.json"} - texts.keys():
             raise Stop(f"not set up: there is no {' and no '.join(sorted(missing))} on {self.branch}")
-        self.settings = settings(texts.pop("hopper.json"))
+        self.settings = settings(texts.pop("hopper.json"), self.branch)
         servo = texts.pop("servo.json")
         if '"hopper/' not in servo:
-            raise Stop("servo.json on main: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
+            raise Stop(f"servo.json on {self.branch}: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
         self.review_cap, self.owners = 0, []
         with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it
             self.review_cap = 2 * json.loads(servo)["review"]["max_usd"]  # it asks a second time if it gets no verdict
