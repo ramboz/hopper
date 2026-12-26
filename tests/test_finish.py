@@ -1,6 +1,7 @@
 """Slice 004-03: the check, the review and the second try."""
 
 import json
+import os
 
 import pytest
 from conftest import HOPPER, REVIEW, SERVO, a_slice, git
@@ -55,7 +56,7 @@ if "check-runs" in path:
     ready.servo("if 'review' in given: (here / 'reviewed').touch()")
     ready.run()
     asked = [c[1] for c in ready.github["calls"] if "check-runs" in c[1]]
-    assert len(asked) == 3 and all(f"/commits/{ready.tip('hopper/001-01')}/" in path for path in asked)
+    assert len(asked) == 5 and all(f"/commits/{ready.tip('hopper/001-01')}/" in path for path in asked)
     assert [c["review"] for c in reviews(ready)] == [1] and len(ready.lines()) == 1
     assert [(e["cost"], e["try"]) for e in ready.events("end")] == [(0.25, 1), (0.1, 1)]
 
@@ -131,6 +132,36 @@ def test_a_failed_review_gives_its_blockers_to_a_second_worker(ready):
     assert len(reviews(ready)) == 2 and len(ready.github["pulls"]) == 1 and ready.events("ready")
 
 
+CLOSE = "data['pulls'][0]['state'] = 'closed'"
+
+
+@pytest.mark.parametrize("change", [f"if 'check-runs' in path: {CLOSE}; answer['check_runs'][0].update(conclusion='failure')",
+                                    f"if 'check-runs' in path: {CLOSE}"])
+def test_a_closed_pull_request_ends_the_slice(ready, change):
+    ready.gh(change)
+    out = ready.run()
+    assert "001-01: closed" in out
+    ready.gh("")
+    ready.run()
+    assert len(ready.lines()) == 1 and not reviews(ready) and len(ready.events("closed")) == 1
+    status = ready.run("status")
+    assert "001-01: closed" in status and "delete the branch hopper/001-01" in status and "goes on" not in status
+
+
+def test_a_worker_that_is_left_over_is_stopped_though_the_pull_request_is_closed(ready):
+    ready.act(CALLS + "if calls == 1: build()\nelse: (here / 'pid').write_text(str(os.getpid())); os.kill(os.getppid(), 9); time.sleep(60)")
+    ready.gh(ONE_FAILS)
+    (ready.bin / "job.log").write_text(REFUSED)
+    ready.start("run").communicate(timeout=60)
+    data = ready.github
+    data["pulls"][0]["state"] = "closed"
+    (ready.bin / "github.json").write_text(json.dumps(data))
+    assert "001-01: closed" in ready.run()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((ready.bin / "pid").read_text()), 0)
+    assert len(ready.lines()) == 2
+
+
 def test_a_pull_request_that_the_owner_closed_is_not_replaced(ready):
     ready.act(TWO + '''
 if calls == 2:
@@ -143,6 +174,38 @@ if calls == 2:
     assert "closed" in ready.run()
     ready.run()
     assert len(ready.github["pulls"]) == 1 and len(ready.lines()) == 2
+
+
+def test_very_many_reasons_are_cut(ready):
+    ready.act(CALLS + """
+if calls == 1: build()
+else:
+    for n in range(2500): write(f"tools/.claude/a-long-name-for-a-file/{n}.md", "x")
+    commit()""")
+    ready.servo(REVIEW_FAILS % 1)
+    ready.gh("if method == 'POST' and parts[-1] == 'comments' and len(sent['body']) > 65536: refuse('Body is too long (HTTP 422)')")
+    assert "001-01: stuck" in ready.run()
+    comment, = ready.github["pulls"][0]["comments"]
+    assert "0.md" in comment and "(and more)" in comment and len(ready.events("failed")[1]["reason"]) < 7000
+
+
+def test_the_second_prompt_is_not_endless(ready):
+    ready.act(CALLS + """
+if calls == 1:
+    for n in range(2500): write(f"tools/.claude/a-long-name-for-a-file/{n}.md", "x")
+build()""")
+    ready.run()
+    assert len(ready.lines()[1]["prompt"]) < 8000 and "(and more)" in ready.lines()[1]["prompt"]
+
+
+@pytest.mark.parametrize("change", ["answer = 'Killed'; code = 137", "code = 2; answer.update(verdict='unknown', reasons=['no room on the disk'])"])
+def test_no_clear_answer_from_the_static_check_is_no_failed_try(ready, change):
+    ready.servo(f"if '--title' in given: {change}")
+    out = ready.run()
+    assert "no clear answer" in out and "001-01: not finished" in out and not ready.events("failed")
+    ready.servo("")
+    ready.run()
+    assert ready.events("ready") and len(ready.lines()) == 1
 
 
 # 3. Nothing was pushed yet.
@@ -178,6 +241,11 @@ def test_after_the_second_failure_the_owner_is_asked(ready):
     assert pull["labels"] == ["stuck"] and pull["state"] == "open" and len(ready.lines()) == 2
     comment, = pull["comments"]
     assert "code.py:1 wrong." in comment
+    assert "```" not in hopper.run.public("`````\nx")
+    assert "a -I(a path) b" in hopper.run.public("a -I/Users/bob/include b")
+    for path in ("/root/x", "-L/srv/lib", "/mnt/x", "-I/home/bob", "x/private/tmp/hopabc/clone/y", "file:///Users/bob/x", "/var/x"):
+        assert "(a path)" in hopper.run.public(path) and "bob" not in hopper.run.public(path)
+    assert hopper.run.public("src/home/a.py lib/var/x.py /usr/bin/env") == "src/home/a.py lib/var/x.py /usr/bin/env"
     for word in ("/Users", "/private", "@", "see (at)bob ```"):
         assert word not in comment
     assert "001-01: stuck" in out
@@ -213,7 +281,8 @@ def test_auto_merges_what_was_checked(ready):
     ready.servo("(here / 'was').write_text(answer.get('commit', ''))")
     out = ready.run()
     (method, _, sent), = merges(ready)
-    assert (method, sent) == ("PUT", {"sha": (ready.bin / "was").read_text(), "merge_method": "squash"})
+    assert (method, sent) == ("PUT", {"sha": (ready.bin / "was").read_text(), "merge_method": "squash", "commit_title": "feat: A discount (001-01) (#1)",
+                                      "commit_message": f"Slice 001-01, {ready.path('001-01')}. Built by hopper, checked and reviewed by servo."})
     assert git("show", "main:code.py", cwd=ready.bare) == "x = 1"
     assert not ready.claims and "001-01: merged" in out and ready.events("merged")
     assert "001-01" not in ready.run("status")
@@ -233,6 +302,67 @@ def test_a_refused_merge_stays_open_and_goes_on_later(ready, change):
     ready.gh("")
     ready.run()
     assert ready.events("merged") and len(ready.lines()) == 1 and len(reviews(ready)) == 1
+
+
+RED = "answer['check_runs'].append({**answer['check_runs'][0], 'id': 9, 'conclusion': %r})"
+
+
+def test_a_check_that_failed_later_is_never_merged(ready):
+    ready.setting(merge="auto")
+    ready.gh("if merge: refuse('HTTP 502')")
+    ready.run()
+    assert ready.events("reviewed") and ready.events("waits")
+    before = ready.tip()
+    ready.act("subtype, code = 'error_during_execution', 1")  # the second try comes to nothing
+    ready.gh("if 'check-runs' in path: " + RED % "failure" + "\nif answer and 'mergeable_state' in answer: answer['mergeable_state'] = 'unstable'")
+    ready.run()
+    assert ready.tip() == before and not ready.events("merged") and ready.events("failed")
+
+
+def test_a_check_that_was_started_again_is_waited_for(ready):
+    ready.setting(merge="auto")
+    ready.servo("if 'review' in given: (here / 'edited').touch()")
+    ready.gh(f"""
+if (here / "edited").exists():
+    if "check-runs" in path and not (here / "done").exists(): {RED % None}
+    if "mergeable_state" in answer: answer["mergeable_state"] = "unstable"
+""")
+    out = ready.run()
+    assert "001-01: not finished" in out and not merges(ready) and not ready.events("merged")
+    (ready.bin / "done").touch()
+    ready.run()
+    assert ready.events("merged") and len(reviews(ready)) == 1 and len(ready.lines()) == 1
+
+
+def test_a_check_that_passes_again_needs_no_second_review(ready):
+    ready.setting(merge="auto")
+    ready.servo("if 'review' in given: (here / 'edited').write_text('')")
+    ready.gh(f"""
+if (here / "edited").exists() and "check-runs" in path:
+    asked = (here / "edited").read_text() + "x"
+    (here / "edited").write_text(asked)
+    if len(asked) < 3: {RED % None}
+""")
+    ready.run()
+    assert ready.events("merged") and len(reviews(ready)) == 1 and not ready.events("waits")
+
+
+def test_it_asks_for_the_check_right_before_the_merge(ready):
+    ready.setting(merge="auto")
+    ready.gh("if 'mergeable_state' in answer and not pull['draft']: (here / 'red').touch(); answer['mergeable_state'] = 'unstable'\n"
+             "if 'check-runs' in path and (here / 'red').exists(): " + RED % None)
+    ready.run()
+    assert not merges(ready)
+
+
+def test_a_check_that_fails_again_before_the_review_is_a_failed_try(ready):
+    ready.act(TWO)
+    ready.servo("if 'review' in given: code = 2; answer.update(verdict='unknown', why='usage limit', cost_usd=0)")
+    ready.run()
+    ready.servo("")
+    ready.gh("if 'check-runs' in path and len((here / 'calls.jsonl').read_text().splitlines()) == 1: " + RED % "failure")
+    ready.run()
+    assert len(ready.lines()) == 2 and ready.events("ready")
 
 
 def test_github_may_need_a_moment_to_see_the_status(ready):
@@ -257,6 +387,17 @@ def test_auto_merges_nothing_that_was_not_reviewed(ready):
     out = ready.run()
     assert "waiting for the owner" in out and "not reviewed" in ready.run("status")
     assert not merges(ready) and ready.claims and not ready.github["pulls"][0]["draft"]
+
+
+def test_nor_after_it_had_to_wait(ready):
+    ready.setting(merge="auto")
+    ready.servo("if 'review' in given: answer.update(round=0, why='accepted by bob: fine')")
+    ready.gh("if method == 'READY': refuse('HTTP 502')")
+    ready.run()
+    assert ready.events("waits")
+    ready.gh("")
+    assert "accepted by bob" in ready.run()
+    assert not merges(ready) and ready.events("ready") and ready.claims
 
 
 def test_who_may_not_review_hears_it_before_anything_is_spent(ready):
@@ -292,6 +433,30 @@ def test_a_job_that_does_not_end_is_neither_pass_nor_failure(ready, runs):
     assert ready.events("ready") and len(ready.lines()) == 1 and len(ready.github["pulls"]) == 1
 
 
+@pytest.mark.parametrize("trouble,words", [("dirty", "it conflicts with main"), ("behind", "it is behind main")])
+def test_a_pull_request_that_gets_no_job_does_not_hold_up_the_others(ready, trouble, words):
+    ready.plan({"001-02": a_slice()})
+    ready.gh(f"""
+if "check-runs" in path and git("rev-parse", "hopper/001-01") in path: answer["check_runs"] = []
+if "mergeable_state" in answer and pull["number"] == 1: answer["mergeable_state"] = {trouble!r}
+""")
+    def asked():
+        return sum("check-runs" in c[1] for c in ready.github["calls"])
+    out = ready.run("run", "--all")
+    assert f"001-01 waits: the job `servo` hasn't ended, or there is none: {words}" in out and "001-02: waiting for the owner" in out
+    before = asked()
+    ready.run()
+    assert asked() == before + 1 and len(ready.lines()) == 2
+
+
+def test_after_half_an_hour_a_later_run_asks_once(ready):
+    ready.gh("if 'check-runs' in path: answer['check_runs'] = []")
+    ready.run()
+    before = len(ready.github["calls"])
+    ready.run()
+    assert sum("check-runs" in c[1] for c in ready.github["calls"][before:]) == 1
+
+
 # 9. No verdict.
 @pytest.mark.parametrize("change", [
     "code = 2; answer.update(verdict='unknown', why='no Claude login')", "answer.update(verdict='fail')", "code = 1", "code = 2",
@@ -320,3 +485,11 @@ def test_without_a_review_in_servo_json_the_owner_still_gets_it(world):
     world.servo("if 'review' in given: answer.update(why='not reviewed: servo.json on main has no `review`', cost_usd=0, round=0)")
     assert "not reviewed" in world.run()
     assert world.events("ready")
+
+
+# What the walls keep in goes no further than that.
+def test_nothing_that_a_worker_says_steers_the_terminal(ready):
+    ready.act("subtype, code, say = 'error_during_execution', 1, 'x \\x1b]52;c;cm0=\\x07 \\x1b[2J \\x9b2J \\u202e y'")
+    for out in (ready.run(), ready.run("status")):
+        assert "001-01: stuck" in out and " y" in out
+        assert not set(out) & set("\x1b\x07\x9b\u202e")

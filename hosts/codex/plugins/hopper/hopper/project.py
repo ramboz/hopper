@@ -93,7 +93,7 @@ class Project:
             git("init", "-q", "--bare", "--template=", str(self.repo), closed=True)
             self.git("config", "include.path", f"{common}/config")  # the remote, and how the owner logs in there
             self.git("config", "uploadpack.allowAnySHA1InWant", "true")
-        self.read()
+        self.claims, self.slices, self.done = {}, [], set()
 
     def git(self, *args, **more):
         return git(*args, repo=self.repo, **more)
@@ -170,8 +170,6 @@ class GitHub:
         found = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
         self.owner, name = found.groups() if found else ("{owner}", "{repo}")  # gh fills these in, for an ssh alias say
         self.root = f"repos/{self.owner}/{name}"
-        if not (self.api("GET").get("permissions") or {}).get("push"):
-            raise Stop("the login of `gh` may not push to this repository")
 
     def gh(self, *args, **more):
         done = run(*shlex.split(os.environ.get("HOPPER_GH") or "gh"), *args, **more)
@@ -181,6 +179,12 @@ class GitHub:
 
     def api(self, method, path="", **data):
         return json.loads(self.gh("api", "-X", method, self.root + path, *(["--input", "-"] if data else []), given=json.dumps(data)))
+
+    def pull(self, number):
+        """How a pull request was closed, "merged" or "closed", or None. And what GitHub thinks of merging it."""
+        pull = self.api("GET", f"/pulls/{number}")
+        how = None if pull["state"] == "open" else "merged" if pull.get("merged") else "closed"
+        return how, "dirty" if pull.get("mergeable") is False else pull.get("mergeable_state")
 
     def check(self, commit):
         """The last run of the job `servo` for this commit, and how it ended: success, failure, or None for all else."""

@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 004-01: The next slice, and what it may cost

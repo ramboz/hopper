@@ -1,8 +1,9 @@
 """hopper's log in the shared .git folder: what happened, and what it cost. It is also how a killed hopper's work goes on.
 
 `what` is, in the order of a slice's way: `claim` (with `base`), or then `lost`; for each worker and review `start` (with `run`, `job`,
-`cap`, `until`, `place`) and `end`; `failed`, or `taken` (with `head`); `pr` or `stopped` (with `pr`, `pull`); `checked`; `reviewed`; and
-at last `ready`, `merged` or `stuck`. `waits` says why it didn't go on. What a line lacks is None.
+`cap`, `until`, `place`) and `end`; `taken` (with `head`), and `failed` if it can't go on; `pr` or `stopped` (with `pr`, `pull`); `checked`;
+`reviewed`; and at last `ready`, `merged`, `closed` or `stuck`. `waits` says why it didn't go on. `ended` has no slice: it says why a whole
+run did. What a line lacks is None.
 """
 
 import fcntl
@@ -32,6 +33,7 @@ class DayIsFull(NotStarted):
 def locked(path, wait=True):
     """Hold a file lock, or give False if another has it. The system frees it when the process ends, however it ends."""
     with open(path, "a") as file:
+        os.set_inheritable(file.fileno(), True)  # `servo review` holds it too, so nobody starts a second one if hopper is killed
         try:
             fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             free = True
@@ -49,7 +51,9 @@ def _event(line):
     event["at"] = datetime.fromisoformat(event["time"]).astimezone()
     event["counts"] = event["cap"] if event["cost"] is None else event["cost"]
     run = event["what"] in ("start", "end")
-    if not isinstance(event["slice"], str) or run and not (event["run"] and is_amount(event["counts"]) and is_amount(event["until"] or 0)):
+    if not isinstance(event["slice"], str) and event["what"] != "ended":
+        raise ValueError(line)
+    if run and not (event["run"] and is_amount(event["counts"]) and is_amount(event["until"] or 0)):
         raise ValueError(line)
     return event
 

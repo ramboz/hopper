@@ -120,7 +120,9 @@ def test_no_remote_is_no_crash(world):
 
 # 3 and 4. Which one is next, and why the others are not.
 def choose():
-    free, passed = Project().choose()
+    project = Project()
+    project.read()
+    free, passed = project.choose()
     return [s.id for s in free], passed
 
 
@@ -150,6 +152,7 @@ def test_run_says_why_and_ends(world):
 # 5. The claim.
 def test_a_claim_only_creates(world, inside):
     project = Project()
+    project.read()
     assert project.claim("001-01", project.main) is True
     assert world.tip("hopper/001-01") == world.tip()
     assert project.claim("001-01", project.main) is False

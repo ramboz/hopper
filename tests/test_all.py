@@ -3,11 +3,12 @@
 import json
 import re
 import signal
+import sys
 import time
 from pathlib import Path
 
 import pytest
-from conftest import ROOT, a_slice, git
+from conftest import REVIEW, ROOT, SERVO, a_slice, git
 
 FAILS = "slice_id = re.search(r'slice (\\d+-\\d+)', prompt)[1]\nif slice_id == '001-01': write('servo.json', '{}')\n"
 
@@ -55,6 +56,57 @@ def test_run_alone_goes_on_before_it_starts_another_and_waits_for_nobody(ready):
     assert len(ready.lines()) == 2 and [e["slice"] for e in ready.events("ready")] == ["001-02", "001-01"]
 
 
+def test_all_names_what_the_days_limit_kept_back(ready):
+    ready.setting(max_usd_per_day=2.5)
+    ready.plan({"001-02": a_slice(), "001-03": a_slice(title="Another"), "001-04": a_slice(needs="001-02")})
+    ready.act("build(); cost = 0.6")
+    why = "the day's limit: $0.70 of $2.50 is used, and the next run may cost $2.00"
+    for _ in range(2):
+        out = ready.run("run", "--all")
+        assert ends(out) == {"001-01": "waiting for the owner. tries: 1, $0.70. https://github.example/pull/1", "001-02": f"not started. {why}",
+                             "001-03": f"not started. {why}", "001-04": "not started. waits for 001-02"}
+    assert [(e["slice"], e["reason"]) for e in ready.events("ended")] == [(None, why)] * 2
+    assert json.loads(ready.run("status", "--json"))["unreadable_lines"] == 0
+
+
+def test_it_names_a_slice_that_was_begun_and_kept_back(ready):
+    ready.setting(max_usd_per_day=2.0)
+    ready.act("build(); cost = 1.5")
+    assert ends(ready.run("run", "--all"))["001-01"].endswith("the next run may cost $1.00")
+
+
+@pytest.mark.parametrize("trouble,reason", [("gh-broken", "gh auth login"), ("setup", "`setup`"), ("limit", "`max_usd_per_day` has to be at least"),
+                                            ("servo", "servo"), ("signal", "hopper was stopped")])
+def test_a_run_that_ends_early_says_why_and_logs_it(ready, trouble, reason):
+    ready.plan({"001-02": a_slice()})
+    if trouble == "gh-broken":
+        (ready.bin / "gh-broken").touch()
+    elif trouble == "servo":
+        ready.servo("answer = 'broken'")
+    elif trouble == "signal":
+        ready.act("os.kill(os.getppid(), 15); time.sleep(60)")
+    else:
+        ready.setting(**{"setup": {"setup": "echo no such package; exit 1"}, "limit": {"max_usd_per_day": 1.0}}[trouble])
+    out = ready.run("run", "--all", code=143 if trouble == "signal" else 2)
+    event, = ready.events("ended")
+    assert event["slice"] is None and reason in event["reason"]
+    assert reason in ends(out)["001-02"] and ends(out)["001-02"].startswith("not started")
+    if trouble != "signal":
+        assert reason in ends(out)["001-01"] and not ready.lines() and not ready.claims
+
+
+def test_a_review_cap_that_never_fits_is_told_at_once(ready):
+    ready.setting(max_usd_per_day=2.0)
+    ready.plan({"servo.json": {**SERVO, "review": {**REVIEW, "max_usd": 1.5}}})
+    assert "`max_usd_per_day` has to be at least" in ready.run(code=2)
+    assert not ready.lines() and not ready.claims
+
+
+def test_a_run_that_ends_as_it_should_logs_no_end(ready):
+    ready.run("run", "--all")
+    assert not ready.events("ended")
+
+
 # 2. One that is stuck or stopped.
 @pytest.mark.parametrize("act,state", [
     (FAILS + "build()", "stuck"),
@@ -69,13 +121,13 @@ def test_one_that_does_not_come_through_does_not_end_the_run(ready, act, state):
 
 # 3. hopper is killed.
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("n", range(3, 10))
+@pytest.mark.parametrize("n", range(3, 16))
 def test_killed_as_it_talks_to_github(ready, n, when):
     ready.setting(merge="auto")
     (ready.bin / "kill-at").write_text(f"{n} {when}")
     first = ready.start("run")
     first.communicate(timeout=60)
-    assert first.returncode == (-signal.SIGKILL if n < 9 else 0)  # 9 is one more than it needs
+    assert first.returncode == (-signal.SIGKILL if n < 15 else 0)  # 15 is one more than it needs
     (ready.bin / "kill-at").unlink()
     ready.run()
     assert git("show", "main:code.py", cwd=ready.bare) == "x = 1"
@@ -84,14 +136,56 @@ def test_killed_as_it_talks_to_github(ready, n, when):
     assert (row["state"], row["tries"], row["cost_usd"]) == ("merged", 1, 0.35)
 
 
-@pytest.mark.parametrize("hook,tries,cost", [("if '--title' in given", 2, 0.6), ("if 'review' in given", 1, 1.35)])
-def test_killed_as_servo_runs(ready, hook, tries, cost):
+@pytest.mark.parametrize("hook,cost", [("if '--title' in given", 0.35), ("if 'review' in given", 1.35)])
+def test_killed_as_servo_runs(ready, hook, cost):
     ready.servo(f"import os\n{hook} and not (here / 'once').exists(): (here / 'once').touch(); os.kill(os.getppid(), 9); sys.exit(1)")
     ready.start("run").communicate(timeout=60)
     ready.run()
     row, = json.loads(ready.run("status", "--json"))["slices"]
-    assert (row["state"], row["tries"], row["cost_usd"]) == ("waiting for the owner", tries, cost)
+    assert (row["state"], row["tries"], row["cost_usd"]) == ("waiting for the owner", 1, cost)
     assert len(ready.github["pulls"]) == 1
+
+
+def test_a_review_that_is_left_over_keeps_its_slice(ready):
+    ready.plan({"001-02": a_slice()})
+    ready.servo("""
+import time
+if given.get("review") == 1:
+    with (here / "pids").open("a") as f: f.write("x")
+    while not (here / "go").exists(): time.sleep(0.05)
+""")
+    first = ready.start("run")
+    while not (ready.bin / "pids").exists():
+        time.sleep(0.05)
+        assert first.poll() is None, first.communicate()
+    first.kill()
+    first.wait()
+    out = ready.run()
+    assert ends(out)["001-01"].startswith("being built or reviewed") and ends(out)["001-02"].startswith("waiting for the owner")
+    assert "001-01: being built or reviewed" in ready.run("status")
+    assert (ready.bin / "pids").read_text() == "x"
+    (ready.bin / "go").touch()
+    first.communicate(timeout=60)
+    time.sleep(0.5)
+    ready.run()
+    assert [e["slice"] for e in ready.events("ready")] == ["001-02", "001-01"]
+
+
+def test_neither_a_worker_nor_setup_holds_the_lock(ready):
+    look = ready.tmp / "look.py"
+    look.write_text("""import json, os, sys
+held = []
+for n in range(256):
+    try: held.append(os.fstat(n).st_ino)
+    except OSError: pass
+open(sys.argv[1], "a").write(json.dumps(held) + "\\n")
+""")
+    ready.setting(setup=f"{sys.executable} {look} {ready.tmp}/held")
+    ready.act(f"subprocess.run([sys.executable, {str(look)!r}, '{ready.tmp}/held'], close_fds=False, check=True); build()")
+    ready.run()
+    held = [json.loads(x) for x in (ready.tmp / "held").read_text().splitlines()]
+    lock = (ready.log_path.parent / "001-01.lock").stat().st_ino
+    assert len(held) == 2 and all(x and lock not in x for x in held)
 
 
 def test_a_worker_that_is_left_over_is_stopped_and_counts(ready):
@@ -258,7 +352,7 @@ def test_the_status(busy):
         "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1",
         "  next: merge it; to have it tried again, delete the branch hopper/001-02",
         "001-03: not started. waits for 001-01",
-        "001-04: claimed by another computer, or changed by somebody",
+        "001-04: claimed by another computer",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
         "next slice: 001-05, The next one",
         "used today: $0.85 of $10.00"]
@@ -277,6 +371,30 @@ def test_the_status_as_data(busy):
     assert rows["001-03"]["reason"] == "waits for 001-01"
 
 
+def test_the_status_of_what_others_did(ready):
+    ready.run()
+    data = ready.github
+    for change, state in (({"state": "closed"}, "closed"), ({"state": "closed", "merged": True}, "merged"), ({"state": "open", "merged": False}, "waiting")):
+        data["pulls"][0].update(change)
+        (ready.bin / "github.json").write_text(json.dumps(data))
+        row, = json.loads(ready.run("status", "--json"))["slices"]
+        assert row["state"].startswith(state) and ("merge it" in (row["next"] or "")) is (state == "waiting")
+    commit = git("commit-tree", "-p", "hopper/001-01", "-m", "mine", "hopper/001-01^{tree}", cwd=ready.bare)
+    git("update-ref", "refs/heads/hopper/001-01", commit, cwd=ready.bare)
+    out = ready.run("status")
+    assert "001-01: changed by somebody. tries: 1, $0.35. https://github.example/pull/1" in out and "another computer" not in out
+
+
+def test_a_plan_that_was_taken_back(ready):
+    ready.act("os.kill(os.getppid(), 9); sys.exit()")
+    ready.start("run").communicate(timeout=60)
+    ready.plan({"001-01": a_slice("draft")})
+    ready.run()
+    assert len(ready.lines()) == 1
+    status = ready.run("status")
+    assert "goes on when it is `ready` on main again" in status and "the next `hopper run` goes on" not in status
+
+
 # 8. The exit codes. The others are in the tests of what happens there.
 def test_not_set_up(ready):
     ready.plan({"hopper.json": None})
@@ -286,4 +404,4 @@ def test_not_set_up(ready):
 # 9. It stays small.
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
-    assert len(lines) <= 900
+    assert len(lines) <= 950

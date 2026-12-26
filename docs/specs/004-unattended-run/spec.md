@@ -23,7 +23,7 @@ from the working copy:
   "max_usd_per_day": 10.0,
   "minutes": 30,
   "hosts": [],
-  "setup": "python3 -m venv .venv && .venv/bin/pip install -q pytest",
+  "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest",
   "merge": "owner"
 }
 ```
@@ -54,8 +54,9 @@ A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until th
 
 ## Size
 
-At most 900 lines of Python in `hopper/`, without empty lines, held by a test. The plan said 700. Slices 01 and 02 need 717 with the walls (188), which
-were not foreseen at that size, and nothing in them is unasked for. The coordinator raised it on 2026-12-25 and reports it. The modules that served
+At most 950 lines of Python in `hopper/`, without empty lines, held by a test. The plan said 700. Slices 01 and 02 need 717 with the walls (188), which
+were not foreseen at that size, and nothing in them is unasked for. The coordinator raised it to 900 on 2026-12-25, and to 950 after the
+last review: asking for the check again before the merge, naming what a run kept back, and pull requests that were closed or get no job. It reports both. The modules that served
 servo v1 (`run`, `publish`, `versions`, `claims`, `release`, `next`, `claim`) are gone, with their tests and commands.
 
 ## Not in scope

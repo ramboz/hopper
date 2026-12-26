@@ -81,7 +81,8 @@ def supervise(argv, cwd, env, minutes, given="", folder=None):
     with tempfile.TemporaryFile() as text, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         text.write(given.encode("utf-8", "replace"))
         text.seek(0)
-        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=text, stdout=out, stderr=err, start_new_session=True)
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=text, stdout=out, stderr=err, start_new_session=True,
+                                   close_fds=folder is not None)  # a review keeps the lock of its slice, a worker gets nothing
         known = {process.pid: None}
         try:
             while process.poll() is None and time.time() < end:

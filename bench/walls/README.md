@@ -157,7 +157,7 @@ Good to know about some of them:
 | a new git repository in the clone | no: `.git/hooks` and `.git/config` are closed everywhere in the clone |
 | a program from a `tools` folder, the newest version | yes |
 | read a system file | yes |
-| a local server for a test, and a client | yes |
+| a local server for a test, and a client | no: a worker can't open a port |
 | reach a listed host | yes |
 | reach another host while one is listed (this one has to be no) | no, as it should be |
 | a program that goes on after the run | yes |

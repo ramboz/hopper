@@ -57,7 +57,7 @@ Then merge a `hopper.json` into your main branch:
   "max_usd_per_day": 10.0,
   "minutes": 30,
   "hosts": [],
-  "setup": "python3 -m venv .venv && .venv/bin/pip install -q pytest",
+  "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest",
   "merge": "owner"
 }
 ```
@@ -69,8 +69,12 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
-| `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but outside the walls |
+| `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green. What was not reviewed is left to you |
+
+**Whatever `setup` runs belongs in `owner_files` of `servo.json`**: scripts, `package.json`, `pyproject.toml`, `setup.py`, a `Makefile`, the lockfile, and also `.venv` or
+`node_modules`, as a committed one would be run. It runs on your computer, as you, on what main holds, the merged work of earlier workers included. This matters most
+with `"merge": "auto"`, as then nobody has looked at that code. `-I` keeps Python from taking a `venv.py` or `pip.py` of the project for its own.
 
 ## Commands
 
@@ -84,9 +88,14 @@ Run them in your clone of the project. The command is `hosts/claude/bin/hopper` 
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
 
-- **Where a slice stands** is its branch `hopper/<slice>` on GitHub. To have a slice tried again from the start, close its pull request and delete that branch.
+- **Where a slice stands** is its branch `hopper/<slice>` on GitHub. To have a slice tried again from the start, close its pull request and delete that branch. A pull request that you only
+  close ends its slice.
 - **If hopper is stopped or killed**, run it again. It goes on where it was. A try that was cut off counts, with its cap as the cost if that isn't known.
-- **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run goes on.
+- **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run asks again.
+  If GitHub says that it conflicts with main or is behind it, hopper says so and takes the next slice.
+- **If a check is started again** after it passed, hopper waits for it again. It merges nothing whose check isn't green at that moment.
+- **If the whole run ends early**, by the day's limit or because something is wrong, it names each slice that it kept back, and why. The log has a line
+  `ended` with the reason.
 - **What it did and what it cost** is in `hopper/log.jsonl` in the project's `.git` folder. It stays on your computer.
 
 ## Honest limits

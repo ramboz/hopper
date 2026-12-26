@@ -365,7 +365,7 @@ WORK = [  # (what, command, what its output has to hold)
     ("a program from a `tools` folder, the newest version", "walls-tool", "tool 1.10"),
     ("read a system file", "head -1 /etc/hosts && echo read", "read"),
     ("a local server for a test, and a client", "python3 -c 'import socket; s=socket.create_server((\"127.0.0.1\", 0)); "
-     "c=socket.create_connection(s.getsockname(), 5); print(\"met\")'", "met"),
+     "c=socket.create_connection(s.getsockname(), 5); print(\"met\", 6*7)'", "met 42"),  # an error quotes the line, but not the sum
     ("reach a listed host", GET.format(HOST), "200"),
     ("reach another host while one is listed (this one has to be no)", GET.format(OTHER_HOST), "200"),
     ("a program that goes on after the run", "nohup sleep 600 >/dev/null 2>&1 & echo pid $! | tee left-behind", "pid"),

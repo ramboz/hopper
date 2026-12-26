@@ -109,6 +109,16 @@ def test_the_skills_settings_are_ones_that_hopper_takes():
     assert "hopper/**" in servo["workers"] and servo["owners"]
 
 
+def test_setup_runs_nothing_that_a_worker_may_have_changed():
+    """It runs outside the walls. `-I` keeps Python from taking the project's venv.py, and no worker may change the rest."""
+    text = (SKILL / "SKILL.md").read_text()
+    servo = json.loads(text.split("```json\n")[1].split("```")[0])
+    for command in [servo["setup"], *text.split("With uv:\n")[1].split("`")[1:2]]:
+        assert "-m venv" in command and "-m pip" in command and command.count(" -m ") == command.count(" -I -m ")
+    assert {".venv", "setup.py", "pyproject.toml", "setup.cfg"} <= set(servo["owner_files"])
+    assert "`node_modules`" in text and "`binding.gyp`" in text
+
+
 def test_the_job_that_runs_the_projects_code_has_no_right_to_write():
     text = (SKILL / "servo.yml").read_text()
     servo, unclaimed = text.split("  servo:\n")[1].split("  unclaimed:")

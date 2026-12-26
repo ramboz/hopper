@@ -51,7 +51,7 @@ sys.exit(code)
 
 # Keeps pull requests in github.json beside it, and merges into the remote. gh.py beside it may change `answer`, or `refuse(why)`.
 GH = '''
-import json, os, pathlib, subprocess, sys
+import fcntl, json, os, pathlib, subprocess, sys
 here = pathlib.Path(__file__).resolve().parent
 def refuse(why):
     sys.exit(f"gh: {why}")
@@ -60,6 +60,11 @@ if (here / "gh-broken").exists():
 def git(*args):
     return subprocess.run(["git", *args], cwd=here.parent / "remote.git", check=True, capture_output=True, text=True).stdout.strip()
 state = here / "github.json"
+lock = open(here / "gh.lock", "w")  # several hoppers may ask at once
+fcntl.flock(lock, fcntl.LOCK_EX)
+def save():
+    (here / "github.new").write_text(json.dumps(data))
+    (here / "github.new").replace(state)
 data = json.loads(state.read_text()) if state.exists() else {"calls": [], "pulls": []}
 args = sys.argv[1:]
 if args[:2] == ["pr", "ready"]:
@@ -71,7 +76,7 @@ else:
     parts = path.split("?")[0].split("/")[3:]
     sent = json.loads(sys.stdin.read()) if "--input" in args else None
 data["calls"].append([method, path, sent])
-state.write_text(json.dumps(data))
+save()
 kill = (here / "kill-at").read_text().split() if (here / "kill-at").exists() else ["0", ""]
 def die(when):  # hopper is killed as it asks for this
     if kill == [str(len(data["calls"])), when]:
@@ -92,6 +97,8 @@ elif parts == ["pulls"]:
     answer = {**sent, "number": n, "html_url": f"https://github.example/pull/{n}", "labels": [], "comments": [], "state": "open"}
     data["pulls"].append(answer)
 elif parts[0] == "ready":
+    if pull["state"] != "open":
+        refuse("Pull request is closed. Only draft pull requests can be marked as ready for review")
     pull["draft"] = False
 elif parts[0] == "pulls" and parts[2:] == ["merge"]:
     if pull["draft"] or sent["sha"] != git("rev-parse", pull["head"]):
@@ -116,8 +123,8 @@ if merge:
     main = git("symbolic-ref", "--short", "HEAD")
     tree = git("merge-tree", "--write-tree", main, pull["head"])
     git("update-ref", f"refs/heads/{main}", git("commit-tree", "-p", main, "-m", pull["title"], tree))
-    pull["state"] = "closed"
-state.write_text(json.dumps(data))
+    pull.update(state="closed", merged=True)
+save()
 die("after")
 print(answer if isinstance(answer, str) else json.dumps(answer))
 '''

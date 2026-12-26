@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 004-03: The check, the review and the second try
@@ -31,6 +31,13 @@ status: ready
   owner, with servo's reason.
 - **Merging (6).** hopper merges by squash, and first asks GitHub whether it would let anybody merge, as GitHub also lets some admins merge what the rules forbid. It
   tries for about a minute, since GitHub needs a moment to see a status. A refused merge is tried again by the next run.
-- **A pull request that the owner closed** gets no second one.
+- **The check can be started again** after it passed, by hand or because somebody edited the title. hopper asks for it before the review and right before the merge. If it is
+  running, hopper waits as in 8. If it has failed, that is a failed try. GitHub's own `unstable` isn't enough, as `servo` may not be a required check.
+- **The squashed commit** has the pull request's title and one line by hopper, so nothing from a worker's commit messages gets to main, where it could close an issue.
+- **No job for a commit (8):** if GitHub says that the pull request conflicts with main or is behind it, hopper says so within a minute and goes on to the next slice. After a slice has waited
+  once, each later run asks once.
+- **No clear answer from `servo check --static`** isn't the worker's fault. The work is kept, the slice waits, and the next run asks servo again.
+- **Reasons are cut** at 6000 characters, for the second prompt and the comment.
+- **A pull request that somebody closed** ends its slice as `closed`, without a second worker, and gets no second one.
 - **No path of this computer** is in the comment, and nobody is called by an at sign.
 - A branch that someone else has pushed to is left alone.

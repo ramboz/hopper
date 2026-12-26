@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 ---
 
 # 004-02: One try, from the claim to the draft

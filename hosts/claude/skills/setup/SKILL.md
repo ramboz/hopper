@@ -39,14 +39,14 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 
 ```json
 {
-  "setup": "python3 -m venv .venv && .venv/bin/python -m pip install -q -e '.[dev]'",
+  "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q -e '.[dev]'",
   "checks": {
     "unit": ".venv/bin/python -m pytest -q tests",
     "lint": ".venv/bin/ruff check . --extend-exclude acceptance"
   },
   "run_tests": ".venv/bin/python -m pytest -q --junitxml={report} {files}",
   "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "pyproject.toml", "**/conftest.py", "pytest.ini", ".pytest.ini",
-    "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini", "sitecustomize.py", "pytest.py", "pytest/**"],
+    "pytest.toml", ".pytest.toml", "setup.cfg", "setup.py", ".venv", "tox.ini", "sitecustomize.py", "pytest.py", "pytest/**"],
   "docs": ["docs/**", "*.md"],
   "tests": ["tests/**"],
   "owners": ["the login that `gh api user --jq .login` prints"],
@@ -57,11 +57,15 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 ```
 
 - **`setup`** installs all that the checks need, from the lockfile if there is one, on this Mac and on Ubuntu, without a login. With uv:
-  `python3 -m venv .venv && .venv/bin/python -m pip install -q uv && .venv/bin/uv sync -q --frozen --inexact`. With npm: `npm ci`.
+  `python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q uv && .venv/bin/uv sync -q --frozen --inexact`. With npm: `npm ci`. Keep the `-I`: without it, Python would
+  take a `venv.py` or `pip.py` of the project for its own.
 - **`checks`** are the project's own, by their path (`.venv/bin/…`, `node_modules/.bin/…`): `npx` and `uv run` may go to the network. **None may look at
   `acceptance/`**, as it has tests for what isn't built yet. If the project's plain test command or another workflow would run them, offer to change that.
 - **`run_tests`** runs one file, `{files}`, and writes a JUnit report to `{report}`. The runner's own settings have to find files in `acceptance/`.
 - **`owner_files`** is all that can change how the tests run or what counts. No worker may change these, and nobody together with code.
+  **Whatever `setup` runs belongs here too**: scripts, `setup.py`, a `Makefile`, the lockfile, `uv.toml`, a build backend in the project, and `.venv`,
+  as a committed one would be run. hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers
+  included. With `"merge": "auto"` nobody has looked at that code. Tell the user this before they choose `auto`.
 - **`tests`** and **`docs`** are the project's folders. Take `**/*.test.*` if tests lie beside the code. Specs and decisions stay in `docs/`.
 
 | Node | `run_tests` | A check that leaves `acceptance/` alone |
@@ -71,7 +75,7 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 | jest | `JEST_JUNIT_OUTPUT_FILE={report} node_modules/.bin/jest {files} --reporters=jest-junit` | `node_modules/.bin/jest --testPathIgnorePatterns /node_modules/ /acceptance/` |
 
 jest needs the package `jest-junit`: add ` && npm install --no-save jest-junit@16` to `setup` if the project doesn't have it. For Node, `owner_files` has, in
-place of the Python ones: `package.json`, the lockfile, `.npmrc`, `tsconfig*.json`, and the settings of the runner and of babel (`vitest.config.*`,
+place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`, `binding.gyp`, the scripts that `npm ci` runs, `tsconfig*.json`, and the settings of the runner and of babel (`vitest.config.*`,
 `vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`). ESLint: `--ignore-pattern 'acceptance/**'`.
 
 **`hopper.json`**. `max_usd` caps one try, and a slice gets at most two, each with a review:

@@ -22,6 +22,9 @@ has the picture of all four. What has been tried for real is in
 Each step ends with a line in the log, and the next step is found from there. So a run goes on where a killed one was, on the same computer. A claim that the
 log doesn't know is another computer's, and is left alone.
 
+Before the review and right before the merge, hopper asks for the check `servo` again, as somebody may have started it once more. The review holds the lock of its slice, so
+if hopper is killed, no other hopper pays for a second one beside it. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
+
 ## The walls
 
 The worker may run any command in its own copy, so what holds it has to be outside. [ADR-0004](decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) has the reasons.
@@ -37,7 +40,8 @@ The worker may run any command in its own copy, so what holds it has to be outsi
 | get out by asking | what isn't allowed is refused, not asked. Never `bypassPermissions`, and no start without the sandbox |
 
 The other side of the wall is hopper, which runs with your login. It treats the clone as hostile: it runs nothing from it, git hooks and git config
-included.
+included. The one exception is `setup`, which runs before the worker does, outside the walls and without logins. It works on what main
+holds, the merged work of earlier workers included, so whatever it runs belongs in `owner_files`.
 
 `bench/walls/` tries to break out, with planted secrets. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
 
@@ -65,7 +69,7 @@ included.
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 900 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 950 lines, without empty ones.
 
 v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).

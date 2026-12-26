@@ -115,6 +115,7 @@ def test_no_at_sign_of_others_reaches_the_worker(ready, inside, monkeypatch):
     monkeypatch.setattr(worker, "supervise", lambda argv, cwd, env, minutes, text, folder: given.append(text) or (None, "", ""))
     ready.plan({"docs/specs/002-x/slice-01-@secret.md": a_slice(title="@/etc/hosts")})
     hopper = Hopper()
+    hopper.project.read()
     piece = next(s for s in hopper.project.slices if s.id == "002-01")
     hopper.plugin = ready.plugin
     assert hopper.claim(piece)
@@ -399,7 +400,10 @@ def test_what_servo_refuses_is_the_reason(ready):
                                     "answer['static'] = False", "del answer['claims']", "answer['claims'] = []"])
 def test_any_other_answer_of_servo_is_not_fine(ready, change):
     (ready.bin / "servo.py").write_text(f"if '--title' in given: {change}")
-    failed(ready, "servo")
+    out = ready.run()
+    assert "`servo check` gave no clear answer" in out and "001-01: not finished" in out
+    assert not ready.github["pulls"] and ready.tip("hopper/001-01") == ready.tip()  # nothing was published
+    assert not ready.events("failed", "pr") and len(ready.lines()) == 1
 
 
 def test_a_slice_that_is_not_set_to_done_has_failed(ready):

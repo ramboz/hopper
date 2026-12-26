@@ -64,4 +64,4 @@ hopper never builds, judges, changes a slice's status, or accepts a plan or a de
 - Anyone with write access can post the status `servo-review`. It holds only as long as the worker has no login.
 - Workers are Claude Code only, on the owner's computer, with GitHub as the forge. Codex and Copilot as workers come later.
 - The limit per day is kept on one computer. Two computers have a limit each.
-- The code that served servo v1 and the version pins goes, with the commands that need it. hopper has at most 900 lines of Python, without empty ones (700 in the first plan).
+- The code that served servo v1 and the version pins goes, with the commands that need it. hopper has at most 950 lines of Python, without empty ones (700 in the first plan, then 900).
