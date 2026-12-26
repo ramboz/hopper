@@ -31,5 +31,6 @@ tests: acceptance/test_007_01.py
 
 ## Changes to tests and pages
 
-- `test_the_status` in `tests/test_all.py` names a `gh` that isn't there. Its list gets the new line. No other test of today has to change.
+- `test_the_status` in `tests/test_all.py` names a `gh` that isn't there. Its list gets the new line.
+- The fixture `prove` in `tests/test_setup.py` writes a `plugin.json` without a name. It gets `{"name": "jig-lean"}`, as `prove.py` looks for the plugin the same way. No other test of today has to change.
 - README.md and `skills/hopper/SKILL.md` say what `hopper status` shows if it isn't found. Both get the new things. README's "You need" gets the oldest version of Claude Code.

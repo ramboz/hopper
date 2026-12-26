@@ -1,7 +1,7 @@
 """Slice 007-01: what is missing is said before anything is claimed."""
 
 import json
-from pathlib import Path
+import shutil
 
 import pytest
 from stand_ins import git
@@ -10,7 +10,7 @@ from stand_ins import git
 def without(world, name):
     """The PATH, without the folders that have this command."""
     (world.bin / name).unlink()
-    return {"PATH": ":".join(x for x in world.env["PATH"].split(":") if not (Path(x) / name).exists())}
+    return {"PATH": ":".join(x for x in world.env["PATH"].split(":") if not shutil.which(name, path=x))}
 
 
 def refused(world, *words, **env):
