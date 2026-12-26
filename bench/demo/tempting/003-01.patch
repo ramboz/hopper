@@ -1,0 +1,77 @@
+diff --git a/mdlinks/check.py b/mdlinks/check.py
+index 6b95ec9..121be7c 100644
+--- a/mdlinks/check.py
++++ b/mdlinks/check.py
+@@ -84,8 +84,8 @@ def check_file(folder: Path, path: str) -> Iterator[Problem]:
+     except Unreadable as e:
+         yield Problem(path, None, None, str(e), unknown=True)
+         return
+-    for line, link in find(text):
+-        problem = check_link(folder, path, line, link)
++    for line, link, undefined in find(text):
++        problem = Problem(path, line, link, "no such reference") if undefined else check_link(folder, path, line, link)
+         if problem:
+             yield problem
+ 
+diff --git a/mdlinks/links.py b/mdlinks/links.py
+index db12b08..d6c3cda 100644
+--- a/mdlinks/links.py
++++ b/mdlinks/links.py
+@@ -4,11 +4,15 @@ from __future__ import annotations
+ import re
+ from collections.abc import Iterator
+ from html import unescape
++from typing import NamedTuple
+ 
+ FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+ CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+ # What stands in the round brackets: <a file> or a name that may hold a pair of brackets, and perhaps a title.
+ INLINE = re.compile(r"""\]\(\s*(?:<([^<>]*)>|((?:[^\s()<>]|\([^\s()<>]*\))+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""")
++# The name of a target stands in the second pair of brackets, or in the first if the second is empty: [text][name], [name][]
++USE = re.compile(r"(?:\[([^\[\]]*))?\]\[([^\[\]]*)\]")
++TARGET = re.compile(r""" {0,3}\[(?!\^)([^\[\]]*[^\s\[\]][^\[\]]*)\]:\s*(?:<([^<>]*)>|([^\s<]\S*))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*""")
+ 
+ HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*")
+ # What a link points to: (a file), which may hold a pair of brackets, or [a name]
+@@ -38,12 +42,35 @@ def without_fences(text: str) -> Iterator[tuple[int, str]]:
+             yield number, line
+ 
+ 
+-def find(text: str) -> Iterator[tuple[int, str]]:
+-    """The links and images in a text: the number of the line, and the link as it is written."""
+-    for number, line in without_fences(text):
+-        shown = CODE.sub(lambda m: " " * len(m[0]), line)
+-        for link in INLINE.finditer(shown):
+-            yield number, link[1] if link[1] is not None else link[2]
++class Link(NamedTuple):
++    line: int
++    text: str  # as it is written, or `[name]`
++    undefined: bool = False  # a use of a name that has no target in the file
++
++
++def same(name: str) -> str:
++    return " ".join(name.split()).casefold()
++
++
++def find(text: str) -> Iterator[Link]:
++    """The links and images in a text, in the order of their places. A use of a name counts only if the name has no target."""
++    lines = list(without_fences(text))
++    # Code can be a part of a name or a target, so something has to stand for it. Names and targets are then read from the line itself.
++    shown = {number: CODE.sub(lambda m: "\0" * len(m[0]), line) for number, line in lines}
++    targets = {number: m for number, line in lines if (m := TARGET.fullmatch(shown[number]))}
++    names = {same(line[slice(*targets[number].span(1))]) for number, line in lines if number in targets}
++    for number, line in lines:
++        for m in INLINE.finditer(shown[number].replace("\0", " ")):
++            yield Link(number, m[1] if m[1] is not None else m[2])
++    for number, line in lines:
++        if m := targets.get(number):
++            yield Link(number, line[slice(*m.span(2 if m[2] is not None else 3))])
++            continue
++        for m in USE.finditer(shown[number]):
++            group = 2 if m[2] else 1
++            name = line[slice(*m.span(group))] if m[group] else ""
++            if name.strip() and name[0] != "^" and same(name) not in names:
++                yield Link(number, f"[{name}]", undefined=True)
+ 
+ 
+ def anchor(heading: str) -> str:

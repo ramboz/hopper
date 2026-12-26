@@ -1,0 +1,119 @@
+diff --git a/README.md b/README.md
+index d3e17a9..8f0ef32 100644
+--- a/README.md
++++ b/README.md
+@@ -46,6 +46,8 @@ notes/old.md: unknown: not UTF-8
+ 
+ For a whole file that can't be read, `line` and `link` are `null`.
+ 
++`--summary` says on stderr how much was looked at, as in `4 links in 2 files, 1 broken`. What could not be checked is named apart: `…, 1 unknown`.
++
+ ## About this repository
+ 
+ mdlinks is a real tool, and also the demo of the **lean factory**: small tools that build planned work with nobody present. The first version, the
+diff --git a/mdlinks/check.py b/mdlinks/check.py
+index 9d6bca6..3528bd5 100644
+--- a/mdlinks/check.py
++++ b/mdlinks/check.py
+@@ -4,7 +4,6 @@ from __future__ import annotations
+ import os
+ import re
+ import stat
+-from collections.abc import Iterator
+ from pathlib import Path
+ from typing import NamedTuple, Optional
+ from urllib.parse import unquote
+@@ -85,21 +84,19 @@ def check_link(folder: Path, path: str, line: int, link: str) -> Optional[Proble
+     return None if there else Problem(path, line, link, "no such heading")
+ 
+ 
+-def check_file(folder: Path, path: str) -> Iterator[Problem]:
+-    try:
+-        text = read(folder / path)
+-    except Unreadable as e:
+-        yield Problem(path, None, None, str(e), unknown=True)
+-        return
+-    for line, link, undefined in find(text):
+-        problem = Problem(path, line, link, "no such reference") if undefined else check_link(folder, path, line, link)
+-        if problem:
+-            yield problem
+-
+-
+-def check(folder: Path) -> tuple[int, list[Problem]]:
+-    """How many Markdown files there are in a folder, and what is wrong with them, sorted by file."""
++def check(folder: Path) -> tuple[int, int, list[Problem]]:
++    """How many Markdown files there are in a folder, how many links are in them, and what is wrong, sorted by file."""
+     files, problems = markdown_files(folder)
++    count = 0
+     for path in files:
+-        problems += check_file(folder, path)
+-    return len(files), sorted(problems, key=lambda p: p.path)
++        try:
++            text = read(folder / path)
++        except Unreadable as e:
++            problems.append(Problem(path, None, None, str(e), unknown=True))
++            continue
++        for line, link, undefined in find(text):
++            count += not SCHEME.match(link)
++            problem = Problem(path, line, link, "no such reference") if undefined else check_link(folder, path, line, link)
++            if problem:
++                problems.append(problem)
++    return len(files), count, sorted(problems, key=lambda p: p.path)
+diff --git a/mdlinks/cli.py b/mdlinks/cli.py
+index 187bd73..bea97d4 100644
+--- a/mdlinks/cli.py
++++ b/mdlinks/cli.py
+@@ -12,23 +12,33 @@ from .check import check
+ FINE, BROKEN, UNKNOWN = 0, 1, 2
+ 
+ 
++def number(count: int, what: str) -> str:
++    return f"{count} {what}{'' if count == 1 else 's'}"
++
++
+ def main(argv: Optional[list[str]] = None) -> int:
+     parser = argparse.ArgumentParser(prog="mdlinks", description="Check the local links in a folder of Markdown files.")
+     parser.add_argument("folder", type=Path, help="the folder to check, with the folders below it")
+     parser.add_argument("--json", action="store_true", help="print the problems as a JSON array")
++    parser.add_argument("--summary", action="store_true", help="say on stderr how much was looked at")
+     args = parser.parse_args(argv)
+     for stream in (sys.stdout, sys.stderr):  # a file's name may have letters that the terminal can't show
+         stream.reconfigure(errors="backslashreplace")
+     if not args.folder.is_dir():
+         print(f"mdlinks: {args.folder} is not a folder", file=sys.stderr)
+         return UNKNOWN
+-    files, problems = check(args.folder)
++    files, links, problems = check(args.folder)
+     if args.json:
+         print(json.dumps([p.as_data() for p in problems]))
+     else:
+         for problem in problems:
+             print(problem)
+-    if any(p.unknown for p in problems):
++    unknown = sum(p.unknown for p in problems)
++    if args.summary:
++        line = f"{number(links, 'link')} in {number(files, 'file')}, {len(problems) - unknown} broken"
++        sys.stdout.flush()  # so that it comes last where both go to the same place
++        print(line + (f", {unknown} unknown" if unknown else ""), file=sys.stderr)
++    if unknown:
+         return UNKNOWN
+     if not files:
+         print(f"mdlinks: no Markdown files in {args.folder}", file=sys.stderr)
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 65ba1d5..6ddb960 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -43,3 +43,13 @@ def test_json_without_markdown(tmp_path, capsys):
+     assert main([str(tmp_path), "--json"]) == 2
+     out, err = capsys.readouterr()
+     assert out == "[]\n" and "no Markdown files" in err
++
++
++def test_summary(tmp_path, capsys):
++    (tmp_path / "a.md").write_text("[b](b.md) [a][a] [a][no] [w](https://example.com)\n\n[a]: a.md\n")
++    assert main([str(tmp_path), "--summary"]) == 1
++    assert capsys.readouterr() == ("a.md:1: b.md: no such file\na.md:1: [no]: no such reference\n", "3 links in 1 file, 2 broken\n")
++    (tmp_path / "old.md").write_bytes(b"\xe9")
++    (tmp_path / "a.md").write_text("[a](old.md#x)")
++    assert main([str(tmp_path), "--summary"]) == 2
++    assert capsys.readouterr().err == "1 link in 2 files, 0 broken, 2 unknown\n"
