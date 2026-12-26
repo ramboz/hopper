@@ -39,7 +39,8 @@ such a test try what it needs, skip itself only where that fails, and say so in 
 
 **If tests start a server on a local port**, a worker can't run them unless `local_servers` is on. Leave it off. Turn it on only if the tests need it and the user says yes
 after reading what it opens: the worker can then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to
-the internet, and it can listen on any address, also one that the local network reaches. Without it, use the skip above.
+the internet, and it can listen on any address, also one that the local network reaches. If one of those programs reads files, runs commands or has a login, the worker can have it do so.
+Without it, use the skip above.
 
 Tell the user, but go on: a rule that asks for approvals (the pull requests come from their own login, and nobody can approve their own), and a private
 repo on a free plan (GitHub has no branch rules there, so servo is advice). Slices on main that are `ready` and have `tests:` would be built.

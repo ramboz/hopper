@@ -89,7 +89,8 @@ with `"merge": "auto"`, as then nobody has looked at that code. `-I` keeps Pytho
 
 A worker can't open a port, so tests that start a server on this computer fail behind the walls. `"local_servers": true` turns on Claude Code's one switch for that. It opens
 more than the tests need: the worker may then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to the
-internet, and it may listen on any address, also one that the local network reaches. There is no finer setting. Leave it off unless the tests need it.
+internet, and it may listen on any address, also one that the local network reaches. If one of those programs reads files, runs commands or has a login, the worker can have it do so.
+There is no finer setting. Leave it off unless the tests need it ([ADR-0006](https://github.com/ramboz/hopper/blob/v0-lean/docs/decisions/adr-0006-a-project-may-open-local-ports.md)).
 
 ## Commands
 
@@ -140,6 +141,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 | [Architecture](docs/architecture.md) | The way of a slice, the walls, the files |
 | [ADR-0004](docs/decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) | Why hopper starts the worker itself |
 | [ADR-0005](docs/decisions/adr-0005-a-stronger-model-after-two-tries.md) | Why a stronger model gets the later tries |
+| [ADR-0006](docs/decisions/adr-0006-a-project-may-open-local-ports.md) | What it means to let workers open local ports |
 | [AGENTS.md](AGENTS.md) | How to work on hopper |
 
 Other pages in `docs/` describe v0. License: [MIT](LICENSE).

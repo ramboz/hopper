@@ -21,6 +21,7 @@ There is no finer setting that lets a test listen. So it is a choice for each pr
 
 ## Notes
 
+- **[ADR-0006](../../decisions/adr-0006-a-project-may-open-local-ports.md)** makes the exception to ADR-0004. A fresh review found that it was missing.
 - **The bench (4).** With `--local-servers` only the owner's own server got through, asked directly. Through the proxy it was still refused. The bench shows either of the two as opened by the
   setting if it is reached, and nothing else. It now also fails if the local server for a test doesn't work with the setting. `--live` takes the flag too, but no paid run was made.
 - **What the bench doesn't try:** listening where the local network reaches, and other services on this computer than its one server. The pages say what the sandbox's source allows.

@@ -35,8 +35,8 @@ The worker may run any command in its own copy, so what holds it has to be outsi
 | The worker must not | What stops it |
 |---|---|
 | read your logins, keys or other files | Claude Code's sandbox for commands, and rules that hold the file tools to the clone |
-| reach a host that isn't listed | the sandbox; `hosts` in `hopper.json` is empty by default |
-| reach what listens on this computer, or open a port | the sandbox, unless the project turns on `local_servers`, which opens both, also to the local network |
+| reach a host that isn't listed | the sandbox; `hosts` in `hopper.json` is empty by default. With `local_servers`, a proxy on this computer gets around it |
+| reach what listens on this computer, or open a port | the sandbox, unless the project turns on `local_servers`, which opens both, also to the local network ([ADR-0006](decisions/adr-0006-a-project-may-open-local-ports.md)) |
 | push, or open or merge a pull request | its clone has no remote, and it has no login |
 | run your hooks, servers, connectors or memory | it starts without your settings |
 | change its own rules | the project's own `.claude/` and `.mcp.json` are not loaded, and a change to them is never pushed |
