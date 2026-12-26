@@ -65,10 +65,11 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
 ```
 
 - **`setup`** installs all that the checks need, from the lockfile if there is one, on this Mac and on Ubuntu, without a login. With uv:
-  `python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q uv && .venv/bin/uv sync -q --frozen --inexact`. With npm: `npm ci`. Keep the `-I`: without it, Python would
-  take a `venv.py` or `pip.py` of the project for its own.
+  `python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q uv && .venv/bin/uv sync -q --frozen --inexact`, and `--extra dev` if `dev` is an optional
+  extra. With npm: `npm ci`. Keep the `-I`: without it, Python would take a `venv.py` or `pip.py` of the project for its own.
 - **`checks`** are the project's own, by their path (`.venv/bin/…`, `node_modules/.bin/…`): `npx` and `uv run` may go to the network. **None may look at
-  `acceptance/`**, as it has tests for what isn't built yet. If the project's plain test command or another workflow would run them, offer to change that.
+  `acceptance/`**, no linter or type checker either, as it has tests for what isn't built yet: with two planned slices, the first could never pass. Plain `npm test`,
+  `node --test` or `pytest` often do. If the project's own test command or another workflow would run them, offer to change that.
 - **`run_tests`** runs one file, `{files}`, and writes a JUnit report to `{report}`. The runner's own settings have to find files in `acceptance/`.
 - **Run pytest as the program `.venv/bin/pytest`, with pip and with uv, never as `python -m pytest`.** The module form looks in the project's folder first,
   so a new file `pluggy.py` there is loaded instead of a part of pytest and can report every test as passed.
@@ -86,12 +87,18 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
 | Python project | What its tests need to import it |
 |---|---|
 | in a folder `src` | `-e`, as above |
-| a package beside `tests/` | `-e`, and `packages = ["app"]` under `[tool.setuptools]`. Without it, setuptools finds `app` and `acceptance`, and stops |
-| single files, such as `app.py` | `-e`, and `py-modules = ["app"]` under `[tool.setuptools]`. Without it, they aren't found |
+| a package beside `tests/` | `-e`, and `include = ["app*"]` under `[tool.setuptools.packages.find]`. Without it, setuptools finds `acceptance` too, and stops |
+| single files, such as `app.py` | `-e`, and `py-modules = ["app"]` with all of them under `[tool.setuptools]`. Without it, setuptools finds only `acceptance` |
 | not to be installed, or without `pyproject.toml` | `pythonpath = ["."]` under `[tool.pytest.ini_options]`, and in `setup` the packages by name: `pytest ruff` in place of `-e '.[dev]'` |
 
 `-e` and `uv sync` need a `[build-system]` in `pyproject.toml`: `requires = ["setuptools"]` and `build-backend = "setuptools.build_meta"`. Without it, uv doesn't install the
 project, and pip puts the project's folder on Python's path during `setup`, which runs outside the walls. Without an extra `dev`, write `-e . pytest ruff`.
+After a change to `pyproject.toml`, run `uv lock` if there is a `uv.lock`, or `uv sync --frozen` goes by the old one.
+
+**A change to the packaging must not change what the project ships.** `packages = ["app"]`, say, leaves `app.core` out. `-e` hides that, and step 3 doesn't see it. So build
+the wheel of main, and then one with the change and a file `acceptance/test_x.py` (`python3 -I -m pip wheel --no-deps -w FOLDER .`, in copies of the project).
+`unzip -l` has to list the same files in both: subpackages, single modules and data files. If main's settings
+name the packages already, or use another builder than setuptools, leave them as they are.
 
 | Node | `run_tests` | A check that leaves `acceptance/` alone |
 |---|---|---|
@@ -140,6 +147,7 @@ folder, so that it fails without that file. Then run this with the name that the
 python3 "${CLAUDE_PLUGIN_ROOT}/skills/setup/prove.py" setup/hopper acceptance/test_999_01.py /path/to/that/test
 ```
 
+The name needs the 01: beside it comes a test 02 that always fails, of a slice that isn't built yet, so a check that looks into `acceptance/` is found out.
 In copies, it has a pretend slice judged by `servo check --static`, by a full `servo check`, and by one that has to fail. Then it runs `setup` as hopper does, and
 each check and the acceptance test behind the walls of a worker. No model is asked. It ends with "All is well.", or says what is wrong: correct that and run it again. Don't go on without it.
 

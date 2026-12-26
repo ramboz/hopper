@@ -43,6 +43,9 @@ A slice may say `needs: 001-01`, or `needs: [001-01, 001-02]`: it waits until th
   `pluggy.py`, in place of a part of pytest. It prefers an installed project to `pythonpath = ["."]`: with that, a file such as `readline.py` in the
   folder still gets through. In an installed one, `src/sitecustomize.py` or the `entry_points.txt` of a made-up `*.dist-info` did, so these are in `owner_files`.
   That doesn't stop all code that is written to deceive the check: the review and the owner are there for that.
+- prove.py plans a second slice whose test is no code at all. A check that looks into `acceptance/` fails on it, as it would on the first of two real slices, where both tries
+  would be paid for nothing. It also refuses the limits and owners that `hopper run` would refuse.
+- For setuptools, the skill names packages with `packages.find`, as `packages = ["app"]` leaves subpackages out of the wheel, which an editable install hides.
 - The skill `setup` names `claude-opus-5-6` as the worker's model, with `max_usd` 3. In the demo, `claude-sonnet-5-6` left two of six slices stuck, and Opus got both merged.
 
 ## Words used here
