@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -182,6 +183,7 @@ def test_a_login_or_program_that_is_missing_is_found_before_anything_is_spent(re
 
 
 # 3. Time and money.
+@pytest.mark.skipif(not shutil.which("lsof"), reason="no lsof here")
 def test_out_of_time_stops_everything_that_the_worker_started(ready):
     (ready.bin / "lsof").unlink()
     beat = ready.tmp / "beat"
@@ -348,7 +350,7 @@ for name in ("info", "pack"):
     "a commit that git wouldn't make": '''text = re.sub(" <.*?>", "", git("cat-file", "commit", "HEAD"))
 sha = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"], input=text, capture_output=True, text=True).stdout
 (dot / "refs/heads/hopper/001-01").write_text(sha)''',
-    "a broken object": '''path = next((dot / "objects").glob("[0-9a-f][0-9a-f]/*")); path.chmod(0o644); path.write_bytes(b"x")''',
+    "a broken object": '''sha = git("rev-parse", "HEAD"); path = dot / "objects" / sha[:2] / sha[2:]; path.chmod(0o644); path.write_bytes(b"x")''',
 }
 
 

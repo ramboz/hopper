@@ -66,7 +66,7 @@ def stop(known, folder=None):
     if folder:  # what cut all ties quickly is found by the folder
         found = re.findall(rf"^ *(\d+) .*{re.escape(str(folder))}\b", run("ps", "-axwwo", "pid=,command=").stdout, re.M)
         with suppress(Stop):
-            texts = run("lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn").stdout
+            texts = run("lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpfn").stdout
             found += re.findall(rf"^p(\d+)\nfcwd\nn{re.escape(str(folder))}(?:/.*)?$", texts, re.M)
         stop(dict.fromkeys(map(int, found)))
 
