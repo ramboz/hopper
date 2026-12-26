@@ -1,7 +1,7 @@
 # Earlier decisions, and what became of them
 
 Every decision made before the lean version, one line each. The files are in [docs/decisions/](../decisions/) and are not edited. Where a file's
-status says something else, this list counts for the lean version on this branch. hopper v0 on `main` still follows its own decisions.
+status says something else, this list counts. The released 0.1.2 still follows its own decisions.
 
 New decisions continue the numbering from 0005.
 
@@ -18,7 +18,7 @@ New decisions continue the numbering from 0005.
 | Choice | What became of it |
 |---|---|
 | Installs on Claude Code, Codex and Copilot CLI, released like servo | Kept for the released version. The lean version has no release yet, and its workers are Claude Code only |
-| `jig check --strict` on hopper's pull requests | Replaced on the lean branches by the plan: no jig check. `servo` and `servo-review` are to guard `lean-pilot` |
+| `jig check --strict` on hopper's pull requests | Replaced by the plan: no jig check. `servo` and `servo-review` judge instead |
 | Work across several repos comes right after v0 | Parked until the path with one repo works, as in jig |
 | servo records spending and holds the ceiling | Replaced by 0004: hopper does |
 | Sandboxes are optional | Replaced by 0004: no worker without one |

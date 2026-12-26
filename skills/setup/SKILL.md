@@ -148,6 +148,7 @@ slice that needs a new package has to wait until the user has added it. Whatever
 
 **`.github/workflows/servo.yml`** is a copy of `${CLAUDE_PLUGIN_ROOT}/skills/setup/servo.yml`, with the project's Python version. For Node, put
 `actions/setup-node@v6` with `node-version` in its place. Change nothing else: no secret, no further right, no step in the job `unclaimed`.
+It names servo by a commit, so that a change to servo can't change how this project is judged. For a newer servo, the user puts the new commit in both lines, in a pull request of its own.
 
 ## 3. Try them, for free
 

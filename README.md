@@ -5,9 +5,8 @@
 hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
-**This is the `v0-lean` branch. It is not released.** The commands below are built and tested with stand-ins for GitHub, Claude Code and servo.
-[status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real. The released version is on
-[`main`](https://github.com/ramboz/hopper/tree/main), and it works differently.
+**`main` has the lean hopper, which is not released yet.** [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
+The last release, [0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2), works differently.
 
 ## What you get
 
@@ -28,10 +27,10 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of the lean branches, and install the plugins `jig-lean` and `hopper` for the project:
+the commands `hopper` and `servo` in your `PATH`, from clones of hopper's `main` and servo's `v1-lean`, and install the plugins `jig-lean` and `hopper` for the project:
 
 ```sh
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/v0-lean/.claude-plugin/marketplace.json
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
 claude plugin install hopper@hopper --scope local
 ```
 
@@ -50,7 +49,7 @@ export HOPPER_JIG="/path/to/jig/v3/lean"
 
 It looks for the plugin in `~/.claude`, or where `CLAUDE_CONFIG_DIR` points if that is set.
 
-hopper works for the default branch of your project. For a pilot, `export HOPPER_BRANCH="lean-pilot"` names another: hopper reads the settings and slices there, opens the pull requests
+hopper works for the default branch of your project. `export HOPPER_BRANCH="next"` names another: hopper reads the settings and slices there, opens the pull requests
 against it, and never pushes to it.
 
 Then merge a `hopper.json` into your main branch:
@@ -90,7 +89,7 @@ with `"merge": "auto"`, as then nobody has looked at that code. `-I` keeps Pytho
 A worker can't open a port, so tests that start a server on this computer fail behind the walls. `"local_servers": true` turns on Claude Code's one switch for that. It opens
 more than the tests need: the worker may then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to the
 internet, and it may listen on any address, also one that the local network reaches. If one of those programs reads files, runs commands or has a login, the worker can have it do so.
-There is no finer setting. Leave it off unless the tests need it ([ADR-0006](https://github.com/ramboz/hopper/blob/v0-lean/docs/decisions/adr-0006-a-project-may-open-local-ports.md)).
+There is no finer setting. Leave it off unless the tests need it ([ADR-0006](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0006-a-project-may-open-local-ports.md)).
 
 ## Commands
 

@@ -1,6 +1,6 @@
 # hopper: guide for agents
 
-You are on a lean branch (`v0-lean`, or `lean-pilot` cut from it), where a leaner hopper is built. It is not released.
+`main` has the lean hopper. It is not released yet. The branches `v0-lean` and `lean-pilot` are where it was built, and are not used any more.
 
 ## What hopper does
 
@@ -31,7 +31,7 @@ These, the [README](README.md) and the [vision](docs/product-vision.md) are curr
 
 ## How to work here
 
-The plan replaces the old jig workflow on this branch.
+The plan replaces the old jig workflow. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
 
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
@@ -59,8 +59,8 @@ python3 scripts/validate_manifests.py
 python3 scripts/build_host_packages.py --check          # after a change in hopper/ or skills/, run it without --check first
 ```
 
-On `lean-pilot`, `acceptance/` has the tests of the slices in spec 005 and later, and every change comes in a pull request that servo judges. Behind the walls around a worker, 17 tests are skipped:
+`acceptance/` has the tests of the slices in spec 005 and later. Behind the walls around a worker, 17 tests are skipped:
 servo runs them on GitHub.
 
-Python 3.9 has to work, with only the standard library. Tests use a stand-in for `claude`: a real one costs money and needs a cap that the plan allows. Pushing to
-these branches runs nothing on GitHub, only a pull request does, so run the tests yourself.
+Python 3.9 has to work, with only the standard library. Tests use a stand-in for `claude`: a real one costs money and needs a cap that the plan allows. Pushing
+a branch runs nothing on GitHub, only a pull request does, so run the tests yourself.
