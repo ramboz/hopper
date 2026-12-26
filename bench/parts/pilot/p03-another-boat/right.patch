@@ -1,0 +1,117 @@
+diff --git a/README.md b/README.md
+index b2f7819..e0bc1ed 100644
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,7 @@ that time. The tests run with `pytest`.
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing resize S001 [--seats 60] [--deck 80]` | another boat takes over, with that many seats and that much deck |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -55,7 +56,7 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ 
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+-0.5 m. A booking needs at least one adult.
++0.5 m. A booking needs at least one adult. When we swap boats, the new one has to take everybody who is booked, and places that come free go to the waiting list.
+ 
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..7130aa4 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -47,6 +47,12 @@ def cmd_sailing_delay(data, now, args):
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
++def cmd_sailing_resize(data, now, args):
++    deck_dm = None if args.deck is None else base.parse_length(args.deck, zero=True)
++    s, promoted = desk.resize(data, now, args.sailing, args.seats, deck_dm)
++    return [f"{s['id']} now has {s['seats']} seats and {show_length(s['deck_dm'])} m of deck", *promoted_lines(promoted)]
++
++
+ def cmd_sailing_cancel(data, now, args):
+     count, cents = desk.cancel_sailing(data, now, args.sailing)
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+@@ -191,6 +197,10 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
++    c = add(sailing, "resize", cmd_sailing_resize, changes=True)
++    c.add_argument("sailing")
++    c.add_argument("--seats", type=int)
++    c.add_argument("--deck")
+     for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..6a26015 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -91,6 +91,21 @@ def cancel_sailing(data, now, sid):
+     return count, cents
+ 
+ 
++def resize(data, now, sid, seats=None, deck_dm=None):
++    """Another boat. What is None stays. Returns the sailing, and who came off the waiting list."""
++    sailing = store.find(data["sailings"], sid, "sailing")
++    sailings.check_open(sailing)
++    if seats is None and deck_dm is None:
++        raise BadInput("give --seats, --deck or both")
++    sailing["seats"] = sailing["seats"] if seats is None else seats
++    sailing["deck_dm"] = sailing["deck_dm"] if deck_dm is None else deck_dm
++    sailings.check_size(sailing["seats"], sailing["deck_dm"])
++    if min(bookings.room(data, sailing)) < 0:
++        raise SkerryError(f"the bookings on {sid} don't fit")
++    store.note(data, now, "resize", sid, seats=sailing["seats"], deck=sailing["deck_dm"])
++    return sailing, waitlist.promote(data, sid, now)
++
++
+ def close_sailing(data, now, sid):
+     """Before the ropes come off: who hasn't checked in stays behind."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..9584fd2 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -6,11 +6,15 @@ from skerry import store
+ from skerry.base import BadInput, SkerryError, add_minutes, minutes_between
+ 
+ 
++def check_size(seats, deck_dm):
++    if seats < 1 or deck_dm < 0:
++        raise BadInput("a sailing needs at least one seat")
++
++
+ def add(data, now, route, departs, seats, deck_dm):
+     if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
+         raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
+-    if seats < 1 or deck_dm < 0:
+-        raise BadInput("a sailing needs at least one seat")
++    check_size(seats, deck_dm)
+     sailing = {"id": store.next_id(data["sailings"], "S", 3), "route": route, "departs": departs, "advertised": departs,
+                "seats": seats, "deck_dm": deck_dm, "status": "open"}
+     data["sailings"].append(sailing)
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..57eb03b 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -52,6 +52,15 @@ class Booking(Case):
+         self.assertEqual(out.splitlines()[1:], ["B0001  bo Lund  2+0+0  -  checked_in", "1 bookings, 2 people, 0 vehicles"])
+         self.assertEqual(self.booking("B0002")["status"], "no_show")
+ 
++    def test_resize_changes_what_is_given(self):
++        self.ok("sailing", "resize", "S001", "--seats", 13)
++        self.ok("sailing", "resize", "S002", "--deck", "35.5")
++        self.assertEqual([(s["seats"], s["deck_dm"]) for s in self.files()["sailings"][:2]], [(13, 300), (10, 355)])
++
++    def test_resize_keeps_everybody_aboard(self):
++        self.book("S001", "Ada Holm", 10)
++        self.refused("sailing", "resize", "S001", "--seats", 9)
++
+     def test_sailing_cancel_refunds_everything(self):
+         self.book("S001", "Ada Holm", 2)
+         out = self.ok("sailing", "cancel", "S001", now="2031-05-01 08:00")

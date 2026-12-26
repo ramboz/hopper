@@ -1,0 +1,139 @@
+diff --git a/README.md b/README.md
+index b2f7819..d38d963 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,8 @@ that time. The tests run with `pytest`.
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --name N --contact C [party and vehicle as in quote] [--wait] [--hold]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place; with `--hold`, keeps the places for 24 hours without paying |
++| `pay B0001` | takes the money for a held booking, within 24 hours |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..d08e82d 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -1,9 +1,10 @@
+ """Bookings: who, how many, which vehicle, and the money."""
+ 
+ from skerry import fares, sailings, store
+-from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
++from skerry.base import BadInput, SkerryError, add_minutes, parse_length, percent, show_length
+ 
+ GAP_DM = 5  # between vehicles on the deck
++HOLD_MINUTES = 24 * 60
+ TAKEN = ("booked", "checked_in")  # these take up places
+ VEHICLES = ("bike", "car", "van")
+ 
+@@ -64,10 +65,13 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def make(data, now, sid, name, contact, party, vehicle, rates, hold=False):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+-    pay(booking, now, "fare", fares.total(rates, party))
++    if hold:
++        booking["hold_until"] = add_minutes(now, HOLD_MINUTES)
++    else:
++        pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..53994b5 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -76,12 +76,18 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait, args.hold)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
++    if args.hold:
++        return [f"{item['id']} held until {show_time(item['hold_until'])}"]
+     return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
+ 
+ 
++def cmd_pay(data, now, args):
++    return [f"{args.booking} paid, {show_money(desk.pay(data, now, args.booking))}"]
++
++
+ def cmd_change(data, now, args):
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+@@ -209,7 +215,9 @@ def build_parser():
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
++    c.add_argument("--hold", action="store_true")
+     add_party(c)
++    add(commands, "pay", cmd_pay, changes=True).add_argument("booking")
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..e07142d 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,7 +26,7 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
++def book(data, now, sid, name, contact, party, vehicle, wait=False, hold=False):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
+@@ -39,11 +39,26 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     rates = fares.rates_for(data, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+-    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
++    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates, hold)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+     return "booking", booking
+ 
+ 
++def pay(data, now, bid):
++    """Takes the money for a booking made with --hold."""
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking)
++    if not booking.get("hold_until"):
++        raise SkerryError(f"{bid} is paid already")
++    if now > booking["hold_until"]:
++        raise SkerryError(f"the hold of {bid} has ended")
++    cents = fares.total(booking["rates"], booking["party"])
++    bookings.pay(booking, now, "fare", cents)
++    del booking["hold_until"]
++    store.note(data, now, "pay", bid, cents=cents)
++    return cents
++
++
+ def change(data, now, bid, sid):
+     """Moves a booking to another sailing. Returns what is to pay, and who came off the waiting list."""
+     booking = store.find(data["bookings"], bid, "booking")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..9ada089 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -16,6 +16,13 @@ class Booking(Case):
+         self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
++    def test_hold_and_pay(self):
++        self.book("S001", "Ada Holm", 2, "--hold")
++        self.assertEqual(self.booking("B0001")["payments"], [])
++        self.refused("pay", "B0001", now="2031-04-02 11:01")
++        self.ok("pay", "B0001", now="2031-04-02 10:00")
++        self.assertEqual(self.booking("B0001")["payments"][0]["cents"], 2500)
++
+     def test_book_needs_adult(self):
+         self.refused("book", "S001", "--name", "Ada", "--contact", "x", "--adults", 0, "--children", 1)
+ 
