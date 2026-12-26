@@ -27,6 +27,17 @@ For developers with a project on GitHub that has tests, who plan in small slices
 
 ## Setting up a project
 
+**[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, also how to remove it again. In short: put
+the commands `hopper` and `servo` in your `PATH`, from clones of the lean branches, and install the plugins `jig-lean` and `hopper` for the project:
+
+```sh
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/v0-lean/.claude-plugin/marketplace.json
+claude plugin install hopper@hopper --scope local
+```
+
+Then type `/hopper:setup` in Claude Code. The skill writes `servo.json`, `hopper.json` and the workflow, tries them for free, and asks before it changes anything that exists.
+The rest of this section is for doing it by hand.
+
 You need a Mac, git, Python 3.9 or later, Claude Code and `gh`, both logged in, the plugin `jig-lean`, and a clone of a project on GitHub that is set up for
 [servo](https://github.com/ramboz/servo/blob/v1-lean/check/README.md). Its `servo.json` has to name `hopper/**` in `workers`, and for the review your GitHub login in `owners`.
 
@@ -57,13 +68,13 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd`, `minutes` | the cap for one try. A slice gets at most two |
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
-| `tools` | folders outside the project that the worker may read, such as a Python installed elsewhere. Optional |
+| `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but outside the walls |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green. What was not reviewed is left to you |
 
 ## Commands
 
-Run them in your clone of the project, with `python3 /path/to/hopper/hosts/claude/bin/hopper` in place of `hopper`.
+Run them in your clone of the project. The command is `hosts/claude/bin/hopper` in a clone of hopper.
 
 | Command | What it does |
 |---|---|
@@ -81,6 +92,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 ## Honest limits
 
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
+- **A worker can't open a port**, not even on your own computer. Tests that start a server fail behind the walls.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.

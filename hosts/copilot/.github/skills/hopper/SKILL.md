@@ -24,7 +24,7 @@ folder this skill was loaded from.
 - **It costs money.** Each try may cost up to `max_usd`, a slice has at most two, each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
   user asks for it, or a schedule that they set up does.
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
-  them unless the user asks.
+  them unless the user asks. In Claude Code, the skill `setup` does it with them.
 - **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
   another command for servo, and `$HOPPER_JIG` another folder for the plugin.
 - It takes a while: for each try up to `minutes` for the worker, the same again for `setup`, and then the check and the review. Wait for it in the

@@ -62,7 +62,7 @@ included.
 | `bench/walls/` | the attempts to break out |
 | `bench/lean/` | the comparison of 2026-12-25 that led to the lean version |
 | `tests/` | tests with pytest |
-| `skills/hopper/`, `scripts/` | the skill, and the scripts that package and release |
+| `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
 Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 900 lines, without empty ones.

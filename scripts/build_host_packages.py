@@ -2,7 +2,7 @@
 """Build hopper's committed host packages (Claude Code, Codex, Copilot CLI) from one source.
 
 Source: the `hopper/` package, `skills/hopper/` (one SKILL.md plus a wake recipe per
-host), LICENSE, and the root Claude and Codex plugin manifests. `--check` rebuilds into
+host), `skills/setup/` (Claude Code only), LICENSE, and the root Claude and Codex plugin manifests. `--check` rebuilds into
 a scratch directory and names every file that differs from the committed `hosts/`.
 """
 
@@ -86,6 +86,9 @@ def build_package(src, pkg, host):
     wake = (src / f"skills/hopper/wake/{host}.md").read_text().strip()
     write(pkg / skill_dir / "SKILL.md", skill.replace("{{WAKE}}", wake).replace("{{HOPPER}}", cli)
           .replace("{{CLI_NOTE}}\n", CLI_NOTE.get(host, "")))
+    if host == "claude":  # setting a project up needs Claude Code on this computer anyway, as the worker does
+        for path in sorted(p for p in (src / "skills/setup").iterdir() if p.is_file()):
+            write(pkg / "skills/setup" / path.name, path.read_bytes())
     if host == "copilot":
         claude = json.loads((src / ".claude-plugin/plugin.json").read_text())
         data = dump({"name": claude["name"], "version": claude["version"],
