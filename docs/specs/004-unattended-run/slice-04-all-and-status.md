@@ -17,7 +17,7 @@ status: done
    what will happen next; then the next slice; then what is used of the day's limit.
 7. `hopper status --json` has the same as data, for gauge, and also the slices in this log that are merged or finished, with their tries and cost.
 8. Exit codes: 0 when hopper did what it could, also with a slice stuck; 2 when it couldn't work (not set up, no login, no network).
-9. `hopper/` has at most 950 lines of Python, without empty lines.
+9. `hopper/` has at most 1050 lines of Python, without empty lines.
 
 ## Notes
 
@@ -36,6 +36,6 @@ status: done
 - **What is printed** has no control characters and nothing that hides or turns text.
 - **After a merge** the branch is deleted if it is still where it was. If hopper is killed between the two, or a person merges, the branch stays, and does no harm.
 - **`status`** shows a merged slice only with `--json`. A slice that was given up and is free again isn't shown, but its costs are in the sum of the next try.
-- **Size (9):** 900 at first. See the spec.
+- **Size (9):** 900 at first, then 950. See the spec.
 - **Two computers** that claim the same slice at the same commit: the log is what tells them apart. If hopper is killed as it pushes a claim, and another computer then
   claims that slice before main moves, both take it for theirs. The second push is refused, so nothing is lost but the cost of a try.

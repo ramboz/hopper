@@ -121,7 +121,8 @@ class Project:
         if missing := {"hopper.json", "servo.json"} - texts.keys():
             raise Stop(f"not set up: there is no {' and no '.join(sorted(missing))} on {self.branch}")
         self.settings = settings(texts.pop("hopper.json"), self.branch)
-        if '"hopper/' not in (servo := texts.pop("servo.json")):
+        servo = texts.pop("servo.json")
+        if '"hopper/' not in servo:
             raise Stop(f"servo.json on {self.branch}: `workers` has to name `hopper/**`, or servo doesn't hold workers to their rules")
         self.review_cap, self.owners = 0, []
         with suppress(ValueError, KeyError, TypeError):  # servo itself says what is wrong with it

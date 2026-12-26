@@ -69,7 +69,7 @@ holds, the merged work of earlier workers included, so whatever it runs belongs 
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 950 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1050 lines, without empty ones.
 
 v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).

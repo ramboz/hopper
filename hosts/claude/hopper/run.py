@@ -244,7 +244,8 @@ class Hopper:
         wrong, stopped = self.look(piece, state.base, state.heads[-1])
         if wrong:
             return self.failed(piece, state.tries, wrong)
-        branch, cost, title = f"hopper/{piece.id}", state.taken["cost"], self.title(piece, stopped)
+        branch, cost = f"hopper/{piece.id}", state.taken["cost"]
+        title = self.title(piece, stopped)
         body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
                 + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
                 + "Built by hopper with nobody present. No person has looked at it yet.")
@@ -288,7 +289,8 @@ class Hopper:
             code, out, err = worker.supervise(servo("review", str(state.pull), "--json"), self.project.repo, None, 65)
             answer = json.loads(out)
             cost = answer["cost_usd"] if is_amount(answer["cost_usd"]) else None
-            verdict, why, reviewed = (code, answer["verdict"], answer["commit"] == state.heads[-1]), answer["why"], answer["round"] > 0
+            verdict, why = (code, answer["verdict"], answer["commit"] == state.heads[-1]), answer["why"]
+            reviewed = answer["round"] > 0
             blockers = "\n".join(["The review found:", *answer["blockers"]])
         except (ValueError, KeyError, TypeError):
             verdict, why = None, f"no clear answer from `servo review`: {last_line(err)}"
@@ -368,7 +370,8 @@ class Hopper:
 
     def status(self, as_json):
         self.project.read()
-        rows, free, used, limit = self.rows(), self.project.choose()[0], round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
+        rows, free = self.rows(), self.project.choose()[0]
+        used, limit = round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
         if as_json:
             return print(json.dumps({"slices": rows, "next": free[0].id if free else None, "used_today_usd": used, "max_usd_per_day": limit,
                                      "unreadable_lines": self.log.unreadable}, indent=2))
