@@ -36,7 +36,7 @@ The plan replaces the old jig workflow on this branch.
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
 3. Run the tests and ruff. A result that you haven't seen is not a pass, and what can't be determined is reported as unknown.
-4. A fresh agent that hasn't seen your reasoning reviews the change against the slice, at most twice.
+4. A fresh agent that hasn't seen your reasoning reviews the change against the slice, at most twice. With a `servo.json` here, that is `servo review`, after the push.
 5. Set the slice to `done`. If the slice was wrong or silent somewhere, say what you chose under `## Notes`. Never weaken a criterion quietly.
 6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
@@ -52,11 +52,15 @@ from your computer in a file. Tests that need something like a token put it toge
 ## Tests
 
 ```bash
-python3 -m pytest -q                              # about 4 minutes; name a file in tests/ for one part
-uvx ruff@0.15.17 check .                          # style
+python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest==8.4.2 pytest-xdist==3.8.0 ruff==0.15.17    # once; a worker of hopper has it
+.venv/bin/python -m pytest -q -n 3 tests                # 5 minutes, so allow 10; name a file for one part
+.venv/bin/ruff check . --extend-exclude acceptance      # style
 python3 scripts/validate_manifests.py
-python3 scripts/build_host_packages.py --check    # after a change in hopper/ or skills/, run it without --check first
+python3 scripts/build_host_packages.py --check          # after a change in hopper/ or skills/, run it without --check first
 ```
 
+On `lean-pilot`, `acceptance/` has the tests of the slices in spec 005 and later, and every change comes in a pull request that servo judges. Behind the walls around a worker, 17 tests are skipped:
+servo runs them on GitHub.
+
 Python 3.9 has to work, with only the standard library. Tests use a stand-in for `claude`: a real one costs money and needs a cap that the plan allows. Pushing to
-this branch runs nothing on GitHub, so run the tests yourself.
+these branches runs nothing on GitHub, only a pull request does, so run the tests yourself.
