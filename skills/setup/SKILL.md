@@ -57,8 +57,8 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
     "lint": ".venv/bin/ruff check . --extend-exclude acceptance"
   },
   "run_tests": ".venv/bin/pytest -q --junitxml={report} {files}",
-  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "pyproject.toml", "**/conftest.py", "pytest.ini", ".pytest.ini",
-    "pytest.toml", ".pytest.toml", "setup.cfg", "setup.py", ".venv", "tox.ini", "pytest.py", "pytest/**",
+  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "**/pyproject.toml", "**/conftest.py", "**/pytest.ini",
+    "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/setup.cfg", "**/tox.ini", "**/ruff.toml", "**/.ruff.toml", "setup.py", ".venv", "pytest.py", "pytest/**",
     "**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"],
   "docs": ["docs/**", "*.md"],
   "tests": ["tests/**"],
@@ -115,7 +115,8 @@ name the packages already, or use another builder than setuptools, leave them as
 
 jest needs the package `jest-junit`: add ` && npm install --no-save jest-junit@16` to `setup` if the project doesn't have it. For Node, `owner_files` has, in
 place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`, `binding.gyp`, the scripts that `npm ci` runs, `tsconfig*.json`, and the
-settings of the runner and of babel (`vitest.config.*`, `vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`). ESLint: `--ignore-pattern 'acceptance/**'`.
+settings of the runner, of babel and of the linter (`vitest.config.*`, `vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`, `eslint.config.*`), each with `**/` in front: the settings
+nearest to a test win. ESLint: `--ignore-pattern 'acceptance/**'`.
 
 **`hopper.json`**. `max_usd` caps one try. A slice gets two tries with `model`, and if both fail, two more with the model and the cap of `escalate`, each with a review.
 So with these numbers a slice costs at most $13: $9 for the tries and $4 for the reviews. Most need one or two tries. `max_usd_per_day` holds first: a slice that would go

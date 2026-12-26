@@ -182,7 +182,7 @@ def test_setup_runs_nothing_that_a_worker_may_have_changed():
     servo = json.loads(text.split("```json\n")[1].split("```")[0])
     for command in [servo["setup"], *text.split("With uv:\n")[1].split("`")[1:2]]:
         assert "-m venv" in command and "-m pip" in command and command.count(" -m ") == command.count(" -I -m ")
-    assert {".venv", "setup.py", "pyproject.toml", "setup.cfg"} <= set(servo["owner_files"])
+    assert {".venv", "setup.py", "**/pyproject.toml", "**/setup.cfg"} <= set(servo["owner_files"])
     assert "`node_modules`" in text and "`binding.gyp`" in text
 
 
@@ -190,6 +190,16 @@ def test_no_worker_may_add_what_python_loads_before_the_tests():
     """Tried with `pip install -e .`: each of these in `src/` could stand in for the test runner."""
     servo = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
     assert {"**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"} <= set(servo["owner_files"])
+
+
+def test_no_worker_may_change_how_the_tests_run_from_a_subfolder():
+    """The settings nearest to a test win: with a new `tests/pytest.ini` or `src/ruff.toml`, a check that fails could pass."""
+    shown = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
+    ours = json.loads((SKILL.parents[1] / "servo.json").read_text())
+    names = ("conftest.py", "pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini", "ruff.toml",
+             ".ruff.toml")
+    for servo in (shown, ours):
+        assert {f"**/{name}" for name in names} <= set(servo["owner_files"])
 
 
 def test_the_job_that_runs_the_projects_code_has_no_right_to_write():
