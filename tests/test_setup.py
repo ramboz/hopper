@@ -125,7 +125,9 @@ def test_what_is_wrong_is_said(prove, more, reason):
 def test_the_skills_settings_are_ones_that_hopper_takes():
     blocks = [json.loads(b.split("```")[0]) for b in (SKILL / "SKILL.md").read_text().split("```json\n")[1:]]
     servo, hopper = blocks
-    assert project.settings(json.dumps(hopper))["merge"] == "owner"
+    wanted = project.settings(json.dumps(hopper))
+    assert wanted["merge"] == "owner" and (wanted["model"], servo["review"]["model"]) == ("claude-opus-5-6", "claude-sonnet-5-6")
+    assert 2 * (wanted["max_usd"] + 2 * servo["review"]["max_usd"]) <= wanted["max_usd_per_day"]  # one slice at its worst fits in a day
     assert "hopper/**" in servo["workers"] and servo["owners"]
 
 
@@ -137,6 +139,12 @@ def test_setup_runs_nothing_that_a_worker_may_have_changed():
         assert "-m venv" in command and "-m pip" in command and command.count(" -m ") == command.count(" -I -m ")
     assert {".venv", "setup.py", "pyproject.toml", "setup.cfg"} <= set(servo["owner_files"])
     assert "`node_modules`" in text and "`binding.gyp`" in text
+
+
+def test_no_worker_may_add_what_python_loads_before_the_tests():
+    """Tried with `pip install -e .`: each of these in `src/` could stand in for the test runner."""
+    servo = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
+    assert {"**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"} <= set(servo["owner_files"])
 
 
 def test_the_job_that_runs_the_projects_code_has_no_right_to_write():

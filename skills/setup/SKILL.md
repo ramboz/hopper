@@ -6,15 +6,19 @@ description: Set a project on GitHub up so that hopper can have its slices built
 # Set up a project for hopper and servo
 
 hopper has a worker build approved slices. servo checks each pull request by the rules on the main branch. Both read their settings from there.
-"Main" below is the default branch, whatever its name. Ask before you change a file or a setting that exists. Push, open a pull request and change
-anything on GitHub only after the user has said yes to that step.
+"Main" below is the default branch, whatever its name: put that name where a command says `MAIN`. Ask before you change a file or a setting that exists.
+Push, open a pull request and change anything on GitHub only after the user has said yes to that step.
 
 ## 1. Look, and change nothing
 
 - The computer: `uname` says Darwin, `servo --help` works, `gh auth status` has a login that may push to this project, and `claude plugin list` has
-  `jig-lean` and doesn't have `jig-v3`, `servo-v1` or another jig or servo enabled here. Say what is missing and stop.
+  `jig-lean` and doesn't have `jig-v3`, `servo-v1` or another jig or servo enabled here. Say what is missing, or how to turn the other one off here
+  (`claude plugin disable NAME --scope local`), and stop. If the project's own committed `.claude/settings.json` enables it, that is the user's file: say what
+  to change in it, ask, and go on if they say so.
 - The project: language, package manager and lockfile, the commands for tests and linter, the folders of tests and docs, `.gitignore`, the workflows,
-  `CODEOWNERS`, and any `servo.json`, `hopper.json`, `acceptance/` or `docs/specs/`. Run the tests once: they have to pass on main.
+  `CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, and any `servo.json`, `hopper.json`, `acceptance/` or `docs/specs/`. Run the tests once: they have to pass on main.
+- The other workflows run on hopper's pull requests too. That is fine. Only look whether one would be red on all of them, such as a check of titles: hopper's are
+  `feat(<folder of the spec, without its number>): … (001-01)`, or `fix(…): …`.
 - GitHub: `gh repo view --json nameWithOwner,defaultBranchRef,visibility`, `gh api repos/OWNER/REPO/rulesets`, and
   `gh api repos/OWNER/REPO/branches/MAIN/protection` (404 means none).
 
@@ -27,15 +31,18 @@ Say it plainly, and stop, if the project doesn't fit:
 | no tests that one command runs, or they fail today | nothing holds a worker to what is right |
 | not on github.com, or not on a Mac | servo runs in GitHub Actions, and the walls around a worker were tried on macOS only |
 | several projects in one repo, each with its own specs | hopper reads `docs/specs/` at the top only |
-| tests that need a login, a database, Docker, the internet, or **a server on a local port** | a worker has none of these, a port on `127.0.0.1` included. If it is only some of the tests, the user decides |
+| most tests need a login, a database, Docker, the internet, or **a server on a local port** | a worker has none of these, a port on `127.0.0.1` included |
 | tests that run on a Mac only, or packages that need a login to install | servo's job is on Ubuntu and has no login |
+
+**If only some tests can't run behind the walls**, because they need one of these, `ps`, or `/tmp` itself (`$TMPDIR` works), the user decides. What works: have
+such a test try what it needs, skip itself only where that fails, and say so in the skip's reason. Those that need a port, `ps` or `/tmp` still run in servo's job on GitHub.
 
 Tell the user, but go on: a rule that asks for approvals (the pull requests come from their own login, and nobody can approve their own), and a private
 repo on a free plan (GitHub has no branch rules there, so servo is advice). Slices on main that are `ready` and have `tests:` would be built.
 
 ## 2. Write the files
 
-Commit first what is the user's, or leave it alone. Then make the branch `setup/hopper` from main, with these three files. **`servo.json`**, here for Python:
+Leave alone what the user hasn't committed. Fetch, and make the branch `setup/hopper` from `origin/MAIN`, with these three files. **`servo.json`**, here for Python:
 
 ```json
 {
@@ -46,7 +53,8 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
   },
   "run_tests": ".venv/bin/pytest -q --junitxml={report} {files}",
   "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "pyproject.toml", "**/conftest.py", "pytest.ini", ".pytest.ini",
-    "pytest.toml", ".pytest.toml", "setup.cfg", "setup.py", ".venv", "tox.ini", "sitecustomize.py", "pytest.py", "pytest/**"],
+    "pytest.toml", ".pytest.toml", "setup.cfg", "setup.py", ".venv", "tox.ini", "pytest.py", "pytest/**",
+    "**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"],
   "docs": ["docs/**", "*.md"],
   "tests": ["tests/**"],
   "owners": ["the login that `gh api user --jq .login` prints"],
@@ -63,16 +71,27 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
   `acceptance/`**, as it has tests for what isn't built yet. If the project's plain test command or another workflow would run them, offer to change that.
 - **`run_tests`** runs one file, `{files}`, and writes a JUnit report to `{report}`. The runner's own settings have to find files in `acceptance/`.
 - **Run pytest as the program `.venv/bin/pytest`, with pip and with uv, never as `python -m pytest`.** The module form looks in the project's folder first,
-  so a new file `pluggy.py` there is loaded instead of a part of pytest and can report every test as passed. Tests that import the project from its folder
-  then need it installed, which `-e` does, and `uv sync` if there is a `[build-system]`, or `pythonpath = ["."]` under `[tool.pytest.ini_options]` in
-  `pyproject.toml`. Install it if you can: with `pythonpath`, a new file such as `readline.py` in the folder is still loaded instead of Python's own, and
-  can do the same.
+  so a new file `pluggy.py` there is loaded instead of a part of pytest and can report every test as passed.
+- **Tests that import the project** then need one of the ways in the table below. `pyproject.toml` is the user's file: offer the change. Install the project if you
+  can: with `pythonpath`, a new file such as `readline.py` in its folder is still loaded instead of Python's own. **Neither closes the gap for good.** The check doesn't
+  stop code that is written to deceive it. The review and the owner are there for that.
 - **`owner_files`** is all that can change how the tests run or what counts, such as `pyproject.toml`, which holds `pythonpath`. No worker may change these,
   and nobody together with code.
-  **Whatever `setup` runs belongs here too**: scripts, `setup.py`, a `Makefile`, the lockfile, `uv.toml`, a build backend in the project, and `.venv`,
-  as a committed one would be run. hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers
-  included. With `"merge": "auto"` nobody has looked at that code. Tell the user this before they choose `auto`.
+  **Whatever `setup` runs belongs here too**: scripts, `setup.py`, a `Makefile`, the lockfile, `requirements.txt`, `uv.toml`, a build backend in the project, and `.venv`,
+  as a committed one would be run. So do the project's scripts that `checks` call, or a worker could have them say that all is well.
+  hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers included.
+  With `"merge": "auto"` nobody has looked at that code. Tell the user this before they choose `auto`.
 - **`tests`** and **`docs`** are the project's folders. Take `**/*.test.*` if tests lie beside the code. Specs and decisions stay in `docs/`.
+
+| Python project | What its tests need to import it |
+|---|---|
+| in a folder `src` | `-e`, as above |
+| a package beside `tests/` | `-e`, and `packages = ["app"]` under `[tool.setuptools]`. Without it, setuptools finds `app` and `acceptance`, and stops |
+| single files, such as `app.py` | `-e`, and `py-modules = ["app"]` under `[tool.setuptools]`. Without it, they aren't found |
+| not to be installed, or without `pyproject.toml` | `pythonpath = ["."]` under `[tool.pytest.ini_options]`, and in `setup` the packages by name: `pytest ruff` in place of `-e '.[dev]'` |
+
+`-e` and `uv sync` need a `[build-system]` in `pyproject.toml`: `requires = ["setuptools"]` and `build-backend = "setuptools.build_meta"`. Without it, uv doesn't install the
+project, and pip puts the project's folder on Python's path during `setup`, which runs outside the walls. Without an extra `dev`, write `-e . pytest ruff`.
 
 | Node | `run_tests` | A check that leaves `acceptance/` alone |
 |---|---|---|
@@ -81,15 +100,15 @@ Commit first what is the user's, or leave it alone. Then make the branch `setup/
 | jest | `JEST_JUNIT_OUTPUT_FILE={report} node_modules/.bin/jest {files} --reporters=jest-junit` | `node_modules/.bin/jest --testPathIgnorePatterns /node_modules/ /acceptance/` |
 
 jest needs the package `jest-junit`: add ` && npm install --no-save jest-junit@16` to `setup` if the project doesn't have it. For Node, `owner_files` has, in
-place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`, `binding.gyp`, the scripts that `npm ci` runs, `tsconfig*.json`, and the settings of the runner and of babel (`vitest.config.*`,
-`vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`). ESLint: `--ignore-pattern 'acceptance/**'`.
+place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`, `binding.gyp`, the scripts that `npm ci` runs, `tsconfig*.json`, and the
+settings of the runner and of babel (`vitest.config.*`, `vite.config.*`, `jest.config.*`, `babel.config.*`, `.babelrc*`). ESLint: `--ignore-pattern 'acceptance/**'`.
 
-**`hopper.json`**. `max_usd` caps one try, and a slice gets at most two, each with a review:
+**`hopper.json`**. `max_usd` caps one try, and a slice gets at most two, each with a review. So with these numbers a slice costs at most $8:
 
 ```json
 {
-  "model": "claude-sonnet-5-6",
-  "max_usd": 2,
+  "model": "claude-opus-5-6",
+  "max_usd": 3,
   "max_usd_per_day": 10,
   "minutes": 30,
   "hosts": [],
@@ -97,6 +116,12 @@ place of the Python ones: `package.json`, the lockfile, `.npmrc`, `node_modules`
   "merge": "owner"
 }
 ```
+
+Why this model: in our demo, `claude-sonnet-5-6` left two of six slices stuck after several tries, and `claude-opus-5-6` got both merged, for about $0.70 a try instead of
+$0.25. That is a hint from one project. For small slices with clear limits, `claude-sonnet-5-6` is the cheaper choice. The review stays on it either way.
+
+**`AGENTS.md` and `CLAUDE.md`** go into the worker's prompt, so the test commands in them have to work behind the walls: `.venv/bin/…`, not `uvx` or the system's
+pytest. Offer to correct them, in a pull request of its own if `owner_files` names them.
 
 A worker reaches no program in the user's home folder. If the project's Python or Node is from pyenv, nvm or uv (`python3 -c 'import sys; print(sys.base_prefix)'`,
 `node -p process.execPath`), either one in `/opt/homebrew` or `/usr/local` will do, or name the folder of that version: `"tools": ["~/.pyenv/versions/3.12.4"]`,
@@ -115,15 +140,19 @@ folder, so that it fails without that file. Then run this with the name that the
 python3 "${CLAUDE_PLUGIN_ROOT}/skills/setup/prove.py" setup/hopper acceptance/test_999_01.py /path/to/that/test
 ```
 
-In copies, it has a pretend slice judged by `servo check --static`, by a full `servo check`, and by one that has to fail, and runs `setup` and each
-check behind the walls of a worker. No model is asked. It ends with "All is well.", or says what is wrong: correct that and run it again. Don't go on without it.
+In copies, it has a pretend slice judged by `servo check --static`, by a full `servo check`, and by one that has to fail. Then it runs `setup` as hopper does, and
+each check and the acceptance test behind the walls of a worker. No model is asked. It ends with "All is well.", or says what is wrong: correct that and run it again. Don't go on without it.
+
+It runs the project's tests three times, and says what it is doing and how long each part took. If they are slow, `pytest-xdist` helps (add it to the project, and
+`-n 4` to the commands). `timeout_minutes` in `servo.json` is for each command, and `minutes` in `hopper.json` for a whole try, in which a worker runs the tests more than
+once. A single command of a worker ends after 10 minutes, whatever the settings say, so split a slower suite into several `checks`.
 
 ## 4. The pull request
 
-Show the user the three files, and what each check does. If they say yes, push the branch and open a pull request. **Its check `servo` fails with "not set up"**,
-as main has no `servo.json` yet. That is right this once, and the user merges it. Then offer a trial on GitHub, as Ubuntu isn't this Mac: a pull request
-from main that only adds `servo-trial.txt`. `servo` has to pass, with the checks in its log, and `servo-review` has to say "nothing claimed". Then close it and delete its branch.
-If it fails, correct the files first, in another pull request.
+Show the user all that you changed, and what each check does. If they say yes, push the branch and open a pull request. **Its check `servo` fails with "not set up"**,
+as main has no `servo.json` yet. That is right this once, and the user merges it. Then offer a trial on GitHub, as Ubuntu isn't this Mac: a branch from
+the new `origin/MAIN` that only adds `servo-trial.txt`, and a pull request to `MAIN`. `servo` has to pass, with the checks in its log, and `servo-review` has to say
+"nothing claimed". Then close it and delete its branch. If it fails, correct the files first, in another pull request.
 
 ## 5. Branch rules, only after a clear yes
 
@@ -147,4 +176,4 @@ The last one has GitHub refuse a push with a token it knows. It is free for publ
 ## 6. Say what comes next
 
 Say what was set up, what wasn't and why. Next is a plan: the `spec` skill of jig-lean writes slices and their acceptance tests, and merging it is the approval. Then
-`hopper run` builds the first slice, for at most `max_usd` a try. Don't start it yourself.
+`hopper run` builds the first slice, for at most `max_usd` a try, and the review. Don't start it yourself.
