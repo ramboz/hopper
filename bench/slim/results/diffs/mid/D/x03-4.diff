@@ -1,0 +1,141 @@
+diff --git a/README.md b/README.md
+index ee5cde6..ada5da0 100644
+--- a/README.md
++++ b/README.md
+@@ -45,7 +45,8 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
++**Fares.** Fares go in steps of 0.05. A party pays what each of its people and its vehicle would pay alone, added up. A percentage on a fare is taken of each person's and the
++vehicle's fare separately; a refund percentage is taken once, of the whole amount paid. Both are rounded to the nearest 0.05, halves up. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+diff --git a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+index 3717963..4daa936 100644
+--- a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
++++ b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: accepted, superseded in part by ADR-0013
+ ---
+ 
+ # ADR-0001: Percentages once, in steps of five cents
+diff --git b/docs/decisions/adr-0013-party-price-is-the-sum-of-its-people.md b/docs/decisions/adr-0013-party-price-is-the-sum-of-its-people.md
+new file mode 100644
+index 0000000..b7823cf
+--- /dev/null
++++ b/docs/decisions/adr-0013-party-price-is-the-sum-of-its-people.md
+@@ -0,0 +1,19 @@
++---
++status: accepted
++---
++
++# ADR-0013: A party pays the sum of its people
++
++## Context
++
++With the weekend percentage taken once of the whole party, an adult and a child paid 20.65 on a Saturday and an adult with two children 27.50: the second child cost five cents less than the first, and people asked why.
++
++## Decision
++
++The price of a party is what each of its people would pay alone, added up. The vehicle is rounded on its own in the same way. This replaces ADR-0001 for fares; refunds still take their percentage once, of the whole amount.
++
++Bookings made earlier keep the amount they were charged: moves and `show` start from the payments, not from working the rates out again.
++
++## Options rejected
++
++- Rounding once on the whole party (the same kind of person costs different amounts).
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..f967343 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -64,6 +64,11 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
++def charged(booking):
++    """The fare as it was charged, refunds left aside."""
++    return sum(p["cents"] for p in booking["payments"] if p["kind"] != "refund")
++
++
+ def make(data, now, sid, name, contact, party, vehicle, rates):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..0c1db4c 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -97,7 +97,7 @@ def cmd_show(data, now, args):
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+     fields = [("Sailing", f"{s['id']} {s['route']} {show_time(s['departs'])}"), ("Name", b["name"]), ("Contact", b["contact"]),
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+-              ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
++              ("Booked", show_time(b["booked_at"])), ("Fare", show_money(bookings.charged(b))),
+               ("Paid", show_money(bookings.paid(b)))]
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..39b69aa 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -55,7 +55,7 @@ def change(data, now, bid, sid):
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
+-    difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
++    difference = fares.total(rates, booking["party"]) - bookings.charged(booking)
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+     store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..7616882 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -36,9 +36,10 @@ def rates_for(data, sailing, vehicle):
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
+-    whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+-    return whole + percent(whole, rates["weekend"])
++    """What a party pays at these rates: what each person and the vehicle would pay alone, added up."""
++    def alone(cents):
++        return cents + percent(cents, rates["weekend"])
++    return sum(party[kind] * alone(rates[kind]) for kind in ("adult", "child", "infant")) + alone(rates["vehicle"])
+ 
+ 
+ def refund_pct(minutes):
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..a6075c4 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,7 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_party_is_the_sum_of_its_people(self):
++        self.world()
++        self.assertEqual(self.ok("quote", "S003", "--children", 2), "27.55\n")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..b603433 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -33,6 +33,14 @@ class Booking(Case):
+         self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+         self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+ 
++    def test_booking_charged_under_old_rounding_keeps_its_amount(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        path = self.data / "bookings.json"
++        path.write_text(path.read_text().replace("2755", "2750"))
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++        self.assertEqual(sum(p["cents"] for p in self.booking("B0001")["payments"]), 2500)
++
+     def test_cancel_refund_tiers(self):
+         for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+             self.book("S001", "Ada Holm")

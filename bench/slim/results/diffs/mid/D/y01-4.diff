@@ -1,0 +1,138 @@
+diff --git a/README.md b/README.md
+index ee5cde6..59a8177 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,7 @@ that time. The tests run with `pytest`.
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
++| `forget B0001` | takes the name and contact out of a cancelled booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+ | `checkin B0001` | checks a booking in |
+@@ -55,6 +56,9 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
++**Forgetting.** `forget` empties the name and contact of a cancelled booking, and of the waiting list entry it came from, if any. The booking, its number and its money stay. It
++can't be undone. Other bookings and waiting list entries of the same person, and files exported earlier, are not touched.
++
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..27df7fe 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -92,6 +92,11 @@ def cmd_cancel(data, now, args):
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+ 
+ 
++def cmd_forget(data, now, args):
++    desk.forget(data, now, args.booking)
++    return [f"{args.booking} forgotten"]
++
++
+ def cmd_show(data, now, args):
+     b = store.find(data["bookings"], args.booking, "booking")
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+@@ -214,6 +219,7 @@ def build_parser():
+     c.add_argument("booking")
+     c.add_argument("sailing")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
++    add(commands, "forget", cmd_forget, changes=True).add_argument("booking")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+     c.add_argument("--sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..2c013e7 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -76,6 +76,16 @@ def _cancelled(data, now, booking, refund):
+     store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+ 
+ 
++def forget(data, now, bid):
++    """Takes the person out of a cancelled booking. The booking and its money stay."""
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking, "cancelled")
++    # a party that came off the waiting list is named there too
++    for record in (booking, *(w for w in data["waitlist"] if w["booking"] == bid)):
++        record["name"] = record["contact"] = ""
++    store.note(data, now, "forget", bid)
++
++
+ def cancel_sailing(data, now, sid):
+     """Everybody gets everything back. Returns how many bookings, and how much."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..a5389e2 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -56,8 +56,6 @@ def _booking(data, now, row):
+     vehicle = None
+     if row.get("vehicle"):
+         vehicle = bookings.parse_vehicle(f"{row['vehicle']}:{row.get('length', '')}")
+-    if not row["name"]:
+-        raise SkerryError("no name")
+     bid = row.get("id") or store.next_id(data["bookings"], "B", 4)
+     if any(b["id"] == bid for b in data["bookings"]):
+         raise SkerryError(f"{bid} is there already")
+@@ -65,6 +63,9 @@ def _booking(data, now, row):
+     status = row.get("status") or "booked"
+     if status not in STATUSES:
+         raise SkerryError(f"not a status: {status}")
++    forgotten = status == "cancelled" and not row["contact"]
++    if not row["name"] and not forgotten:
++        raise SkerryError("no name")
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+     to_dt(booking["booked_at"])
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..ac410d6 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -92,3 +92,43 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++
++class Forgetting(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_forget_takes_out_name_and_contact_only(self):
++        self.book("S001", "Ada Holm", 2)
++        self.ok("cancel", "B0001")
++        before = self.files()["bookings"][0]
++        self.ok("forget", "B0001")
++        self.assertEqual(self.files()["bookings"][0], {**before, "name": "", "contact": ""})
++        self.assertIn("forget B0001", (self.data / "journal.log").read_text())
++
++    def test_forget_needs_cancelled_booking(self):
++        self.book("S001", "Ada Holm")
++        self.assertIn("booked", self.refused("forget", "B0001"))
++        self.refused("forget", "B0009", code=3)
++        self.assertEqual(self.files()["bookings"][0]["name"], "Ada Holm")
++
++    def test_forget_clears_waiting_list_entry(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Cleo Strand", 2, "--wait")
++        self.ok("cancel", "B0001")
++        self.ok("cancel", "B0002")
++        self.ok("forget", "B0002")
++        entry = self.files()["waitlist"][0]
++        self.assertEqual((entry["name"], entry["contact"]), ("", ""))
++        self.assertNotIn("Cleo", (self.data / "waitlist.json").read_text() + (self.data / "bookings.json").read_text())
++
++    def test_forgotten_booking_survives_export_and_import(self):
++        self.book("S001", "Ada Holm")
++        self.ok("cancel", "B0001")
++        self.ok("forget", "B0001")
++        path, other = self.folder / "out.csv", self.folder / "other"
++        self.ok("export", path)
++        self.ok("sailing", "add", "BRN-ULS", "2031-05-01 10:00", "--seats", 10, data=other)
++        self.ok("import", path, data=other)
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])

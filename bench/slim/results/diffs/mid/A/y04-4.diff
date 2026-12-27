@@ -1,0 +1,92 @@
+diff --git a/README.md b/README.md
+index ee5cde6..0f0fe16 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,8 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import takes the good lines and leaves out the bad ones, printing the line number and the reason for each one left out; the exit code is still 0. A file that can't be
++read as CSV, such as one with a quote that is never closed, or that lacks a needed column, is refused whole. An import needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..f4b1465 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -145,7 +145,8 @@ def cmd_export(data, now, args):
+ 
+ 
+ def cmd_import(data, now, args):
+-    return [f"{exchange.read_file(data, now, args.file)} bookings read"]
++    count, left_out = exchange.read_file(data, now, args.file)
++    return [f"{count} bookings read", *(f"line {line} left out: {reason}" for line, reason in left_out)]
+ 
+ 
+ def cmd_journal(data, now, args):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..0902f8e 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -85,21 +85,31 @@ def _booking(data, now, row):
+ 
+ 
+ def read_file(data, now, path):
+-    """Adds the bookings of a file. Any fault stops all of it."""
++    """Adds the good lines of a file. Returns how many, and the line number and reason of each one left out."""
++    rows, end = [], 0
+     try:
+         with open(path, encoding="utf-8", newline="") as file:
+-            reader = csv.DictReader(file)
++            # strict: after a stray quote the lines can't be told apart, and would vanish into one
++            reader = csv.DictReader(file, strict=True)
+             missing = [c for c in NEEDED if c not in (reader.fieldnames or [])]
+-            rows = [(reader.line_num, row) for row in reader]
++            end = reader.line_num
++            for row in reader:
++                end = reader.line_num
++                rows.append((end, row))
+     except OSError as error:
+         raise BadInput(f"can't read {path}: {error.strerror}") from None
++    except csv.Error as error:
++        raise BadInput(f"can't read {path} from line {end + 1} on: {error}") from None
+     if missing:
+         raise BadInput(f"{path} has no column {', '.join(missing)}")
++    count, left_out = 0, []
+     for line, row in rows:
+         try:
+             booking = _booking(data, now, row)
+         except (SkerryError, ValueError) as error:
+-            raise SkerryError(f"line {line}: {error}") from None
++            left_out.append((line, str(error)))
++            continue
+         data["bookings"].append(booking)
+         store.note(data, now, "import", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]))
+-    return len(rows)
++        count += 1
++    return count, left_out
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..a8ee337 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -19,7 +19,15 @@ class Exchange(Case):
+         self.assertEqual(self.ok("import", self.file, data=other), "2 bookings read\n")
+         self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+ 
+-    def test_import_bad_line_writes_nothing(self):
+-        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+-        self.assertIn("line 3", self.refused("import", self.file))
++    def test_import_leaves_out_bad_lines(self):
++        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\nS001,Cy Berg,x,two\nS002,Di Ek,x,1\n")
++        out = self.ok("import", self.file).splitlines()
++        self.assertEqual(out[:2], ["2 bookings read", "line 3 left out: no sailing S009"])
++        self.assertTrue(out[2].startswith("line 4 left out: "), out)
++        self.assertEqual(len(out), 3)
++        self.assertEqual([(b["id"], b["name"]) for b in self.files()["bookings"]], [("B0001", "Ada Holm"), ("B0002", "Di Ek")])
++
++    def test_import_unclosed_quote_writes_nothing(self):
++        self.file.write_text('sailing,name,adults,contact\nS001,Ada Holm,2,x\nS001,Bo Lund,1,"x\nS001,Cy Berg,1,x\n')
++        self.assertIn("from line 3", self.refused("import", self.file, code=2))
+         self.assertEqual(self.files()["bookings"], [])
