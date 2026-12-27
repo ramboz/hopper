@@ -1,0 +1,145 @@
+diff --git a/README.md b/README.md
+index ee5cde6..664ecf0 100644
+--- a/README.md
++++ b/README.md
+@@ -45,7 +45,7 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
++**Fares.** Fares go in steps of 0.05. A percentage of a fare is taken for each person and for the vehicle separately, rounded to the nearest 0.05, halves up, and the results are added up: a party pays what its people would each pay alone. A refund percentage is taken once, of the whole amount paid. Fares agreed before this rule keep the old rounding, once of the whole amount. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+diff --git a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+index 3717963..0531ee7 100644
+--- a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
++++ b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: accepted, superseded for party fares by ADR-0013
+ ---
+ 
+ # ADR-0001: Percentages once, in steps of five cents
+diff --git b/docs/decisions/adr-0013-party-fare-is-the-sum-of-single-fares.md b/docs/decisions/adr-0013-party-fare-is-the-sum-of-single-fares.md
+new file mode 100644
+index 0000000..b60fcf3
+--- /dev/null
++++ b/docs/decisions/adr-0013-party-fare-is-the-sum-of-single-fares.md
+@@ -0,0 +1,20 @@
++---
++status: accepted
++---
++
++# ADR-0013: A party pays the sum of its single fares
++
++## Context
++
++On a Saturday an adult with one child paid 20.65 to Uls, with two children 27.50: the second child was five cents cheaper than the first, and people asked why.
++
++## Decision
++
++The weekend percentage is taken of each person's fare and of the vehicle's fare separately, rounded to the nearest 0.05, halves up, and the results are added up. This replaces ADR-0001 for party fares. The rest of ADR-0001 stands, including one rounding of the whole amount for refunds.
++
++Rates made under this rule carry `per_person=1`. Bookings and waiting entries without it keep the old rounding (ADR-0005).
++
++## Options rejected
++
++- One rounding of the whole party (ADR-0001: the same child costs different amounts in different parties).
++- Recalculating existing bookings (changes an agreed fare).
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..0861b23 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -6,7 +6,7 @@ from skerry import store
+ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ 
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+-RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
++RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend", "per_person")
+ WEEKEND_PCT = 10
+ 
+ 
+@@ -32,12 +32,16 @@ def rates_for(data, sailing, vehicle):
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
++    rates["per_person"] = 1
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+     """What a party pays at these rates."""
+-    whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
++    lines = [(party[kind], rates[kind]) for kind in ("adult", "child", "infant")] + [(1, rates["vehicle"])]
++    if rates["per_person"]:  # each person and the vehicle rounded alone, then added up
++        return sum(count * (rate + percent(rate, rates["weekend"])) for count, rate in lines)
++    whole = sum(count * rate for count, rate in lines)  # fares agreed before ADR-0013
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..db2407d 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -14,6 +14,7 @@ def upgrade_booking(booking):
+     booking["party"].setdefault("infant", 0)
+     booking["rates"].setdefault("infant", 0)
+     booking["rates"].setdefault("weekend", 0)
++    booking["rates"].setdefault("per_person", 0)
+     if "payments" not in booking:
+         booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
+     return booking
+@@ -26,6 +27,8 @@ def load(folder):
+         empty = {} if name == "fares" else []
+         data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+     data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
++    for entry in data["waitlist"]:
++        entry["rates"].setdefault("per_person", 0)  # joined before ADR-0013
+     return data
+ 
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..8c1af9c 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -1,6 +1,6 @@
+ import unittest
+ 
+-from skerry import base
++from skerry import base, store
+ from tests.helpers import Case
+ 
+ 
+@@ -50,3 +50,17 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_is_the_sum_of_single_fares(self):
++        self.world()
++        self.assertEqual(self.ok("quote", "S003", "--children", 2), "27.55\n")
++
++    def test_fare_agreed_under_the_old_rounding_stays(self):
++        self.world()
++        self.book("S003", "Ada", 1, "--children", 2)
++        data = self.files()
++        booking = data["bookings"][0]
++        del booking["rates"]["per_person"]
++        booking["payments"][0]["cents"] = 2750
++        store.save(self.data, data)
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..f67cc2a 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -12,7 +12,7 @@ class Booking(Case):
+     def test_book_stores_rates_and_payment(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+         booking = self.booking("B0001")
+-        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
++        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0, "per_person": 1})
+         self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
