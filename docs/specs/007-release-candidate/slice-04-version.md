@@ -31,3 +31,9 @@ hopper 0.1 had other commands. A schedule that still uses them now gets a genera
 
 - `test_the_status` in `tests/test_all.py` has a claim of another computer. Its line gets the reason. No other test of today has to change.
 - README.md, under "Commands", gets `hopper --version`.
+
+## Notes
+
+- The first try was refused by the check `unit`, rightly. The acceptance test of criterion 1 runs the three packages in `hosts/`, which leaves `__pycache__` there, and `tests/test_release.py` then counted
+  that bytecode as part of a package. The release zips and `build_host_packages.py --check` leave it out, so the test now does too. It was not a criterion that changed what the test checks: the test
+  depended on whether a package had been run in the checkout.
