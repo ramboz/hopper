@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from hopper import walls
+
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.pop("HOPPER_BRANCH", None)  # that of whoever runs a pilot, and the tests
 os.environ.pop("CLAUDE_CONFIG_DIR", None)  # or their plugins would be found
@@ -20,10 +22,18 @@ REVIEW = {"model": MODEL, "max_usd": 0.5}
 GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
-# Runs act.py beside it, which plays the worker: `cost`, `subtype` and `code` may be set, or `build()` called.
+# The version that the walls were last tried with, once hopper knows it (slice 007-02).
+TRIED = getattr(walls, "TRIED", "2.1.339")
+
+# Runs act.py beside it, which plays the worker: `cost`, `subtype` and `code` may be set, or `build()` called. Asked for its version, it says
+# what version.json beside it has, and that is no call.
 CLAUDE = '''
 import json, os, pathlib, re, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent
+if sys.argv[1:] == ["--version"]:
+    text, code = json.loads((here / "version.json").read_text())
+    print(text)
+    sys.exit(code)
 prompt = sys.stdin.read()
 def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -202,10 +212,11 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.skip(reason="needs more than the walls around a worker let through"))
 
 
-# hopper, but without the pauses between its questions to GitHub.
-QUICK = BEHIND_WALLS * WALLED + """import sys
+# hopper, but without the pauses between its questions to GitHub, and on a Mac, whatever this is: servo runs these tests on Ubuntu.
+QUICK = BEHIND_WALLS * WALLED + """import os, sys
 import hopper.run
 from hopper.cli import main
+sys.platform = os.environ.get("TEST_PLATFORM", "darwin")
 hopper.run.PAUSE, hopper.run.POLLS = 0, 3
 sys.exit(main(sys.argv[1:]))"""
 
@@ -233,6 +244,7 @@ class World:
         if WALLED:
             (self.bin / "ps").symlink_to("/usr/bin/true")
         self.act("build()")
+        self.version(f"{TRIED} (Claude Code)")
         self.plugin = tmp / "plugin"
         (self.plugin / ".claude-plugin").mkdir(parents=True)
         (self.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-lean"}')
@@ -263,6 +275,10 @@ class World:
 
     def act(self, code):
         (self.bin / "act.py").write_text(code)
+
+    def version(self, text, code=0):
+        """What `claude --version` prints, and its exit code."""
+        (self.bin / "version.json").write_text(json.dumps([text, code]))
 
     def start(self, *args, cwd=None, **env):
         return subprocess.Popen([sys.executable, "-c", QUICK, *args], cwd=cwd or self.work, text=True,

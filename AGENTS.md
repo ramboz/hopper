@@ -53,11 +53,18 @@ from your computer in a file. Tests that need something like a token put it toge
 
 ```bash
 python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q pytest==8.4.2 pytest-xdist==3.8.0 ruff==0.15.17    # once; a worker of hopper has it
-.venv/bin/pytest -q -n 3 tests                          # 5 minutes, so allow 10; name a file for one part
-.venv/bin/ruff check . --extend-exclude acceptance      # style
+.venv/bin/pytest -q -n 3 tests/test_choose.py            # one file: what you need while you build
+.venv/bin/pytest -q -n 3 tests --ignore=tests/test_all.py --ignore=tests/test_finish.py --ignore=tests/test_behind.py --ignore=tests/test_try.py    # all of them, in three parts
+.venv/bin/pytest -q -n 3 tests/test_all.py tests/test_finish.py
+.venv/bin/pytest -q -n 3 tests/test_behind.py tests/test_try.py
+.venv/bin/pytest -q -n 3 acceptance/test_007_01.py        # the acceptance tests of one slice, in a call of their own
+.venv/bin/ruff check --no-respect-gitignore . --extend-exclude acceptance    # style. It names files that git ignores too
 python3 scripts/validate_manifests.py
 python3 scripts/build_host_packages.py --check          # after a change in hopper/ or skills/, run it without --check first
 ```
+
+While you build, run single files. Run the three parts and the rest once, at the end. A part takes several minutes, so give every command of pytest a timeout of 10 minutes: the usual 2 stop it halfway,
+and a run that was stopped is not a pass.
 
 `acceptance/` has the tests of the slices in spec 005 and later. Behind the walls around a worker, 17 tests are skipped:
 servo runs them on GitHub.
