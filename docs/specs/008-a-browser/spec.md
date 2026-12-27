@@ -13,7 +13,7 @@ one of them.
 
 | # | Slice | Depends on |
 |---|---|---|
-| 01 | [Tests that need a browser](slice-01-browser.md) | 007-02, 007-03, 007-04 |
+| 01 | [Tests that need a browser](slice-01-browser.md) | 007-03, 007-04 |
 
 One slice, as none of its parts is of use alone: without the walls it isn't safe, and without `prove.py` a project can't be set up with it. It comes after spec 007 because it says what is missing in the way of 007-01, and changes the
 same files.
