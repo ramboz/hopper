@@ -4,7 +4,7 @@ tests: acceptance/test_007_04.py
 needs: 007-01
 ---
 
-# 007-04: `hopper --version`, and plain words for the commands of 0.1
+# 007-04: Add `hopper --version`, and plain words for the commands of 0.1
 
 hopper 0.1 had other commands. A schedule that still uses them now gets a general message about wrong arguments at each start.
 

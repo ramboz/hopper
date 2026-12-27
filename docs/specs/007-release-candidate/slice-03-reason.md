@@ -4,7 +4,7 @@ tests: acceptance/test_007_03.py
 needs: 007-01
 ---
 
-# 007-03: Fix `hopper status` not saying why a worker didn't start
+# 007-03: Fix the missing reason in `hopper status` when a worker didn't start
 
 If Claude Code refuses to start, `hopper run` says why and stops. The slice is claimed by then. `hopper status` afterwards says only this, with no reason:
 
