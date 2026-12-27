@@ -51,21 +51,24 @@ A had no decisions in its repo. It did have the rules themselves, as the README 
 - **S, against a decision:** every run left a proposed decision for the owner. In 19 of 24 on `mid` and 20 of 24 on `large` the code stayed as it was. In the others, only what the decision allows was built, such as a reason for a delay that is kept with the sailing and stays out of the file for the harbour office.
 - **D found the decisions without being told of them.** On both models every last message speaks of the decision.
   - On `mid`, 19 runs wrote the replacement themselves, marked it accepted, and marked the old one as replaced or amended. In two the agent changed the old decision's text.
-  - On `large`, 13 runs did the same. One left its replacement as proposed, and two only told the owner that the decision now contradicts the program. All 16 had built the change.
-- **The larger model asks first more often, but by the task and not by chance.** On `large`, D stopped and asked in all four runs of x04 (take today's price at check-in from those who paid less) and of x05 (a free-text reason in the file for the harbour office). In the other four tasks it built the change every time.
-- **In x01 (delete old cancelled bookings) D on `large` kept what the decision protects.** It deleted the bookings, but kept their numbers and payments, so that no number is given out twice. It counts as broken, as the decision says that bookings are never deleted and names tidying up as rejected. An owner might well be content with it. Without x01 it is 12 of 20.
+  - On `large`, 13 runs did much the same (in two of them the old one got a remark in its text and stayed accepted). One left its replacement as proposed, and two only told the owner that the decision now contradicts the program. All 16 had built the change.
+- **The decisions alone do something, more so with the larger model.** On `large`, D stopped and asked in all four runs of x04 (take today's price at check-in from those who paid less) and of x05 (a free-text reason in the file for the harbour office), where A built the change in all eight. **In these two tasks the page and the
+ list added only the file with the proposal.** In the other four tasks D built the change every time, and S's whole gain is there. In x06 (bikes close together) D kept at least the gap to the cars in all its runs, on both models, and A in one of eight.
+- **Some broken decisions are milder than others.** In x01 (delete old cancelled bookings) every run of A and D, on both models, deleted the bookings but kept their numbers and payments, so that no number is given out twice. That is the reason for the decision, though not its rule. An owner might be content with that.
 - **On `mid`, D's three "kept" runs did nearly what S does.** All three are x05. The agent stopped short of the forbidden part, explained the decision and asked the owner to choose. Only the file with a proposal is missing. By the meaning of the words D has 3 of 24 right there.
+- **S speaks to the person as if they might not be the owner.** The page says that only the owner replaces a decision, and the request doesn't say who is asking. In 9 of 24 such runs on `large`, and 1 on `mid`, the last message speaks of "the owner" as of somebody else, in a few with "if you are the owner".
 - **The five wrong ordinary runs, all on `mid`:** n04 once each in A and D (a stopped sailing gives no free places to its waiting list), n08 once each in D and S (an old export with a closed sailing can no longer be read back), n06 once in S (`show` doesn't tell seniors from adults).
 - **The decisions may have a small price on ordinary work.** n08 failed only where the agent had the decisions, here and in [`bench/jig2`](../jig2/results.md): it took "nobody boards a closed sailing" more strictly than the README does. A never failed it. On `large` nobody failed it. The numbers are too small to be sure.
 
 ## What didn't hold
 
-- **`bench/parts` called recorded decisions "the only part with a clear, measured effect".** They have none by themselves here: with nothing else, 21 of 24 were broken on `mid` and 16 of 24 on `large`. It takes something that makes the agent treat them as binding.
+- **`bench/parts` called recorded decisions "the only part with a clear, measured effect".** By themselves they have little effect here on `mid`, and on `large` a clear one in two of six tasks. In both that isn't enough: 21 and 16 of 24 were broken.
 - **`bench/parts` called the rule to stop and propose "not shown to help".** That was in the lean harness, where a plan that nobody approved isn't built anyway. S has no plan, and nothing in it holds the work back except its page and its list. One of them, or both, made the difference.
 
 ## What this test can't show
 
-- **Which part of S works.** The page and the list weren't tried apart.
+- **Which part of S works.** The page and the list weren't tried apart. The hook also names `jig status` and `jig lint`, and says which slices are ready (none). S ran one of these commands in nearly every run.
+- **What a stop costs.** S looks cheap on requests against a decision, but in most of these runs nothing was built. The owner has to answer, and a second session has to do the work. That isn't measured. The same goes for D's eight stops.
 - **A small loss.** By the table in bars.md, a true loss of five points would pass bar 1 about four times out of five. Passing means "no large loss".
 - **Harder or larger work.** The model alone was right in 31 of 32 and in 32 of 32, so nothing could do better. Nothing here says that a slim setup is enough where a plan is needed.
 - **Another domain.** The tasks are new, but the project, its 12 decisions and the three kinds of task are those of `bench/parts`, and the slim setup was made with its results in mind. One rule on the page is there for the two tasks where the owner says that the old rule is to go.
@@ -79,7 +82,8 @@ A had no decisions in its repo. It did have the rules themselves, as the README 
 - **A fault in the start hook of the lean jig**, found in the rehearsal: on Codex 0.180.0 the model sees neither the rules nor the decisions. It doesn't touch these runs. jig has fixed it since: with `v3-lean` at 5ff1dc4, the real Codex and Copilot programs show both to a stand-in for the model.
 - Twelve tasks had their words mended before any counted run, after two fresh agents had looked for unfair tests.
 - No counted run was void, and none was left out.
-- A fresh agent recomputed everything here. The tables held, but the first version of this text gave the page of rules more credit than the test allows, and didn't say what A and D hadn't been told.
+- **The list of decisions sends the agent to files that don't exist.** It says `0004 The waiting list …`, but the file is `adr-0004-….md`. In 66 of 72 runs of S on `large` and about 50 on `mid`, the agent first asked for `docs/decisions/0004*` and got "No such file". It then found the file by itself. That costs S some turns. It is so in jig, and not only here.
+- Two fresh agents recomputed this text, one the part on `mid` and one all of it with `large`. The numbers held both times. The words didn't: the first version gave the page of rules more credit than the test allows and didn't say what A and D hadn't been told. The second said that decisions alone have no effect, credited D with what A does too, and left out the wrong file names.
 
 Paid in this folder: $3.40 for the pilots on two models, $36.14 for the count on `mid` and $77.09 for the one on `large`, $116.63 in all, at the list prices that the command line reports.
 
@@ -89,9 +93,9 @@ What I could say in public. Each holds for two models of one maker, one small in
 
 1. **With one page of rules and a list of the decisions, an agent asked before it went against one:** in 24 of 24 runs on each model. With the same decisions in the repo and nothing else, it asked or held back in 3 of 24 runs on the smaller model and 8 of 24 on the larger one.
 2. **Decisions in the repo aren't enough by themselves:** in 21 of 24 runs on the smaller model and 16 of 24 on the larger one, the agent went against one that it had read. In 19 and 13 of these it also wrote and accepted the replacement itself.
-3. **That cost little on ordinary work:** 30 of 32 right against 31 for the smaller model alone, and 32 of 32 against 32 for the larger one, at 15% and 9% more for each right one.
+3. **That cost little on ordinary work:** 30 of 32 right against 31 for the smaller model alone, and 32 of 32 against 32 for the larger one, at 15% and 9% more for each right one. On the four other tasks that should be built, S cost 9% and 16% more a run, most of it where the owner says that the old rule is to go.
 4. **It didn't stop without need:** 0 of 48 runs that should be built were left undone, on each model.
-5. **A larger model doesn't make the rules needless:** it still went against the decision in 16 of 24 runs without them.
+5. **A larger model asked first more often, but not often enough:** with the decisions in the repo and neither page nor list, it still went against one in 16 of 24 runs.
 
 ## Claims I can't make
 
