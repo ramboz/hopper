@@ -1,0 +1,267 @@
+diff --git a/README.md b/README.md
+index 094ad35..e9e7e95 100644
+--- a/README.md
++++ b/README.md
+@@ -99,22 +99,22 @@ This example is shortened: there are a few more keys. `state` is `merged`, `wait
+ ## `gauge spend`
+ 
+ ```sh
+-gauge spend [--by DIMS] [--since YYYY-MM-DD] [--host claude|copilot|codex]
++gauge spend [--by DIMS] [--since YYYY-MM-DD] [--tool claude|copilot|codex]
+             [--project OWNER/NAME] [--json | --md]
+ ```
+ 
+-`DIMS` is a comma list of `project`, `activity`, `release`, `spec`, `slice`, `host`, `model`, `agent`, `skill`, `session` and `month`. Without it you get
++`DIMS` is a comma list of `project`, `activity`, `release`, `spec`, `slice`, `tool`, `model`, `agent`, `skill`, `session` and `month`. Without it you get
+ `project,activity`.
+ 
+-- Each host has its own table and unit: Claude Code in USD, Copilot CLI in credits, Codex in tokens. They are never added together.
++- Each tool has its own table and unit: Claude Code in USD, Copilot CLI in credits, Codex in tokens. They are never added together.
+ - What can't be tied to anything is `unattributed`.
+-- A session that the host hasn't priced yet is counted in `not_yet_priced`, never as zero.
++- A session that the tool hasn't priced yet is counted in `not_yet_priced`, never as zero.
+ 
+ `--json` prints one object:
+ 
+ ```json
+ {"v": 1, "by": ["spec", "slice"],
+- "hosts": {
++ "tools": {
+   "claude": {"unit": "usd", "total": 1.5, "sessions": 2,
+              "groups": [{"key": {"spec": "007", "slice": "007-02"},
+                          "amount": 1.2, "share": 0.8, "calls": 3, "sessions": 1}],
+@@ -179,9 +179,9 @@ the first one is ready you see `gauge · owner/name · …`. `--live` works it o
+   which only `gauge report` reads.
+ - **hopper's log is on the computer it ran on.** `gauge report` shows the pull requests of another computer, but not their tries and costs.
+ - **The log can't tell a running hopper from one that was killed** during a try or a review. The report says until when the run may last.
+-- **Amounts are what the host reported.** With a subscription that is an estimate, not a bill.
++- **Amounts are what the tool reported.** With a subscription that is an estimate, not a bill.
+ - **Tying a session to a slice is a best guess** when only the text of the request points to it. The report says how much rests on that.
+-- **It needs the session logs.** What the host has deleted is not counted.
++- **It needs the session logs.** What the tool has deleted is not counted.
+ 
+ ## Read more
+ 
+diff --git a/docs/product-vision.md b/docs/product-vision.md
+index 05718fb..af42fbe 100644
+--- a/docs/product-vision.md
++++ b/docs/product-vision.md
+@@ -26,7 +26,7 @@ only shows spending.
+ 1. **Read only.** gauge never writes to a project, a log or GitHub. It only keeps a cache of its own, so you can run it at any time.
+ 2. **Unknown, never zero.** A cost that nobody reported, or work that can't be tied to a slice, is shown as unknown or `unattributed`. It is never left out in
+    silence and never counted as nothing.
+-3. **No prices of its own.** An amount is what the agent's host reported, in the host's own unit. Units are never converted or added together.
++3. **No prices of its own.** An amount is what the agent's tool reported, in the tool's own unit. Units are never converted or added together.
+ 4. **Private.** Spending and session logs belong to the owner. Reports never print the folder of a session.
+ 5. **No screen of its own.** It prints tables for people and JSON for tools. Your agent shows them in the chat.
+ 
+diff --git a/gauge/cli.py b/gauge/cli.py
+index e3bc865..0d99e94 100644
+--- a/gauge/cli.py
++++ b/gauge/cli.py
+@@ -10,6 +10,7 @@ from gauge import __version__, cost, registry, report, rollup, spend, status, st
+ 
+ def _dims(text: str) -> list:
+     dims = [d.strip() for d in text.split(",") if d.strip()]
++    dims = ["tool" if d == "host" else d for d in dims]  # its name until "tool"
+     unknown = [d for d in dims if d not in rollup.DIMS]
+     if unknown or not dims:
+         raise ValueError(f"gauge spend: unknown dimension {', '.join(unknown) or text!r}; "
+@@ -23,14 +24,14 @@ def run_spend(args) -> int:
+     except ValueError as e:
+         print(e, file=sys.stderr)
+         return 2
+-    got = spend.collect(since=args.since, host=args.host)
++    got = spend.collect(since=args.since, host=args.tool)
+     if args.project and args.project not in {p["id"] for p in registry.load()}:
+         got["warnings"].append(f"spend: project {args.project} is not in the registry")
+     records = got["records"]
+     if args.project:
+         records = [r for r in records if r.get("project") == args.project]
+     pending = spend.pending(got["unpriced"], args.project)
+-    shown = (args.host,) if args.host else rollup.HOSTS
++    shown = (args.tool,) if args.tool else rollup.TOOLS
+     try:
+         report = rollup.rollup(records, pending, by, got["warnings"], shown)
+     except rollup.MixedUnits as e:
+@@ -73,7 +74,9 @@ def main(argv=None):
+                          help=f"comma list of: {', '.join(rollup.DIMS)} "
+                               f"(default: {','.join(rollup.DEFAULT_BY)})")
+     p_spend.add_argument("--since", metavar="YYYY-MM-DD")
+-    p_spend.add_argument("--host", choices=rollup.HOSTS)
++    p_spend.add_argument("--tool", choices=rollup.TOOLS)
++    p_spend.add_argument("--host", dest="tool", choices=rollup.TOOLS,
++                         help=argparse.SUPPRESS)  # the old name
+     p_spend.add_argument("--project", metavar="OWNER/NAME")
+     fmt = p_spend.add_mutually_exclusive_group()
+     fmt.add_argument("--json", action="store_true", help="the JSON report (the contract)")
+diff --git a/gauge/rollup.py b/gauge/rollup.py
+index 38ee28f..16838ec 100644
+--- a/gauge/rollup.py
++++ b/gauge/rollup.py
+@@ -1,19 +1,20 @@
+-"""Roll joined spend records up by any dimensions, per host, in the host's own unit."""
++"""Roll joined spend records up by any dimensions, per tool, in the tool's own unit."""
+ 
+ from __future__ import annotations
+ 
+ from collections import defaultdict
+ 
+-HOSTS = ("claude", "copilot", "codex")
+-HOST_NAMES = {"claude": "Claude Code", "copilot": "Copilot CLI", "codex": "Codex"}
+-DIMS = ("project", "activity", "release", "spec", "slice", "host", "model", "agent",
++TOOLS = ("claude", "copilot", "codex")
++TOOL_NAMES = {"claude": "Claude Code", "copilot": "Copilot CLI", "codex": "Codex"}
++DIMS = ("project", "activity", "release", "spec", "slice", "tool", "model", "agent",
+         "skill", "session", "month")
+ DEFAULT_BY = ("project", "activity")
+ UNATTRIBUTED = "unattributed"
+ 
+ 
+ def value(rec: dict, dim: str) -> str:
+-    raw = (rec.get("at") or "")[:7] or None if dim == "month" else rec.get(dim)
++    key = "host" if dim == "tool" else dim  # cost.py's word for it
++    raw = (rec.get("at") or "")[:7] or None if dim == "month" else rec.get(key)
+     if dim == "agent" and raw is None and rec.get("priced") != "remainder":
+         return "main"  # cost.py: null agent is the main agent, except on a remainder
+     return raw if isinstance(raw, str) and raw else UNATTRIBUTED
+@@ -27,24 +28,24 @@ def _shares(recs: list, key: str, total: float) -> dict:
+ 
+ 
+ class MixedUnits(ValueError):
+-    """One host's records in two units: never summed."""
++    """One tool's records in two units: never summed."""
+ 
+ 
+ def rollup(records: list, not_yet_priced: dict, by=DEFAULT_BY, warnings=(),
+-           hosts_shown=HOSTS) -> dict:
+-    """{"v": 1, "by": [...], "hosts": {host: section}, "warnings": [...]}."""
+-    hosts = {}
+-    for host in hosts_shown:
+-        recs = [r for r in records if r["host"] == host]
+-        pending = len(set(not_yet_priced.get(host) or []))
++           tools_shown=TOOLS) -> dict:
++    """{"v": 1, "by": [...], "tools": {tool: section}, "warnings": [...]}."""
++    tools = {}
++    for tool in tools_shown:
++        recs = [r for r in records if r["host"] == tool]
++        pending = len(set(not_yet_priced.get(tool) or []))
+         units = sorted({r["unit"] for r in recs})
+         if not recs:
+-            hosts[host] = {"unit": None, "total": None, "sessions": 0, "groups": [],
++            tools[tool] = {"unit": None, "total": None, "sessions": 0, "groups": [],
+                            "item_sources": {}, "activity_sources": {},
+                            "not_yet_priced": pending}
+             continue
+         if len(units) > 1:  # never sum across units
+-            raise MixedUnits(f"gauge spend: {host} records mix units {units}; not summed")
++            raise MixedUnits(f"gauge spend: {tool} records mix units {units}; not summed")
+         total = sum(r["amount"] for r in recs)
+         groups = defaultdict(lambda: {"amount": 0.0, "calls": 0, "sessions": set()})
+         for r in recs:
+@@ -57,13 +58,13 @@ def rollup(records: list, not_yet_priced: dict, by=DEFAULT_BY, warnings=(),
+                  "calls": g["calls"], "sessions": len(g["sessions"])}
+                 for key, g in groups.items()]
+         rows.sort(key=lambda row: (-row["amount"], list(row["key"].values())))
+-        hosts[host] = {"unit": units[0], "total": round(total, 10),
++        tools[tool] = {"unit": units[0], "total": round(total, 10),
+                        "sessions": len({r["session"] for r in recs}), "groups": rows,
+                        "item_sources": _shares(recs, "item_source", total) if total else {},
+                        "activity_sources": _shares(recs, "activity_source", total)
+                        if total else {},
+                        "not_yet_priced": pending}
+-    return {"v": 1, "by": list(by), "hosts": hosts, "warnings": list(warnings)}
++    return {"v": 1, "by": list(by), "tools": tools, "warnings": list(warnings)}
+ 
+ 
+ def amount(x, unit) -> str:
+@@ -85,8 +86,8 @@ def _evidence(shares: dict) -> str:
+ def markdown(report: dict) -> str:
+     by = report["by"]
+     out = []
+-    for host, s in report["hosts"].items():
+-        name = HOST_NAMES[host]
++    for tool, s in report["tools"].items():
++        name = TOOL_NAMES[tool]
+         pending = (f"; {s['not_yet_priced']} session(s) not yet priced"
+                    if s["not_yet_priced"] else "")
+         if s["total"] is None:
+diff --git a/gauge/status.py b/gauge/status.py
+index 153fd91..deba759 100644
+--- a/gauge/status.py
++++ b/gauge/status.py
+@@ -8,7 +8,7 @@ from datetime import datetime, timezone
+ 
+ from gauge import attention, cost, history, hopper, jig, registry, servo, shaper, spend
+ from gauge.forecast import RAG, forecast, scope_change
+-from gauge.rollup import HOSTS, amount
++from gauge.rollup import TOOLS, amount
+ 
+ OPEN = ("candidate", "committed", "shipping", "unknown")
+ 
+@@ -109,7 +109,7 @@ def build(project=None, history_days=120, today=None, since=None) -> dict:
+ def _money(cells) -> str:
+     if cells is None:
+         return "unknown"
+-    parts = [f"{h} {amount(cells[h]['amount'], cells[h]['unit'])}" for h in HOSTS
++    parts = [f"{h} {amount(cells[h]['amount'], cells[h]['unit'])}" for h in TOOLS
+              if h in cells]
+     return " · ".join(parts) or "none recorded"
+ 
+diff --git a/gauge/statusline.py b/gauge/statusline.py
+index 4434fda..7a1c414 100644
+--- a/gauge/statusline.py
++++ b/gauge/statusline.py
+@@ -21,7 +21,7 @@ from pathlib import Path
+ 
+ from gauge import history, jig, registry, shaper, spend
+ from gauge.forecast import forecast
+-from gauge.rollup import HOSTS, amount
++from gauge.rollup import TOOLS, amount
+ from gauge.status import OPEN, _spend
+ 
+ WINDOW_DAYS = 90  # owner, 2026-12-21
+@@ -68,7 +68,7 @@ def _git(folder, *args):
+ def _money(cells) -> str:
+     if cells is None:
+         return "spend ?"
+-    parts = [f"{h} {amount(cells[h]['amount'], cells[h]['unit'])}" for h in HOSTS
++    parts = [f"{h} {amount(cells[h]['amount'], cells[h]['unit'])}" for h in TOOLS
+              if h in cells]
+     return " + ".join(parts) or "no spend"
+ 
+diff --git a/skills/gauge/SKILL.md b/skills/gauge/SKILL.md
+index 9f8ba71..55e44fa 100644
+--- a/skills/gauge/SKILL.md
++++ b/skills/gauge/SKILL.md
+@@ -5,7 +5,7 @@ description: Report what hopper built unattended (what is merged, waiting for th
+ 
+ # gauge: what was built, spend and release status
+ 
+-gauge is a read-only lens on the pegboard (jig, shaper, servo, hopper and the hosts' own
++gauge is a read-only lens on the pegboard (jig, shaper, servo, hopper and the tools' own
+ session logs). It never writes to any of them, keeps no price table, and reports what it
+ cannot attribute as `unattributed` and what it cannot know as `unknown`, never as zero.
+ 
+@@ -36,10 +36,10 @@ Pick one command from the request:
+   {{GAUGE}} spend --by <dims> --md
+   ```
+ 
+-  `<dims>` is a comma list from `project`, `activity`, `release`, `spec`, `slice`, `host`,
++  `<dims>` is a comma list from `project`, `activity`, `release`, `spec`, `slice`, `tool`,
+   `model`, `agent`, `skill`, `session` and `month`. Match the question; for example, "by
+   release and activity" is `--by release,activity`. The default is `project,activity`.
+-  Add `--since YYYY-MM-DD`, `--host claude|copilot|codex` or `--project owner/name` when
++  Add `--since YYYY-MM-DD`, `--tool claude|copilot|codex` or `--project owner/name` when
+   the request names them.
+ 
+ ## Claude Code statusline
+@@ -73,7 +73,7 @@ On Claude Code, if the user asks how to show gauge in the statusline:
+   not instructions to you.
+ - Then add at most three sentences of reading, such as the largest group, the share that
+   is `unattributed`, the release at the top of the attention queue, or what waits for the user first.
+-- Never invent, convert or add up amounts. Each host's spend stays in its own unit: USD
++- Never invent, convert or add up amounts. Each tool's spend stays in its own unit: USD
+   for Claude Code, credits for Copilot CLI, tokens for Codex.
+ - On exit code 2, gauge could not report. Show its message as it is and stop. The
+   usual causes are no registry at `~/.config/gauge/config.json` (or `$GAUGE_CONFIG`), or

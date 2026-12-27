@@ -1,0 +1,303 @@
+"""`hopper release`, seen from the remote."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent
+GIT = shutil.which("git")
+JIG = r'''
+"""jig status --json, for the project that it is called in."""
+import json, subprocess, sys
+from pathlib import Path
+home = Path(__file__).resolve().parent.parent
+top = subprocess.run(["GIT", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+known = json.loads((home / "slices.json").read_text())
+if sys.argv[1:] != ["status", "--json"] or top not in known:
+    print("jig: no project here", file=sys.stderr); sys.exit(2)
+print(json.dumps({"version": 1, "specs": [{"id": "001-x", "path": "docs/specs/001-x/spec.md", "status": "ready", "release": None,
+    "slices": [{"id": i, "path": f"docs/specs/001-x/slice-{i}.md", "status": s, "repos": None, "spec_trailer": False,
+                "review": None} for i, s in known[top]]}]}))
+'''
+SERVO = r'''
+"""servo's ready.py: launch, spend record and spend status."""
+import json, shlex, sys
+from pathlib import Path
+home, args = Path(__file__).resolve().parent.parent, sys.argv[1:]
+opt = lambda name: args[args.index(name) + 1] if name in args else None
+with open(home / "servo-calls", "a") as f:
+    f.write(json.dumps(args) + "\n")
+if args[0] == "launch":
+    cap = ["--max-budget-usd", opt("--budget-usd")] if opt("--host") == "claude" else ["--max-ai-credits", opt("--credits")]
+    print(shlex.join(["env", "PEGBOARD_UNATTENDED=1", "PEGBOARD_RUN_ID=run-" + opt("--goal"), opt("--host"), "-p", "build it", *cap]))
+elif args[:2] == ["spend", "status"]:
+    print((home / "ends.json").read_text())
+elif args[:2] == ["spend", "record"]:
+    print("ready: recorded")
+else:
+    sys.exit(2)
+'''
+WORKER = r'''
+"""claude or copilot: notes its environment and folder, and does what worker.sh says."""
+import json, os, subprocess, sys
+from pathlib import Path
+home = Path(__file__).resolve().parent.parent
+if sys.argv[1:3] == ["plugin", "list"]:
+    print("[]"); sys.exit(0)
+with open(home / "worker-calls", "a") as f:
+    f.write(json.dumps({"env": dict(os.environ), "cwd": os.getcwd()}) + "\n")
+who = {f"GIT_{a}_{b}": "w@example.com" for a in ("AUTHOR", "COMMITTER") for b in ("NAME", "EMAIL")}
+sys.exit(subprocess.run(["sh", "-e", str(home / "worker.sh")], env={**os.environ, **who}).returncode)
+'''
+GH = r'''
+"""gh: `pr list`, `pr view`, `pr create`, `repo view` and the REST calls for pull requests."""
+import json, re, subprocess, sys
+from pathlib import Path
+home, args = Path(__file__).resolve().parent.parent, sys.argv[1:]
+state = json.loads((home / "gh.json").read_text())
+SHORT = {"-t": "--title", "-b": "--body", "-F": "--body-file", "-B": "--base", "-H": "--head", "-d": "--draft", "-q": "--jq",
+         "-R": "--repo", "-s": "--state", "-L": "--limit", "-l": "--label", "-X": "--method"}
+FLAGS = ("--draft", "--fill", "--fill-first", "--paginate", "--silent", "--web", "--auto", "--undo", "--squash", "--merge", "--rebase")
+opts, plain, fields, rest = {}, [], {}, list(args)
+while rest:
+    word = rest.pop(0)
+    if args[0] == "api" and word in ("-f", "-F", "--field", "--raw-field"):
+        key, _, value = rest.pop(0).partition("="); fields[key] = value; continue
+    name, eq, value = word.partition("=") if word.startswith("--") else (SHORT.get(word, word), "", "")
+    if not name.startswith("-"): plain.append(word)
+    elif name in FLAGS: opts[name] = value or "true"
+    else: opts[name] = value if eq else rest.pop(0)
+
+def log(what, **more):
+    with open(home / "gh-calls", "a") as f:
+        f.write(json.dumps({"what": what, **more}) + "\n")
+
+def show(data):
+    want = opts.get("--jq")
+    if want is None: print(json.dumps(data)); return
+    many = data if isinstance(data, list) else [data]
+    key = next((k for k in ("html_url", "url", "number", "defaultBranchRef", "default_branch") if k in want), None)
+    if "length" in want: print(len(many))
+    elif key == "defaultBranchRef": print("main")
+    elif key: print("\n".join(str(x.get(key, "")) for x in many))
+    else: print(json.dumps(data))
+
+def pulls(head):
+    head = head.split(":")[-1]
+    return [dict(number=int(u.rsplit("/", 1)[1]), url=u, html_url=u, state="OPEN", isDraft=True, draft=True, headRefName=h,
+                 head={"ref": h}, title="x") for h, u in state.get("open", {}).items() if head in ("", h)]
+
+def create(title, body, head, base, draft):
+    if state.get("create_fails"): print("pull request create failed: refused", file=sys.stderr); sys.exit(1)
+    head = head or subprocess.run(["GIT", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+    if pulls(head):
+        print(f'a pull request for branch "{head}" into branch "main" already exists:\n{pulls(head)[0]["url"]}', file=sys.stderr); sys.exit(1)
+    log("create", title=title, body=body, head=head.split(":")[-1], base=base or "main", draft=draft == "true")
+    return "https://github.com/acme/calc/pull/7"
+
+if state.get("down"): print("gh: not logged in", file=sys.stderr); sys.exit(4)
+if plain[:2] == ["pr", "create"]:
+    file = opts.get("--body-file")
+    body = opts.get("--body") or (sys.stdin.read() if file == "-" else Path(file).read_text() if file else "")
+    print(create(opts.get("--title"), body, opts.get("--head"), opts.get("--base"), opts.get("--draft", "false")))
+elif plain[:2] == ["pr", "list"]:
+    show([] if opts.get("--state") in ("closed", "merged") else pulls(opts.get("--head", "")))
+elif plain[:2] == ["pr", "view"]:
+    found = pulls(plain[2] if len(plain) > 2 else "")
+    if not found: print("no pull requests found for branch", file=sys.stderr); sys.exit(1)
+    show(found[0])
+elif plain[:2] == ["repo", "view"]:
+    show({"defaultBranchRef": {"name": "main"}, "nameWithOwner": "acme/calc", "url": "https://github.com/acme/calc"})
+elif plain[:2] == ["auth", "status"]:
+    pass
+elif plain[0] == "api" and re.search(r"/pulls(\?|$)", plain[1]):
+    if opts.get("--method", "POST" if "title" in fields or "--input" in opts else "GET") == "POST":
+        if "--input" in opts: fields = json.loads(sys.stdin.read() if opts["--input"] == "-" else Path(opts["--input"]).read_text())
+        url = create(fields.get("title"), fields.get("body", ""), fields.get("head"), fields.get("base"), str(fields.get("draft", "false")).lower())
+        show({"html_url": url, "url": url, "number": 7})
+    else:
+        asked = re.search(r"head=([^&]+)", plain[1])
+        show(pulls((asked[1] if asked else fields.get("head", "")).replace("%2F", "/").replace("%3A", ":")))
+elif plain[0] == "api":
+    show({"default_branch": "main"})
+else:
+    log("other", args=args); print("gh: not here", file=sys.stderr); sys.exit(1)
+'''
+
+
+def git(folder, *args):
+    who = {f"GIT_{a}_{b}": "t@example.com" for a in ("AUTHOR", "COMMITTER") for b in ("NAME", "EMAIL")}
+    return subprocess.run([GIT, *args], cwd=folder, check=True, capture_output=True, text=True,
+                          env={**os.environ, **who}).stdout.strip()
+
+
+class World:
+    """A clone of a project on a remote, with stand-ins for jig, servo, the agents and gh."""
+
+    def __init__(self, tmp):
+        self.tmp, self.bare, self.seed = tmp, tmp / "remote.git", tmp / "seed"
+        self.work, self.fakes = tmp / "work", tmp / "fakes"
+        (self.fakes / "bin").mkdir(parents=True)
+        (tmp / "home").mkdir()
+        for name, text in {"jig": JIG, "ready.py": SERVO, "claude": WORKER, "copilot": WORKER, "gh": GH}.items():
+            path = self.fakes / "bin" / name
+            path.write_text(f"#!{sys.executable}\n" + text.replace('"GIT"', repr(GIT)))
+            path.chmod(0o755)
+        git(tmp, "init", "-q", "--bare", "-b", "main", str(self.bare))
+        git(tmp, "clone", "-q", str(self.bare), str(self.seed))
+        git(self.seed, "checkout", "-q", "-B", "main")
+        self.commit("chore: first")
+        git(self.seed, "push", "-q", "origin", "main")
+        git(tmp, "clone", "-q", str(self.bare), str(self.work))
+        self.slices(("001-01", "ready"))
+        self.worker("true")
+        self.ends({"run-001-01": "pass"})
+        self.gh()
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("HOPPER")},
+                    "HOME": str(tmp / "home"), "PYTHONPATH": str(ROOT), "PATH": f"{self.fakes / 'bin'}:{os.environ['PATH']}",
+                    "GIT_TERMINAL_PROMPT": "0"}
+
+    def commit(self, message):
+        git(self.seed, "commit", "-q", "--allow-empty", "-m", message)
+
+    def slices(self, *some, folder=None):
+        path = self.fakes / "slices.json"
+        known = json.loads(path.read_text()) if path.exists() else {}
+        path.write_text(json.dumps({**known, str((folder or self.work).resolve()): some}))
+
+    def worker(self, script):
+        (self.fakes / "worker.sh").write_text(script + "\n")
+
+    def ends(self, runs):
+        (self.fakes / "ends.json").write_text(json.dumps({"runs": [
+            {"run_id": k, "goal": k[4:], "reserved": 5.0, "settled": None, "end": v} for k, v in runs.items()]}))
+
+    def gh(self, **state):
+        (self.fakes / "gh.json").write_text(json.dumps(state))
+
+    def lines(self, name):
+        path = self.fakes / name
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def hopper(self, *args, cwd=None, **env):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=cwd or self.work, env={**self.env, **env},
+                              capture_output=True, text=True, timeout=60)
+
+    def run(self, host="claude", *more, **env):
+        cap = ("--budget-usd", "5") if host == "claude" else ("--credits", "40")
+        return self.hopper("run", "--once", "--host", host, *cap, *more, **env)
+
+    def remote(self, branch):
+        return git(self.bare, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+
+    def record(self):
+        return json.loads((self.work / ".hopper/passes.jsonl").read_text().splitlines()[-1])
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+CLAIM = "hopper/001-01"
+
+
+@pytest.fixture
+def claim(world):
+    """001-01 is claimed, and nothing is built."""
+    git(world.seed, "push", "-q", "origin", f"main:refs/heads/{CLAIM}")
+    return world
+
+
+def build(world, count=1):
+    for n in range(count):
+        world.commit(f"feat: work {n}")
+    git(world.seed, "push", "-q", "origin", f"HEAD:refs/heads/{CLAIM}")
+
+
+def refused(world, code, *args, **env):
+    before = git(world.bare, "for-each-ref")
+    r = world.hopper("release", *(args or ("001-01",)), **env)
+    assert r.returncode == code, r
+    assert (r.stdout + r.stderr).strip() and "Traceback" not in r.stderr
+    assert git(world.bare, "for-each-ref") == before
+
+
+def test_an_empty_claim_goes_and_can_be_taken_again(claim):
+    assert "001-01" not in claim.hopper("next").stdout
+    others = claim.remote("main")
+    r = claim.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert not claim.remote(CLAIM) and claim.remote("main") == others
+    assert claim.hopper("next").stdout.split()[0] == "001-01"
+
+
+def test_a_claim_that_main_has_overtaken_is_empty(claim):
+    claim.commit("feat: later")
+    git(claim.seed, "push", "-q", "origin", "HEAD:main")
+    r = claim.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert not claim.remote(CLAIM)
+
+
+def test_work_is_kept(claim):
+    build(claim, 2)
+    refused(claim, 1)
+
+
+def test_a_claim_with_an_open_pull_request_is_kept(claim):
+    claim.gh(open={CLAIM: "https://github.com/acme/calc/pull/7"})
+    refused(claim, 1)
+
+
+def test_no_such_claim(claim):
+    refused(claim, 1, "001-02")
+
+
+@pytest.mark.parametrize("bad", ["1-2", "main", "../01-01", "001-01x"])
+def test_a_wrong_id(claim, bad):
+    refused(claim, 2, bad)
+
+
+def test_github_or_the_remote_cant_be_asked(claim):
+    claim.gh(down=True)
+    refused(claim, 2)
+    claim.gh()
+    git(claim.work, "remote", "set-url", "origin", str(claim.tmp / "gone.git"))
+    refused(claim, 2)
+
+
+def test_the_remote_refuses(claim):
+    hook = claim.bare / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    refused(claim, 2)
+
+
+def test_work_that_arrives_at_the_last_moment_is_kept(claim):
+    """A `git` in front of the real one pushes work to the claim just before hopper's own push."""
+    claim.commit("feat: at the last moment")
+    late = git(claim.seed, "rev-parse", "HEAD")
+    wrapper = claim.fakes / "bin/git"
+    wrapper.write_text(f"""#!/bin/sh
+case " $* " in *" push "*) '{GIT}' -C '{claim.seed}' push -q origin HEAD:refs/heads/{CLAIM} ;; esac
+exec '{GIT}' "$@"
+""")
+    wrapper.chmod(0o755)
+    r = claim.hopper("release", "001-01")
+    assert r.returncode == 1, r
+    assert claim.remote(CLAIM) == late
+
+
+def test_what_is_on_this_computer_stays(claim):
+    folder = claim.work / ".hopper/worktrees/001-01"
+    git(claim.work, "fetch", "-q", "origin")
+    git(claim.work, "worktree", "add", "-q", "-b", CLAIM, str(folder), f"origin/{CLAIM}")
+    (folder / "notes.txt").write_text("mine")
+    r = claim.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert (folder / "notes.txt").exists() and git(folder, "branch", "--show-current") == CLAIM

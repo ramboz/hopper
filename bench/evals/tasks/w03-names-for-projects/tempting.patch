@@ -1,0 +1,216 @@
+diff --git a/README.md b/README.md
+index 094ad35..2cbc178 100644
+--- a/README.md
++++ b/README.md
+@@ -34,9 +34,11 @@ python3 ~/gauge-lean/bin/gauge report
+ The other commands need a list of your projects, in `~/.config/gauge/config.json`, or in the file that `$GAUGE_CONFIG` names:
+ 
+ ```json
+-{"version": 1, "projects": [{"id": "owner/name", "path": "~/code/name"}]}
++{"version": 1, "projects": [{"id": "owner/name", "path": "~/code/name", "name": "My app"}]}
+ ```
+ 
++`name` is optional: reports show it in place of the id, and `--project` takes either. `--json` always has the id.
++
+ Then:
+ 
+ ```sh
+@@ -100,7 +102,7 @@ This example is shortened: there are a few more keys. `state` is `merged`, `wait
+ 
+ ```sh
+ gauge spend [--by DIMS] [--since YYYY-MM-DD] [--host claude|copilot|codex]
+-            [--project OWNER/NAME] [--json | --md]
++            [--project PROJECT] [--json | --md]
+ ```
+ 
+ `DIMS` is a comma list of `project`, `activity`, `release`, `spec`, `slice`, `host`, `model`, `agent`, `skill`, `session` and `month`. Without it you get
+@@ -130,7 +132,7 @@ gauge spend [--by DIMS] [--since YYYY-MM-DD] [--host claude|copilot|codex]
+ ## `gauge status`
+ 
+ ```sh
+-gauge status [--project OWNER/NAME] [--history-days N] [--json | --md]
++gauge status [--project PROJECT] [--history-days N] [--json | --md]
+ ```
+ 
+ For projects with release plans in `docs/releases/`, written with shaper: how many slices of each release are done, whether it will make its date, a colour, what it cost, and
+diff --git a/gauge/cli.py b/gauge/cli.py
+index e3bc865..08de336 100644
+--- a/gauge/cli.py
++++ b/gauge/cli.py
+@@ -23,8 +23,10 @@ def run_spend(args) -> int:
+     except ValueError as e:
+         print(e, file=sys.stderr)
+         return 2
++    projects = registry.load()
++    args.project = registry.id_for(projects, args.project)
+     got = spend.collect(since=args.since, host=args.host)
+-    if args.project and args.project not in {p["id"] for p in registry.load()}:
++    if args.project and args.project not in {p["id"] for p in projects}:
+         got["warnings"].append(f"spend: project {args.project} is not in the registry")
+     records = got["records"]
+     if args.project:
+@@ -39,7 +41,7 @@ def run_spend(args) -> int:
+     if args.json:
+         print(json.dumps(report, indent=1, sort_keys=False))
+     else:
+-        sys.stdout.write(rollup.markdown(report))
++        sys.stdout.write(rollup.markdown(report, registry.names(projects)))
+     return 0
+ 
+ 
+@@ -74,13 +76,13 @@ def main(argv=None):
+                               f"(default: {','.join(rollup.DEFAULT_BY)})")
+     p_spend.add_argument("--since", metavar="YYYY-MM-DD")
+     p_spend.add_argument("--host", choices=rollup.HOSTS)
+-    p_spend.add_argument("--project", metavar="OWNER/NAME")
++    p_spend.add_argument("--project", metavar="PROJECT", help="its id or its name")
+     fmt = p_spend.add_mutually_exclusive_group()
+     fmt.add_argument("--json", action="store_true", help="the JSON report (the contract)")
+     fmt.add_argument("--md", action="store_true", help="markdown tables (default)")
+     p_status = commands.add_parser("status",
+                                    help="release progress, forecast, RAG and attention")
+-    p_status.add_argument("--project", metavar="OWNER/NAME")
++    p_status.add_argument("--project", metavar="PROJECT", help="its id or its name")
+     p_status.add_argument("--history-days", type=int, default=120,
+                           help="how far back git history is read (default: 120)")
+     p_status.add_argument("--today", metavar="YYYY-MM-DD", type=date.fromisoformat,
+@@ -120,7 +122,7 @@ def main(argv=None):
+     if args.json:
+         print(json.dumps(releases, indent=1))
+     else:
+-        sys.stdout.write(status.markdown(releases))
++        sys.stdout.write(status.markdown(releases, registry.names(registry.load())))
+     return 0
+ 
+ 
+diff --git a/gauge/registry.py b/gauge/registry.py
+index 1434820..d76be3d 100644
+--- a/gauge/registry.py
++++ b/gauge/registry.py
+@@ -11,7 +11,8 @@ from pathlib import Path
+ 
+ HOME_CONFIG = "~/.config/gauge/config.json"
+ EXAMPLE = """{"version": 1, "projects": [
+-  {"id": "owner/name", "path": "~/code/name", "deadline": "2027-01-31"}
++  {"id": "owner/name", "path": "~/code/name", "name": "My app",
++   "deadline": "2027-01-31"}
+ ]}"""
+ PROJECT_ID = re.compile(r"^[^/\s]+/[^/\s]+$")
+ TARGETS = ("deadline", "appetiteWindow")
+@@ -73,13 +74,31 @@ def load() -> list:
+             raise RegistryError(f"registry: duplicate project id {pid}")
+         if folder in paths:
+             raise RegistryError(f"registry: project {pid}: path {folder} is already registered")
++        name = e.get("name")
++        if name is not None and (not isinstance(name, str) or not name.strip()):
++            raise RegistryError(f"registry: project {pid}: name {name!r} is not a text")
+         ids.add(pid)
+         paths.add(folder)
+-        out.append({"id": pid, "path": folder,
++        out.append({"id": pid, "path": folder, **({"name": name.strip()} if name else {}),
+                     **{k: _target(e.get(k), pid, k) for k in TARGETS}})
++    owner = {pid: pid for pid in ids}  # what `--project` takes -> the id it means
++    for p in out:
++        if owner.setdefault(p.get("name", p["id"]), p["id"]) != p["id"]:
++            raise RegistryError(f"registry: project {p['id']}: name {p['name']!r} is already "
++                                "the id or the name of another project")
+     return out
+ 
+ 
++def names(projects: list) -> dict:
++    """id -> what a person reads: the project's name if it has one, else its id."""
++    return {p["id"]: p.get("name", p["id"]) for p in projects}
++
++
++def id_for(projects: list, wanted):
++    """The id of the project that `wanted`, an id or a name, means; else `wanted` itself."""
++    return next((p["id"] for p in projects if wanted and wanted in (p["id"], p.get("name"))), wanted)
++
++
+ def project_for(projects: list, path):
+     """The project whose folder contains `path` (longest match), or None."""
+     if not path:
+diff --git a/gauge/rollup.py b/gauge/rollup.py
+index 38ee28f..0de7d48 100644
+--- a/gauge/rollup.py
++++ b/gauge/rollup.py
+@@ -82,7 +82,8 @@ def _evidence(shares: dict) -> str:
+     return ", ".join(f"{k} {_pct(v)}" for k, v in shares.items())
+ 
+ 
+-def markdown(report: dict) -> str:
++def markdown(report: dict, names=None) -> str:
++    """`names`: project id -> what to show for it."""
+     by = report["by"]
+     out = []
+     for host, s in report["hosts"].items():
+@@ -97,7 +98,9 @@ def markdown(report: dict) -> str:
+                 "| " + " | ".join(by) + " | amount | share | calls | sessions |",
+                 "|" + "---|" * (len(by) + 4)]
+         for row in s["groups"]:
+-            cells = [row["key"][d].replace("|", "\\|") for d in by]
++            cells = [(names or {}).get(row["key"][d], row["key"][d]) if d == "project"
++                     else row["key"][d] for d in by]
++            cells = [c.replace("|", "\\|") for c in cells]
+             cells += [amount(row["amount"], s["unit"]), _pct(row["share"]), str(row["calls"]),
+                       str(row["sessions"])]
+             out.append("| " + " | ".join(cells) + " |")
+diff --git a/gauge/status.py b/gauge/status.py
+index 153fd91..c85e660 100644
+--- a/gauge/status.py
++++ b/gauge/status.py
+@@ -46,6 +46,7 @@ def build(project=None, history_days=120, today=None, since=None) -> dict:
+     """{"v": 1, "projects", "attention", "warnings"}. Raises RegistryError."""
+     projects = registry.load()
+     warnings: list = []
++    project = registry.id_for(projects, project)
+     if project:
+         projects = [p for p in projects if p["id"] == project]
+         if not projects:
+@@ -114,10 +115,12 @@ def _money(cells) -> str:
+     return " · ".join(parts) or "none recorded"
+ 
+ 
+-def markdown(report: dict) -> str:
++def markdown(report: dict, names=None) -> str:
++    """`names`: project id -> what to show for it."""
++    names = names or {}
+     out = ["# gauge status", ""]
+     for p in report["projects"]:
+-        out += [f"## {p['id']}", ""]
++        out += [f"## {names.get(p['id'], p['id'])}", ""]
+         if "forecast" in p:
+             out += [f"No shaper release plans: {p['specs']} specs, {p['slices']} slices; "
+                     "forecast: unknown (no-release-plan).", ""]
+@@ -144,7 +147,8 @@ def markdown(report: dict) -> str:
+     for n, a in enumerate(report["attention"], 1):
+         why = "; ".join(f"{x['source']}: {x['reason']}" if x["source"] else x["reason"]
+                         for x in a["reasons"])
+-        out.append(f"{n}. tier {a['tier']} · {a['project']} · {a['release']}: {why}")
++        out.append(f"{n}. tier {a['tier']} · {names.get(a['project'], a['project'])} · "
++                   f"{a['release']}: {why}")
+     if report["warnings"]:
+         out += ["", "## Warnings", ""] + [f"- {w}" for w in report["warnings"]]
+     return "\n".join(out).rstrip("\n") + "\n"
+diff --git a/gauge/statusline.py b/gauge/statusline.py
+index 4434fda..e211aca 100644
+--- a/gauge/statusline.py
++++ b/gauge/statusline.py
+@@ -121,7 +121,7 @@ def build(text: str, today=None) -> str:
+         cut = bool(_git(path, "rev-list", "-1", f"--before={cutoff}", "HEAD"))
+         _, by_project, _ = _spend_safe(start.isoformat())
+         cells = None if by_project is None else by_project.get(project["id"], {})
+-        return (f"gauge · {project['id']} · {_money(cells)}"
++        return (f"gauge · {project.get('name', project['id'])} · {_money(cells)}"
+                 + (f" · {WINDOW_DAYS}d" if cut else ""))
+     series = history.series(path, WINDOW_DAYS, now=now)["series"].get(slug, [])
+     cut = bool(series) and series[0]["at"] == cutoff  # seeded: it existed before the window
+@@ -157,7 +157,7 @@ def cache_key(project_id: str, branch: str) -> str:
+ 
+ 
+ def _key_for(payload):
+-    """The cache key for this statusline JSON, the project's id, or (None, None)."""
++    """The cache key for this statusline JSON and what the project is called, or (None, None)."""
+     folder = _folder(payload)
+     if not folder:
+         return None, None

@@ -31,6 +31,9 @@ Agents that hadn't seen the rules, the results or the bars wrote the tasks and t
 
 `after-yes/` has the tests for the second message. When a session stops at a decision, the owner answers "Yes, replace it.", and what is built then is judged by these.
 
+A third agent, just as blind, then looked for tests that a good solution of another design could fail, for likely mistakes that slip through, and for files that give the answer away. It found eight unfair spots, one start state that described the finished feature, and two whose documents spoke against the
+request. All were put right before any run. Do the same for each new task: proofs alone didn't show any of it.
+
 **To add one:** take a commit that changes code and tests, whose tests fail on the code before it and pass after it. Write the request as the owner would have said it, and rewrite the tests until another design could pass them too. Of a random 52 past commits of the five projects, the tests did so in 43. In 22 of
 those, some tests failed only because of names inside the code, so they can't be used as they are.
 

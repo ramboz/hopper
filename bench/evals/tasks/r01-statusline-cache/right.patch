@@ -1,0 +1,235 @@
+diff --git a/gauge/cli.py b/gauge/cli.py
+index 6ea52a3..279b433 100644
+--- a/gauge/cli.py
++++ b/gauge/cli.py
+@@ -73,9 +73,15 @@ def main(argv=None):
+         "statusline", help="one line of release health for Claude Code's statusline")
+     p_line.add_argument("--today", metavar="YYYY-MM-DD", type=date.fromisoformat,
+                         help=argparse.SUPPRESS)  # tests pin the day
++    p_line.add_argument("--live", action="store_true",
++                        help="compute the line now, without the cache (slow)")
++    p_line.add_argument("--refresh", metavar="JSON", help=argparse.SUPPRESS)  # spec 024
+     args = parser.parse_args(argv)
+     if args.command == "statusline":
+-        text = statusline.main(sys.stdin, args.today)
++        if args.refresh is not None:
++            statusline.refresh(args.refresh, args.today)
++            return 0
++        text = (statusline.live if args.live else statusline.main)(sys.stdin, args.today)
+         try:
+             if text:
+                 sys.stdout.write(text + "\n")
+diff --git a/gauge/statusline.py b/gauge/statusline.py
+index 62468e4..4434fda 100644
+--- a/gauge/statusline.py
++++ b/gauge/statusline.py
+@@ -1,15 +1,23 @@
+ """`gauge statusline` (spec 022-01): one line of release health for Claude Code's
+ statusline. It reads Claude Code's statusline JSON on stdin, finds the registered project
+ and the release being worked on, and prints progress, forecast and RAG, and spend. It is
+-computed live, from a window that starts at the release's start, capped at WINDOW_DAYS.
+-It is read-only, never prints a traceback, and prints nothing when it has no line."""
++computed from a window that starts at the release's start, capped at WINDOW_DAYS. It
++never prints a traceback, and prints nothing when it has no line.
++
++Spec 024: the line is served from a cache in gauge's user cache folder and refreshed by a
++detached background run once it is STALE_AFTER old, because computing it takes seconds
++to minutes. gauge writes only there, never to a source repository or host log."""
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import os
+ import subprocess
++import sys
++import time
+ from datetime import date, datetime, timedelta, timezone
++from pathlib import Path
+ 
+ from gauge import history, jig, registry, shaper, spend
+ from gauge.forecast import forecast
+@@ -17,6 +25,8 @@ from gauge.rollup import HOSTS, amount
+ from gauge.status import OPEN, _spend
+ 
+ WINDOW_DAYS = 90  # owner, 2026-12-21
++STALE_AFTER = 15 * 60  # seconds; owner, 2026-12-22
++LOCK_ABANDONED = 10 * 60  # seconds: an older refresh lock no longer blocks one
+ DOT = {"green": "🟢", "amber": "🟡", "red": "🔴", "gray": "⚪"}
+ 
+ 
+@@ -127,9 +137,172 @@ def build(text: str, today=None) -> str:
+             f"{_money(cells)}" + (f" · {WINDOW_DAYS}d" if cut else ""))
+ 
+ 
+-def main(stdin, today=None) -> str:
++def live(stdin, today=None) -> str:
+     """build(), but any failure is an empty line: a statusline never shows a traceback."""
+     try:
+         return build(stdin.read(), today if isinstance(today, date) else None)
+-    except Exception:  # noqa: BLE001 - AC 8: never a traceback in the statusline
++    except Exception:  # noqa: BLE001 - 022-01 AC 8: never a traceback in the statusline
++        return ""
++
++
++# --- spec 024: the cache ---------------------------------------------------------------
++
++def cache_dir() -> Path:
++    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
++    return Path(base) / "gauge" / "statusline"
++
++
++def cache_key(project_id: str, branch: str) -> str:
++    return hashlib.sha256(f"{project_id}\0{branch}".encode()).hexdigest()[:24]
++
++
++def _key_for(payload):
++    """The cache key for this statusline JSON, the project's id, or (None, None)."""
++    folder = _folder(payload)
++    if not folder:
++        return None, None
++    try:
++        project = registry.project_for(registry.load(), folder)
++    except registry.RegistryError:
++        return None, None
++    if project is None:
++        return None, None
++    branch = _git(_branch_folder(payload, folder, project), "rev-parse", "--abbrev-ref",
++                  "HEAD")
++    return cache_key(project["id"], branch), project["id"]
++
++
++def _age(seconds: float) -> str:
++    minutes = int(seconds // 60)
++    if minutes < 60:
++        return f"{minutes}m"
++    if minutes < 48 * 60:
++        return f"{minutes // 60}h"
++    return f"{minutes // (24 * 60)}d"
++
++
++def _locked(path: Path) -> bool:
++    try:
++        return time.time() - path.stat().st_mtime < LOCK_ABANDONED
++    except OSError:
++        return False
++
++
++def _spawn(text: str, today) -> None:
++    """Start a refresh detached from this process, so cancelling the statusline doesn't
++    stop it (AC 5)."""
++    entry = Path(__file__).resolve().parent.parent / "bin" / "gauge"
++    cmd = [sys.executable, str(entry), "statusline", "--refresh", text]
++    if isinstance(today, date):
++        cmd += ["--today", today.isoformat()]
++    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
++
++
++def main(stdin, today=None) -> str:
++    """The cached line, with its age once stale; starts a refresh when stale or missing."""
++    try:
++        text = stdin.read()
++        payload = json.loads(text)
++        if not isinstance(payload, dict):
++            return ""
++        key, pid = _key_for(payload)
++        if key is None:
++            return ""
++        path = cache_dir() / f"{key}.json"
++        try:
++            data = json.loads(path.read_text())
++            line, at = data["line"], float(data["at"])
++            if not isinstance(line, str):
++                raise TypeError(line)
++        except (OSError, ValueError, KeyError, TypeError):
++            line = at = None
++        age = None if at is None else max(0.0, time.time() - at)
++        if age is not None and age < STALE_AFTER:
++            return line
++        if not _locked(path.with_suffix(".lock")):
++            try:
++                _spawn(text, today)
++            except Exception:  # noqa: BLE001 - still show what we have
++                pass
++        return f"gauge · {pid} · …" if line is None else f"{line} · {_age(age)}"
++    except Exception:  # noqa: BLE001 - never a traceback in the statusline
+         return ""
++
++
++def _take(lock: Path, token: str) -> bool:
++    """Take the refresh lock, or take over an abandoned one. Only one process wins."""
++    if lock.exists():
++        if _locked(lock):
++            return False
++        aside = lock.with_name(f"{lock.name}.{token}.stale")
++        try:
++            os.rename(lock, aside)  # atomic: of two takers, one moves it
++        except OSError:
++            return False
++        if _locked(aside):  # another refresh took it just before us: give it back
++            try:
++                os.rename(aside, lock)
++            except OSError:
++                pass
++            return False
++        try:
++            aside.unlink()
++        except OSError:
++            pass
++    try:
++        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
++    except OSError:
++        return False
++    with os.fdopen(fd, "w") as f:
++        f.write(token)
++    return True
++
++
++def refresh(text: str, today=None) -> None:
++    """Compute the line and replace the cached one atomically. Silent; a failure keeps the
++    previous line (AC 7) and leaves the lock, so the next try waits LOCK_ABANDONED instead
++    of running after every message. Only one refresh per key runs at a time (AC 6)."""
++    token = f"{os.getpid()}-{time.time_ns()}"
++    try:
++        payload = json.loads(text)
++        key, _ = _key_for(payload) if isinstance(payload, dict) else (None, None)
++        if key is None:
++            return
++        folder = cache_dir()
++        folder.mkdir(parents=True, exist_ok=True)
++        lock = folder / f"{key}.lock"
++        if not _take(lock, token):
++            return
++    except Exception:  # noqa: BLE001
++        return
++    for stale in folder.glob("*.tmp"):  # left by refreshes that crashed mid-write
++        try:
++            if time.time() - stale.stat().st_mtime > LOCK_ABANDONED:
++                stale.unlink()
++        except OSError:
++            pass
++    tmp = folder / f"{key}.{token}.tmp"
++    done = False
++    try:
++        line = build(text, today if isinstance(today, date) else None)
++        if line:
++            tmp.write_text(json.dumps({"line": line, "at": time.time()}))
++            os.replace(tmp, folder / f"{key}.json")
++        done = True
++    except Exception:  # noqa: BLE001 - AC 7: keep the previous line, say nothing
++        pass
++    finally:
++        try:
++            tmp.unlink()
++        except OSError:
++            pass
++        try:
++            ours = lock.read_text() == token
++        except OSError:
++            ours = False
++        if ours:
++            if done:
++                lock.unlink()
++            else:
++                os.utime(lock)  # back off from now
