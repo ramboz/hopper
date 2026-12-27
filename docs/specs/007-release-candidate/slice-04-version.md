@@ -24,7 +24,7 @@ hopper 0.1 had other commands. A schedule that still uses them now gets a genera
 
    What stands after `next`, `claims`, `claim` and `release` doesn't matter.
 4. For a claim that this computer's log doesn't know, `status` and `run` still say `claimed by another computer`, and then the reason `hopper 0.1 may also have claimed it`. With `--json`, `state` stays as it is, and
-   `reason` has those words. The advice after `next:` stays.
+   `reason` has those words. The advice after `next:` stays. A claim that is `changed by somebody` doesn't get that reason: this computer's log knows it.
 5. `hopper run`, `run --all`, `status`, `status --json` and `--help` work as before, and other wrong words give the general message as before.
 
 ## Changes to tests and pages

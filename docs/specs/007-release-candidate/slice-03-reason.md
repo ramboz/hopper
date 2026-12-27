@@ -1,6 +1,7 @@
 ---
 status: ready
 tests: acceptance/test_007_03.py
+needs: 007-01
 ---
 
 # 007-03: Fix `hopper status` not saying why a worker didn't start
@@ -24,3 +25,8 @@ The reason is in the log, in the line `ended`, which belongs to no slice.
 4. If a second try can't start, `status` says why that one didn't, and not why the first one failed. The second worker, once it starts, is told the reasons of the first try, and nothing about the failed start.
 5. A start that failed is still no try and costs nothing.
 6. The day's limit is no such reason. If the next try doesn't fit in the day, `status` says what it says today, as the limit may be free again tomorrow.
+
+## Changes to tests
+
+This is a fix, so servo wants more than the acceptance test: a new or changed test in `tests/` that fails on main's code, and not with an error, such as one for criterion 1 in a new file `tests/test_reason.py`.
+See it fail before you change `hopper/`. No test of today has to change.

@@ -18,10 +18,11 @@ This is the first of two waves. It is about safety, and about saying plainly wha
 |---|---|---|
 | 01 | [What is missing is said before anything is claimed](slice-01-missing.md) | — |
 | 02 | [An untried version of Claude Code is named](slice-02-untried.md) | 01 |
-| 03 | [Fix: `status` doesn't say why a worker didn't start](slice-03-reason.md) | — |
+| 03 | [Fix: `status` doesn't say why a worker didn't start](slice-03-reason.md) | 01 |
 | 04 | [`hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01 |
+| 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | — |
 
-02 uses the version that 01 reads. 04 doesn't use 01, but both change the same lines of `tests/test_all.py`: built side by side, they would conflict.
+02 uses the version that 01 reads. 03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`.
 
 ## Where it ends
 
@@ -30,7 +31,7 @@ These don't count, and a review doesn't refuse a slice for them:
 | What | Example | What happens |
 |---|---|---|
 | Something is there but doesn't work, or nobody is logged in | a `gh` that crashes, Claude Code without a login, a full disk | as today: `run` finds out when it needs it. After slice 03, `status` says why the worker didn't start |
-| A `claude --version` that never ends | a hung disk | as today for every program: hopper gives up after 15 minutes, and that counts as not known |
+| A `claude --version` that never ends | a hung disk | hopper gives up after a minute, and that counts as not known |
 | Claude Code is updated during a run | it updates itself during `run --all` | hopper looks at the start of a run, not before each worker |
 | What stands after the three numbers | `2.1.340-beta.1 (Claude Code)` | counts as 2.1.340 |
 | Anything else in front of the numbers | `v2.1.340`, `Claude Code 2.1.340`, a warning in the first line | not known, so `run` stops |
@@ -50,19 +51,22 @@ These don't count, and a review doesn't refuse a slice for them:
 
 ## Size
 
-At most 1260 lines of Python in `hopper/`, without empty ones, in place of 1200. It has 1193. The acceptance tests of spec 005 hold 1260 already. The first slice that goes over 1200 changes the
-number in `tests/test_all.py` (`test_the_size`) and in `docs/architecture.md`. Don't join unrelated lines to save some.
+At most 1300 lines of Python in `hopper/`, without empty ones, in place of 1200. The owner decided that on 26 December 2026. It has 1193 now, and these slices need about 60, by a trial. The acceptance tests of
+spec 005 hold 1300 already. The first slice that goes over 1200 changes the number to 1300 in `tests/test_all.py` (`test_the_size`), in `docs/architecture.md` and in `docs/product-vision.md` (under "Small"). Don't join unrelated lines to save some.
 
 `hosts/` has copies of `hopper/`. After a change, `python3 scripts/build_host_packages.py` writes them again, and the check `packages` compares them.
 
 ## What the owner decides by merging
 
-- **The oldest Claude Code that hopper takes is 2.1.314.** By its list of changes, that one brought the last of the settings that the walls rest on (`blockWritesOutsideWorkingDirectories`).
-  The walls weren't tried with it. The other way is to take only what was tried, which is safer, but stops hopper after nearly every update. Recommended: 2.1.314.
+- **The oldest Claude Code that hopper takes is 2.1.326.** By its list of changes, the ones before it had holes in the walls: a sandbox escape (closed in 2.1.319), a command that ran outside the sandbox without a
+  question (2.1.321), `claude -p` without any sandbox if its settings had a mistake, and a sandbox that could switch off during a session (2.1.323), and settings, hooks and the shared git folder of a worktree
+  that weren't fully protected (2.1.325). 2.1.326 protects more folders. No later fix up to 2.1.353 names a hole that hopper's walls rest on. The walls weren't tried with 2.1.326 itself. The other way is to take only
+  what was tried, which is safer, but stops hopper after nearly every update. Recommended: 2.1.326.
 - **With a version that wasn't tried, hopper goes on, and says so each time.** Recommended, for the same reason.
 - **If the version can't be read, `run` stops.** Recommended: what isn't known is no pass.
 - **`run` stops on Linux** before it claims anything. Recommended: the walls were tried on macOS only.
-- **The limit goes from 1200 to 1260 lines.** Recommended: these slices need about 55, by a trial.
+- **How servo and hopper work in this repo.** `servo.json` runs the tests in three parts, as one command of a worker may take 10 minutes and all of them together came close to it. Its rules get the two
+  files and the option of slice 05. A worker gets 60 minutes in place of 40 (`hopper.json`). Recommended.
 - **release-please also raises the version in `hopper/__init__.py`** and its copies (`.github/release-please-config.json`, in this plan). It changes nothing there until slice 04 has added the line.
 
 ## Not in scope: the second wave

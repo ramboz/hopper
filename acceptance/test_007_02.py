@@ -9,7 +9,7 @@ from stand_ins import ROOT, a_slice
 BENCH = (ROOT / "bench/walls/README.md").read_text()
 TRIED = re.search(r"^## Result, .*Claude Code (\d+\.\d+\.\d+)", BENCH, re.M)[1]
 NEWER = "{}.{}.{}".format(*TRIED.split(".")[:2], int(TRIED.split(".")[2]) + 19)
-OLDER = "2.1.314"  # the oldest that hopper takes
+OLDER = "2.1.326"  # the oldest that hopper takes
 
 
 def words(version):
@@ -52,7 +52,7 @@ def test_the_version_that_was_tried(ready):
     assert "last tried" not in ready.run()
 
 
-@pytest.mark.parametrize("text", ["2.1.313 (Claude Code)", "what?"])
+@pytest.mark.parametrize("text", ["2.1.325 (Claude Code)", "what?"])
 def test_a_version_that_is_refused(ready, text):
     ready.version(text)
     assert "last tried" not in ready.run(code=2) + ready.run("status")

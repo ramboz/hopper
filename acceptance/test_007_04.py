@@ -70,6 +70,15 @@ def test_a_claim_that_the_log_does_not_know(ready):
     assert ready.claims == ["hopper/001-01"] and not ready.lines() and not ready.log
 
 
+def test_a_claim_that_somebody_changed_has_no_such_reason(ready):
+    ready.run()
+    ready.plan({"more.txt": "x"})  # a commit that hopper never put on the branch
+    git("update-ref", "refs/heads/hopper/001-01", "main", cwd=ready.bare)
+    for args in (["run"], ["status"]):
+        out = ready.run(*args)
+        assert "001-01: changed by somebody" in out and "hopper 0.1" not in out
+
+
 # 5. What stays.
 def test_the_commands_of_today(ready):
     assert "next slice: 001-01" in ready.run("status") and json.loads(ready.run("status", "--json"))["next"] == "001-01"
