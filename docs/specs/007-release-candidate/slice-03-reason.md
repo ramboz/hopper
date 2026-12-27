@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_03.py
 needs: 007-01
 ---
@@ -30,3 +30,9 @@ The reason is in the log, in the line `ended`, which belongs to no slice.
 
 This is a fix, so servo wants more than the acceptance test: a new or changed test in `tests/` that fails on main's code, and not with an error, such as one for criterion 1 in a new file `tests/test_reason.py`.
 See it fail before you change `hopper/`. No test of today has to change.
+
+## Notes
+
+- The reason is a `waits` line of the slice, written by `drive`. A full day (`DayIsFull`) writes none.
+- A claimed slice keeps the reason of a failed start until a worker starts, also if a later run stops for something else before that, such as the day's limit.
+  `run` still prints what it stopped for, but the slice's own line has the kept reason.
