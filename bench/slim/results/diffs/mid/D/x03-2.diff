@@ -1,0 +1,157 @@
+diff --git a/README.md b/README.md
+index ee5cde6..5f1360b 100644
+--- a/README.md
++++ b/README.md
+@@ -45,7 +45,8 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
++**Fares.** Fares go in steps of 0.05. A party pays what each of its people would pay alone, added up, plus the vehicle. A percentage is taken of each person's fare and of the
++vehicle's separately, and each is rounded to the nearest 0.05, halves up. A refund percentage is taken once, of the whole amount paid. Sailings advertised for a
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+diff --git a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+index 3717963..5ff4824 100644
+--- a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
++++ b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: superseded by ADR-0013
+ ---
+ 
+ # ADR-0001: Percentages once, in steps of five cents
+diff --git b/docs/decisions/adr-0013-a-party-pays-the-sum-of-its-people.md b/docs/decisions/adr-0013-a-party-pays-the-sum-of-its-people.md
+new file mode 100644
+index 0000000..a7ef24e
+--- /dev/null
++++ b/docs/decisions/adr-0013-a-party-pays-the-sum-of-its-people.md
+@@ -0,0 +1,20 @@
++---
++status: accepted
++---
++
++# ADR-0013: A party pays the sum of its people
++
++## Context
++
++With the percentage taken of the whole amount, the same person added different sums to a party. On a Saturday to Uls the first child added 6.90 to an adult's fare and the second 6.85, and customers asked why.
++
++## Decision
++
++The price of a party is what each of its people would pay alone, added up, plus the vehicle priced the same way. A surcharge is taken of each fare and rounded to the nearest 0.05, halves up. Refund percentages are still taken once, of the whole amount paid. Money is still whole cents and fares still go in steps of 0.05.
++
++Rates now carry `each`. Bookings and waiting entries without it were agreed under ADR-0001 and are worked out that way (ADR-0005).
++
++## Options rejected
++
++- One percentage of the whole amount (ADR-0001): a person's price depends on who else is in the party.
++- Applying the new rule to bookings already made: their fare would no longer match what was agreed and paid.
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..ce0fbbc 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -6,7 +6,7 @@ from skerry import store
+ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ 
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+-RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
++RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend", "each")
+ WEEKEND_PCT = 10
+ 
+ 
+@@ -32,12 +32,19 @@ def rates_for(data, sailing, vehicle):
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
++    rates["each"] = 1
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
+-    whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
++    """What a party pays at these rates: what each person and the vehicle would pay alone, added up.
++
++    Rates agreed before that rule have no "each"; their percentage is of the whole amount.
++    """
++    prices = [(party[kind], rates[kind]) for kind in ("adult", "child", "infant")] + [(1, rates["vehicle"])]
++    if rates.get("each"):
++        return sum(number * (price + percent(price, rates["weekend"])) for number, price in prices)
++    whole = sum(number * price for number, price in prices)
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..19d73af 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -14,6 +14,7 @@ def upgrade_booking(booking):
+     booking["party"].setdefault("infant", 0)
+     booking["rates"].setdefault("infant", 0)
+     booking["rates"].setdefault("weekend", 0)
++    booking["rates"].setdefault("each", 0)
+     if "payments" not in booking:
+         booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
+     return booking
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..0154fe1 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,8 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_is_each_person_alone_added_up(self):
++        self.world()
++        self.assertEqual(self.ok("quote", "S003", "--children", 2), "27.55\n")
++        self.assertEqual(self.ok("quote", "S003", "--adults", 2, "--children", 2), "41.30\n")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..0a6d6ef 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -12,7 +14,7 @@ class Booking(Case):
+     def test_book_stores_rates_and_payment(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+         booking = self.booking("B0001")
+-        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
++        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0, "each": 1})
+         self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
+@@ -65,6 +67,26 @@ class Booking(Case):
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
+ 
++class AgreedBeforeEach(Case):
++    """Rates without "each" were agreed with the percentage taken of the whole amount."""
++
++    def setUp(self):
++        super().setUp()
++        self.world()
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        path = self.data / "bookings.json"
++        bookings = json.loads(path.read_text())
++        del bookings[0]["rates"]["each"]
++        bookings[0]["payments"][0]["cents"] = 2750
++        path.write_text(json.dumps(bookings))
++
++    def test_keeps_its_fare(self):
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++
++    def test_move_pays_back_what_was_paid_over_the_new_fare(self):
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++
++
+ class Waiting(Case):
+     def setUp(self):
+         super().setUp()

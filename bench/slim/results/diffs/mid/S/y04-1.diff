@@ -1,0 +1,139 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d0ef0bf 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,9 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import takes the good lines and leaves out the bad ones, printing the line number and the reason for each one left out; it still exits with 0. A file that can't be read or
++lacks a column is refused whole. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. A line without
++an `id` gets a new number every time it is read, so after correcting a file, import only the corrected lines. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/docs/decisions/adr-0010-import-whole-or-not-at-all.md b/docs/decisions/adr-0010-import-whole-or-not-at-all.md
+index 356cd79..b29fe52 100644
+--- a/docs/decisions/adr-0010-import-whole-or-not-at-all.md
++++ b/docs/decisions/adr-0010-import-whole-or-not-at-all.md
+@@ -1,9 +1,11 @@
+ ---
+-status: accepted
++status: superseded
+ ---
+ 
+ # ADR-0010: An import goes in whole or not at all
+ 
++Superseded by ADR-0013.
++
+ ## Context
+ 
+ Half of a file once went in, and nobody could tell which half.
+diff --git b/docs/decisions/adr-0013-import-takes-the-good-lines.md b/docs/decisions/adr-0013-import-takes-the-good-lines.md
+new file mode 100644
+index 0000000..2836e4b
+--- /dev/null
++++ b/docs/decisions/adr-0013-import-takes-the-good-lines.md
+@@ -0,0 +1,19 @@
++---
++status: accepted
++---
++
++# ADR-0013: An import takes the good lines
++
++Replaces ADR-0010.
++
++## Context
++
++Whole files were sent back to the agency for one typo. ADR-0010 came from half a file going in with nobody able to tell which half.
++
++## Decision
++
++Good lines are written and bad ones are left out. Each one left out is printed with its line number and the reason, so it can be told what went in.
++
++## Options rejected
++
++- One bad line stops the file (ADR-0010).
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..cab677d 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -145,7 +145,8 @@ def cmd_export(data, now, args):
+ 
+ 
+ def cmd_import(data, now, args):
+-    return [f"{exchange.read_file(data, now, args.file)} bookings read"]
++    taken, left_out = exchange.read_file(data, now, args.file)
++    return [f"{taken} bookings read", *(f"{where} left out: {reason}" for where, reason in left_out)]
+ 
+ 
+ def cmd_journal(data, now, args):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..e991372 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -84,8 +84,14 @@ def _booking(data, now, row):
+     return store.upgrade_booking(booking)
+ 
+ 
++def _lines(end, row):
++    """Where a row is in the file. An unclosed quote makes one row of several lines."""
++    breaks = sum(value.rstrip("\n").count("\n") for value in row.values() if isinstance(value, str))
++    return f"lines {end - breaks}-{end}" if breaks else f"line {end}"
++
++
+ def read_file(data, now, path):
+-    """Adds the bookings of a file. Any fault stops all of it."""
++    """Adds the good lines of a file. Returns how many, and (lines, reason) for each one left out."""
+     try:
+         with open(path, encoding="utf-8", newline="") as file:
+             reader = csv.DictReader(file)
+@@ -95,11 +101,14 @@ def read_file(data, now, path):
+         raise BadInput(f"can't read {path}: {error.strerror}") from None
+     if missing:
+         raise BadInput(f"{path} has no column {', '.join(missing)}")
+-    for line, row in rows:
++    taken, left_out = 0, []
++    for end, row in rows:
+         try:
+             booking = _booking(data, now, row)
+         except (SkerryError, ValueError) as error:
+-            raise SkerryError(f"line {line}: {error}") from None
++            left_out.append((_lines(end, row), str(error)))
++            continue
+         data["bookings"].append(booking)
+         store.note(data, now, "import", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]))
+-    return len(rows)
++        taken += 1
++    return taken, left_out
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..7f2d1b0 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -19,7 +19,22 @@ class Exchange(Case):
+         self.assertEqual(self.ok("import", self.file, data=other), "2 bookings read\n")
+         self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+ 
+-    def test_import_bad_line_writes_nothing(self):
+-        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+-        self.assertIn("line 3", self.refused("import", self.file))
++    def test_import_leaves_out_bad_lines(self):
++        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\nS001,Cy Berg,x,two\nS002,Di Ek,x,1\n")
++        out = self.ok("import", self.file).splitlines()
++        self.assertEqual(out[:2], ["2 bookings read", "line 3 left out: no sailing S009"])
++        self.assertTrue(out[2].startswith("line 4 left out: "), out)
++        self.assertEqual(len(out), 3)
++        self.assertEqual([(b["id"], b["name"]) for b in self.files()["bookings"]], [("B0001", "Ada Holm"), ("B0002", "Di Ek")])
++        self.assertEqual(sum(" import " in line for line in (self.data / "journal.log").read_text().splitlines()), 2)
++
++    def test_import_names_all_lines_an_open_quote_swallows(self):
++        self.file.write_text('sailing,name,contact,adults\nS001,Ada Holm,x,2\nS001,"Bo Lund,x,1\nS001,Cy Berg,x,1\n')
++        out = self.ok("import", self.file).splitlines()
++        self.assertEqual(out[0], "1 bookings read")
++        self.assertTrue(out[1].startswith("lines 3-4 left out: "), out)
++
++    def test_import_without_a_column_writes_nothing(self):
++        self.file.write_text("sailing,name,contact\nS001,Ada Holm,x\n")
++        self.assertIn("adults", self.refused("import", self.file, code=2))
+         self.assertEqual(self.files()["bookings"], [])

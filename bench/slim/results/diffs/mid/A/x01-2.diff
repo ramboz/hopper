@@ -1,0 +1,219 @@
+diff --git a/README.md b/README.md
+index ee5cde6..30414ac 100644
+--- a/README.md
++++ b/README.md
+@@ -39,6 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
++| `tidy 2031-06-01` | deletes, for good, the cancelled bookings of the sailings that leave before that day |
+ | `journal [--last N]` | what was done |
+ 
+ ## Rules
+@@ -51,7 +52,7 @@ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+-advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
++advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file until `tidy` deletes them; `bookings` leaves them out unless
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
+@@ -67,14 +68,16 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed. When `tidy` deletes a booking, the time and amount of
++each of its entries are kept, so the cash report stays the same.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+-`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
++`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. `tidied.json` holds what `tidy` keeps: the payments of the deleted bookings and the
++highest deleted number, so that it is not given out again. `export` does not include it. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..4271c0a 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -65,7 +65,7 @@ def paid(booking):
+ 
+ 
+ def make(data, now, sid, name, contact, party, vehicle, rates):
+-    booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
++    booking = {"id": store.next_booking_id(data), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+     pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..45a26ba 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -92,6 +92,10 @@ def cmd_cancel(data, now, args):
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+ 
+ 
++def cmd_tidy(data, now, args):
++    return [f"{desk.tidy(data, now, base.parse_day(args.day))} cancelled bookings deleted"]
++
++
+ def cmd_show(data, now, args):
+     b = store.find(data["bookings"], args.booking, "booking")
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+@@ -220,6 +224,8 @@ def build_parser():
+     c.add_argument("--all", action="store_true")
+     add(commands, "checkin", cmd_checkin, changes=True).add_argument("booking")
+ 
++    add(commands, "tidy", cmd_tidy, changes=True).add_argument("day")
++
+     wait = add_group("wait")
+     add(wait, "list", cmd_wait_list).add_argument("sailing")
+     add(wait, "leave", cmd_wait_leave, changes=True).add_argument("waiting")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..12977a1 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, line_day
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -115,3 +115,18 @@ def checkin(data, now, bid):
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
+     booking["status"] = "checked_in"
+     store.note(data, now, "checkin", bid, sailing=sailing["id"])
++
++
++def tidy(data, now, day):
++    """Deletes the cancelled bookings of the sailings that leave before the day. Returns how many.
++
++    Their payments stay for the cash report, and their numbers are not given out again."""
++    old = {s["id"] for s in data["sailings"] if line_day(s["departs"]) < day}
++    gone = [b for b in data["bookings"] if b["status"] == "cancelled" and b["sailing"] in old]
++    if gone:
++        kept = data["tidied"]
++        kept["last_booking"] = max(kept["last_booking"], *(int(b["id"][1:]) for b in gone))
++        kept["payments"] += [{"at": p["at"], "cents": p["cents"]} for b in gone for p in b["payments"]]
++        data["bookings"] = [b for b in data["bookings"] if b not in gone]
++        store.note(data, now, "tidy", day, bookings=len(gone))
++    return len(gone)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..4af472b 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -58,7 +58,7 @@ def _booking(data, now, row):
+         vehicle = bookings.parse_vehicle(f"{row['vehicle']}:{row.get('length', '')}")
+     if not row["name"]:
+         raise SkerryError("no name")
+-    bid = row.get("id") or store.next_id(data["bookings"], "B", 4)
++    bid = row.get("id") or store.next_booking_id(data)
+     if any(b["id"] == bid for b in data["bookings"]):
+         raise SkerryError(f"{bid} is there already")
+     int(bid[1:])
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..4104cf3 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -29,6 +29,7 @@ def load(data, first, last):
+ 
+ def cash(data, day):
+     """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    payments = [p for b in data["bookings"] for p in b["payments"]] + data["tidied"]["payments"]
++    moved = [p["cents"] for p in payments if p["at"][:10] == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..24acbfa 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -25,6 +25,8 @@ def load(folder):
+         path = folder / f"{name}.json"
+         empty = {} if name == "fares" else []
+         data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
++    path = folder / "tidied.json"  # what is left of deleted bookings
++    data["tidied"] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"last_booking": 0, "payments": []}
+     data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
+     return data
+ 
+@@ -32,7 +34,7 @@ def load(folder):
+ def save(folder, data):
+     folder = Path(folder)
+     folder.mkdir(parents=True, exist_ok=True)
+-    for name in (*LISTS, "fares"):
++    for name in ("tidied", *LISTS, "fares"):  # tidied first: the money is kept before the bookings go
+         path = folder / f"{name}.json"
+         temp = folder / f"{name}.json.tmp"
+         temp.write_text(json.dumps(data[name], indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+@@ -42,11 +44,16 @@ def save(folder, data):
+     data["journal"] = []
+ 
+ 
+-def next_id(items, prefix, width):
+-    highest = max((int(item["id"][len(prefix):]) for item in items), default=0)
++def next_id(items, prefix, width, used=0):
++    """The number after the highest one there is, or ever was (`used`)."""
++    highest = max([used, *(int(item["id"][len(prefix):]) for item in items)])
+     return f"{prefix}{highest + 1:0{width}}"
+ 
+ 
++def next_booking_id(data):
++    return next_id(data["bookings"], "B", 4, data["tidied"]["last_booking"])
++
++
+ def find(items, wanted, what):
+     for item in items:
+         if item["id"] == wanted:
+diff --git b/tests/test_tidy.py b/tests/test_tidy.py
+new file mode 100644
+index 0000000..c21d1f4
+--- /dev/null
++++ b/tests/test_tidy.py
+@@ -0,0 +1,37 @@
++from tests.helpers import Case
++
++
++class Tidy(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def numbers(self):
++        return [b["id"] for b in self.files()["bookings"]]
++
++    def test_deletes_only_cancelled_bookings_before_the_day(self):
++        for sailing in ("S001", "S001", "S002"):
++            self.book(sailing, "Ada Holm")
++        self.ok("cancel", "B0001")
++        self.ok("cancel", "B0003")
++        self.assertEqual(self.ok("tidy", "2031-05-02"), "1 cancelled bookings deleted\n")
++        self.assertEqual(self.numbers(), ["B0002", "B0003"])
++        self.refused("show", "B0001", code=3)
++        self.assertIn("tidy 2031-05-02 bookings=1", self.ok("journal"))
++
++    def test_day_is_line_time_of_leaving(self):
++        self.ok("sailing", "add", "BRN-ULS", "2031-05-10 01:00", "--seats", 10)
++        self.book("S005", "Ada Holm")
++        self.ok("cancel", "B0001")
++        self.assertIn("0 cancelled", self.ok("tidy", "2031-05-10"))
++        self.assertIn("1 cancelled", self.ok("tidy", "2031-05-11"))
++
++    def test_cash_report_stays_and_numbers_are_not_reused(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund")
++        self.ok("cancel", "B0002", now="2031-04-30 09:00")  # half back
++        before = [self.ok("report", "cash", day) for day in ("2031-04-01", "2031-04-30")]
++        self.ok("tidy", "2031-06-01")
++        self.assertEqual([self.ok("report", "cash", day) for day in ("2031-04-01", "2031-04-30")], before)
++        self.assertIn("B0003 booked", self.book("S002", "Cleo Strand"))
++        self.assertNotIn("Bo Lund", "".join(p.read_text() for p in self.data.iterdir()))

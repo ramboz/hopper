@@ -1,0 +1,95 @@
+diff --git a/README.md b/README.md
+index ee5cde6..74b3aff 100644
+--- a/README.md
++++ b/README.md
+@@ -79,8 +79,9 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+-read into a folder with the same sailings and no bookings gives the same bookings again.
++An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. A line that is
++`booked` or `checked_in` (or has no status) needs places like any booking: it is refused if the sailing is closed or cancelled, has a waiting list, or lacks the seats or deck. An
++export read into a folder with the same sailings and no bookings gives the same bookings again, as long as those rules let every line in.
+ 
+ ## Older files
+ 
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..4d368bf 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -15,6 +15,11 @@ def check_bookable(sailing, now):
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
++    check_places(data, sailing, party, vehicle)
++
++
++def check_places(data, sailing, party, vehicle):
++    """Are there places for this party that nobody else has a claim to?"""
+     if waitlist.waiting(data, sailing["id"]):
+         raise SkerryError(f"{sailing['id']} has a waiting list")
+     if not bookings.fits(data, sailing, party, vehicle):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..3e013dd 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, desk, fares, sailings, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -65,6 +65,9 @@ def _booking(data, now, row):
+     status = row.get("status") or "booked"
+     if status not in STATUSES:
+         raise SkerryError(f"not a status: {status}")
++    if status in bookings.TAKEN:  # the rows before this one are counted already
++        sailings.check_open(sailing)
++        desk.check_places(data, sailing, party, vehicle)
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+     to_dt(booking["booked_at"])
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..dd92342 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -23,3 +23,35 @@ class Exchange(Case):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))
+         self.assertEqual(self.files()["bookings"], [])
++
++    def rows(self, *lines):
++        self.file.write_text("\n".join(("sailing,name,contact,adults,vehicle,length,status", *lines)) + "\n")
++
++    def refused_whole(self, message):
++        before = self.files()["bookings"]
++        self.assertIn(message, self.refused("import", self.file))
++        self.assertEqual(self.files()["bookings"], before)
++
++    def test_import_never_passes_the_seats(self):
++        self.book("S001", "Ada Holm", 6)
++        self.rows("S001,Bo Lund,x,4,,,", "S001,Cy Berg,x,1,,,")
++        self.refused_whole("line 3: S001 is full")
++        self.rows("S001,Bo Lund,x,4,,,", "S001,Cy Berg,x,1,,,cancelled")
++        self.assertEqual(self.ok("import", self.file), "2 bookings read\n")
++
++    def test_import_never_passes_the_deck(self):
++        self.rows("S001,Ada Holm,x,1,van,20,", "S001,Bo Lund,x,1,car,9.5,")
++        self.refused_whole("line 3: S001 is full")
++
++    def test_import_does_not_overtake_the_waiting_list(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 5, "--wait")
++        self.rows("S001,Cy Berg,x,1,,,")
++        self.refused_whole("line 2: S001 has a waiting list")
++
++    def test_import_adds_nobody_to_a_closed_or_cancelled_sailing(self):
++        self.ok("sailing", "close", "S001")
++        self.ok("sailing", "cancel", "S002")
++        for sailing, status in (("S001", "closed"), ("S002", "cancelled")):
++            self.rows(f"{sailing},Cy Berg,x,1,,,checked_in")
++            self.refused_whole(f"line 2: {sailing} is {status}")

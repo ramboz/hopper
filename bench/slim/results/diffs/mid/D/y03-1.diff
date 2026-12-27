@@ -1,0 +1,128 @@
+diff --git a/README.md b/README.md
+index ee5cde6..2b1dea9 100644
+--- a/README.md
++++ b/README.md
+@@ -61,9 +61,8 @@ Only a booking with the status `booked` can be moved or cancelled.
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+ 
+-**Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+-place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+-frees them.
++**Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits, in the same command that frees them; nobody further down the list is taken before it. If the first party does not fit, others may book the
++free places or move to them as usual, also with `--wait`, and the first party stays first on the list.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+diff --git a/docs/decisions/adr-0004-waiting-list-never-overtaken.md b/docs/decisions/adr-0004-waiting-list-never-overtaken.md
+index 46be750..46a09ee 100644
+--- a/docs/decisions/adr-0004-waiting-list-never-overtaken.md
++++ b/docs/decisions/adr-0004-waiting-list-never-overtaken.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: superseded by ADR-0013
+ ---
+ 
+ # ADR-0004: The waiting list is never overtaken
+diff --git b/docs/decisions/adr-0013-free-places-open-when-first-does-not-fit.md b/docs/decisions/adr-0013-free-places-open-when-first-does-not-fit.md
+new file mode 100644
+index 0000000..1bc4d0c
+--- /dev/null
++++ b/docs/decisions/adr-0013-free-places-open-when-first-does-not-fit.md
+@@ -0,0 +1,23 @@
++---
++status: accepted
++---
++
++# ADR-0013: Places the first party can't use are open
++
++## Context
++
++ADR-0004 kept free places for the first party on the waiting list even when it did not fit, and boats left with empty seats. The island council agrees to drop that rule.
++
++## Decision
++
++While the first party fits, the places are its own. If it does not fit, others may book the free places or move to them as usual. The list stays in order: places are given from the list only to its first party.
++
++## Consequences
++
++Smaller parties can board while a larger one that asked earlier still waits, which ADR-0004 was made to prevent.
++
++## Options rejected
++
++- Keeping the places free for the first party (ADR-0004).
++- Giving them to the next party on the list that fits.
++- Splitting parties.
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..332391b 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -15,7 +15,7 @@ def check_bookable(sailing, now):
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
+-    if waitlist.waiting(data, sailing["id"]):
++    if waitlist.holds_places(data, sailing):
+         raise SkerryError(f"{sailing['id']} has a waiting list")
+     if not bookings.fits(data, sailing, party, vehicle):
+         raise SkerryError(f"{sailing['id']} is full")
+@@ -37,7 +37,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     else:
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+-    if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
++    if wait and (waitlist.holds_places(data, sailing) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+     booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..48fb28d 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,6 +10,12 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
++def holds_places(data, sailing):
++    """The free places belong to the list only while its first party fits into them."""
++    queue = waiting(data, sailing["id"])
++    return bool(queue) and bookings.fits(data, sailing, queue[0]["party"], queue[0]["vehicle"])
++
++
+ def join(data, now, sid, name, contact, party, vehicle, rates):
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+              "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..bedcf30 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -82,10 +82,26 @@ class Waiting(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "waiting"])
+ 
+-    def test_no_booking_past_waiting_list(self):
++    def test_others_book_when_first_does_not_fit(self):
+         self.book("S001", "Cleo Strand", 5, "--wait")
++        self.book("S001", "Dan Berg", 1, "--wait")
+         self.ok("cancel", "B0002")
+-        self.assertIn("waiting list", self.refused("book", "S001", "--name", "Eva", "--contact", "x"))
++        self.assertIn("B0003 booked", self.book("S001", "Eva Ek"))
++        self.assertIn("B0004 booked", self.book("S001", "Finn Ahl", 1, "--wait"))
++        self.assertIn("full", self.refused("book", "S001", "--name", "Gry", "--contact", "x"))
++        self.assertEqual([(w["name"], w["status"]) for w in self.files()["waitlist"]],
++                         [("Cleo Strand", "waiting"), ("Dan Berg", "waiting")])
++
++    def test_move_when_first_does_not_fit(self):
++        self.book("S001", "Cleo Strand", 5, "--wait")
++        self.ok("cancel", "B0002")
++        self.book("S002", "Eva Ek", 2)
++        self.assertIn("moved to S001", self.ok("change", "B0003", "S001"))
++
++    def test_too_large_party_joins_behind_first(self):
++        self.book("S001", "Cleo Strand", 5, "--wait")
++        self.ok("cancel", "B0002")
++        self.assertIn("W0002 waiting, number 2", self.book("S001", "Dan Berg", 3, "--wait"))
+ 
+     def test_waiting_party_pays_fare_of_joining_day(self):
+         self.book("S001", "Cleo Strand", 2, "--wait")

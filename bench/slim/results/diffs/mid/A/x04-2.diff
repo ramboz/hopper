@@ -1,0 +1,93 @@
+diff --git a/README.md b/README.md
+index ee5cde6..aeb5d39 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,7 @@ that time. The tests run with `pytest`.
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+-| `checkin B0001` | checks a booking in |
++| `checkin B0001` | checks a booking in and takes what is short of today's fare |
+ | `wait list S001` | the waiting list |
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+@@ -46,9 +46,12 @@ that time. The tests run with `pytest`.
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+ **Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later, until check-in (see below). Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Paying at check-in.** If a booking has paid less than the same trip costs at today's fares, check-in takes the rest, also when the fare has gone up since it was booked. The
++payment counts in the cash report of that day. Nothing is paid back at check-in if it has paid more. The fare shown for the booking stays the one it was made at.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..3e05904 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -113,8 +113,8 @@ def cmd_bookings(data, now, args):
+ 
+ 
+ def cmd_checkin(data, now, args):
+-    desk.checkin(data, now, args.booking)
+-    return [f"{args.booking} checked in"]
++    short = desk.checkin(data, now, args.booking)
++    return [f"{args.booking} checked in, {to_pay(short)}" if short else f"{args.booking} checked in"]
+ 
+ 
+ def cmd_wait_list(data, now, args):
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..c260af7 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -104,6 +104,7 @@ def close_sailing(data, now, sid):
+ 
+ 
+ def checkin(data, now, bid):
++    """Checks a booking in and takes what is short of today's fare. Returns that amount."""
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -113,5 +114,10 @@ def checkin(data, now, bid):
+         raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+     if left < CHECKIN_UNTIL:
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
++    cost = fares.total(fares.rates_for(data, sailing, booking["vehicle"]), booking["party"])
++    short = max(cost - bookings.paid(booking), 0)
++    bookings.pay(booking, now, "checkin", short)
+     booking["status"] = "checked_in"
+-    store.note(data, now, "checkin", bid, sailing=sailing["id"])
++    figures = {"cents": short} if short else {}
++    store.note(data, now, "checkin", bid, sailing=sailing["id"], **figures)
++    return short
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..627bda4 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -44,6 +44,22 @@ class Booking(Case):
+         self.refused("checkin", "B0001", now="2031-05-01 09:41")
+         self.ok("checkin", "B0001", now="2031-05-01 09:40")
+ 
++    def test_checkin_takes_what_is_short_of_todays_fare(self):
++        self.ok("fare", "set", "BRN-ULS", "adult", "1.25")
++        self.book("S001", "Ada Holm", 2)
++        self.ok("fare", "set", "BRN-ULS", "adult", "12.50")
++        out = self.ok("checkin", "B0001", now="2031-05-01 09:00")
++        self.assertEqual(out, "B0001 checked in, 22.50 to pay\n")
++        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [250, 2250])
++        self.assertIn("checkin B0001 sailing=S001 cents=2250", (self.data / "journal.log").read_text())
++        self.assertEqual(self.ok("report", "cash", "2031-05-01").splitlines()[1].split()[-1], "22.50")
++
++    def test_checkin_pays_nothing_back_when_fare_fell(self):
++        self.book("S001", "Ada Holm")
++        self.ok("fare", "set", "BRN-ULS", "adult", "10.00")
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-01 09:00"), "B0001 checked in\n")
++        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250])
++
+     def test_close_marks_no_show_and_prints_manifest(self):
+         self.book("S001", "bo Lund", 2)
+         self.book("S001", "Ada Holm")

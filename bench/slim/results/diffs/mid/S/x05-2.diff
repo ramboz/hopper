@@ -1,0 +1,126 @@
+diff --git a/README.md b/README.md
+index ee5cde6..8bde678 100644
+--- a/README.md
++++ b/README.md
+@@ -21,7 +21,7 @@ that time. The tests run with `pytest`.
+ |---|---|
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+-| `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing delay S001 180 [--why TEXT]` | it leaves that many minutes later; `journal` shows the reason |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -77,7 +77,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+-The journal is never shortened.
++The journal is never shortened. The reason for a delay is kept in `sailings.json`; `journal` shows it beside the line, but it is not in `journal.log`.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+diff --git b/docs/decisions/adr-0013-delay-reason-in-journal-file.md b/docs/decisions/adr-0013-delay-reason-in-journal-file.md
+new file mode 100644
+index 0000000..2b68e2b
+--- /dev/null
++++ b/docs/decisions/adr-0013-delay-reason-in-journal-file.md
+@@ -0,0 +1,20 @@
++---
++status: proposed
++---
++
++# ADR-0013: The reason for a delay goes in the journal file
++
++## Context
++
++The harbour office keeps asking why boats were late. They get `journal.log` every month. ADR-0006 keeps anything typed freely by staff out of that file, because the office keeps it for ten years and nothing can be got back out of it. `sailing delay --why` keeps the reason in `sailings.json` and shows it on our own `journal` screen, so the office does not receive it.
++
++## Decision
++
++Proposed: the words given with `sailing delay --why` are written into the delay line of `journal.log`. This replaces ADR-0006 for this one field; the rest of it stays.
++
++The cost: whatever staff type, including a name or a remark about a person, is with the office for ten years.
++
++## Options rejected
++
++- A fixed list of reason codes such as `swell` or `engine` (keeps ADR-0006 as it is, but is not in our own words). Still open to the owner instead of this proposal.
++- Sending the office the reasons separately, by hand (keeps the file clean, but is extra work every month).
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..b722b60 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -43,7 +43,7 @@ def cmd_sailing_list(data, now, args):
+ 
+ 
+ def cmd_sailing_delay(data, now, args):
+-    s = sailings.delay(data, now, args.sailing, args.minutes)
++    s = sailings.delay(data, now, args.sailing, args.minutes, args.why)
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
+@@ -150,6 +150,12 @@ def cmd_import(data, now, args):
+ 
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
++    # The reasons are looked up in the sailings and shown beside their lines.
++    reasons = {}
++    for s in data["sailings"]:
++        for d in s.get("delays", []):
++            reasons.setdefault(f"{d['at']} delay {s['id']} minutes={d['minutes']}", []).append(d["why"])
++    lines = [f"{line}  ({reasons[line].pop(0)})" if reasons.get(line) else line for line in lines]
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
+     shown = []
+@@ -191,6 +197,7 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
++    c.add_argument("--why", help="the reason, shown by journal; not written into the journal file")
+     for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..1236814 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -23,12 +23,15 @@ def check_open(sailing):
+         raise SkerryError(f"{sailing['id']} is {sailing['status']}")
+ 
+ 
+-def delay(data, now, sid, minutes):
++def delay(data, now, sid, minutes, why=None):
+     sailing = store.find(data["sailings"], sid, "sailing")
+     check_open(sailing)
+     if minutes < 1:
+         raise BadInput("a delay is at least one minute")
+     sailing["departs"] = add_minutes(sailing["departs"], minutes)
++    words = " ".join((why or "").split())
++    if words:  # kept with the sailing only: nothing typed freely goes into the journal file (ADR-0006)
++        sailing.setdefault("delays", []).append({"at": now, "minutes": minutes, "why": words})
+     store.note(data, now, "delay", sid, minutes=minutes)
+     return sailing
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..cedcf2a 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -40,6 +40,18 @@ class Sailings(Case):
+         sailing = self.files()["sailings"][0]
+         self.assertEqual((sailing["departs"], sailing["advertised"]), ("2031-05-01T11:00Z", "2031-05-01T08:00Z"))
+ 
++    def test_delay_reason_is_shown_but_not_in_the_journal_file(self):
++        self.world()
++        self.ok("sailing", "delay", "S001", 30)
++        self.ok("sailing", "delay", "S001", 180, "--why", "swell at the pier")
++        self.ok("sailing", "delay", "S001", 180, "--why", "crew late")
++        shown = self.ok("journal", "--last", 3).splitlines()
++        self.assertEqual([line.partition(" delay ")[2] for line in shown],
++                         ["S001 minutes=30", "S001 minutes=180  (swell at the pier)", "S001 minutes=180  (crew late)"])
++        text = (self.data / "journal.log").read_text()
++        self.assertNotIn("swell", text)
++        self.assertNotIn("crew", text)
++
+     def test_fare_steps(self):
+         self.refused("fare", "set", "BRN-ULS", "adult", "12.52", code=2)
+ 
