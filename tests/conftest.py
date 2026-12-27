@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.pop("HOPPER_BRANCH", None)  # that of whoever runs a pilot, and the tests
 os.environ.pop("CLAUDE_CONFIG_DIR", None)  # or their plugins would be found

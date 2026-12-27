@@ -22,7 +22,7 @@ This is the first of two waves. It is about safety, and about saying plainly wha
 | 04 | [Add `hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01 |
 | 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | — |
 
-03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`.
+02 uses the version that 01 reads. 03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`.
 
 ## Where it ends
 
