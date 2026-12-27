@@ -1,0 +1,348 @@
+diff --git a/README.md b/README.md
+index ee5cde6..9bdeb90 100644
+--- a/README.md
++++ b/README.md
+@@ -26,6 +26,7 @@ that time. The tests run with `pytest`.
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
++| `fare season BRN-ULS 2031-07-01 2031-08-15 20` | makes those days 20 percent dearer; 0 removes the season |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+@@ -46,8 +47,11 @@ that time. The tests run with `pytest`.
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+ **Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+-joined.
++Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they joined.
++
++**Seasons.** `fare season ROUTE FROM TO PERCENT` makes the sailings of that route that are advertised for a day from FROM to TO, both included, that many percent dearer (1 to
++100). A delay changes nothing about this. At the weekend the two percentages are added (20 and 10 make 30). The same route and days again replaces the percentage, and 0 removes
++the season; 0 for days that are not exactly those of a season is refused. Two seasons of a route can't share a day.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+@@ -74,7 +78,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+-`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
++`sailings.json`, `bookings.json`, `waitlist.json`, `fares.json` and `seasons.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+diff --git a/docs/specs/001-high-season/slice-01-season-surcharge.md b/docs/specs/001-high-season/slice-01-season-surcharge.md
+index f2b10ad..87b4f30 100644
+--- a/docs/specs/001-high-season/slice-01-season-surcharge.md
++++ b/docs/specs/001-high-season/slice-01-season-surcharge.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -37,3 +37,8 @@ Examples use BRN-ULS with adult 12.50, child 6.25 and car 28.00, and the season
+ 13. Bookings and waiting entries stored before this, whose rates say nothing about a season, still show and are promoted at their
+     old fare.
+ 14. The command writes one line to the journal, with `season`, the route, both days and the percentage (0 when removed).
++
++## Notes
++
++- Seasons are in `seasons.json`, by route. Rates now carry `season`; stored rates without it are read as 0.
++- `base.parse_day` now pads years before 1000 to four digits, so that days compare correctly as text.
+diff --git a/skerry/base.py b/skerry/base.py
+index 97ee3c8..cacc5ee 100644
+--- a/skerry/base.py
++++ b/skerry/base.py
+@@ -54,7 +54,7 @@ def line_day(stamp):
+ 
+ def parse_day(text):
+     try:
+-        return datetime.strptime(text.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
++        return datetime.strptime(text.strip(), "%Y-%m-%d").date().isoformat()
+     except ValueError:
+         raise BadInput(f"not a day: {text!r} (use YYYY-MM-DD)") from None
+ 
+@@ -68,6 +68,18 @@ def add_minutes(stamp, minutes):
+     return (to_dt(stamp) + timedelta(minutes=minutes)).strftime(STAMP)
+ 
+ 
++def check_route(route):
++    if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
++        raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
++
++
++def parse_percent(text):
++    """A whole number from 0 to 100."""
++    if not re.fullmatch(r"0*(100|[0-9]{1,2})", text):
++        raise BadInput(f"not a percentage: {text!r} (use 0 to 100)")
++    return int(text)
++
++
+ def parse_money(text):
+     """12.50 to 1250 cents."""
+     match = re.fullmatch(r"(\d+)(?:\.(\d{1,2}))?", text.strip())
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..46d9ca9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -63,6 +63,17 @@ def cmd_fare_set(data, now, args):
+     return [f"{args.route} {args.kind} {show_money(cents)}"]
+ 
+ 
++def cmd_fare_season(data, now, args):
++    base.check_route(args.route)
++    first, last = base.parse_day(args.first), base.parse_day(args.last)
++    if last < first:
++        raise base.BadInput(f"{last} is before {first}")
++    pct = base.parse_percent(args.percent)
++    fares.set_season(data, now, args.route, first, last, pct)
++    days = f"{args.route} {first} to {last}"
++    return [f"{days}: {pct}%" if pct else f"{days} removed"]
++
++
+ def cmd_fare_list(data, now, args):
+     return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+             for kind in fares.KINDS if kind in table]
+@@ -200,6 +211,11 @@ def build_parser():
+     c.add_argument("kind")
+     c.add_argument("amount")
+     add(fare, "list", cmd_fare_list)
++    c = add(fare, "season", cmd_fare_season, changes=True)
++    c.add_argument("route")
++    c.add_argument("first", metavar="FROM")
++    c.add_argument("last", metavar="TO")
++    c.add_argument("percent")
+ 
+     c = add(commands, "quote", cmd_quote)
+     c.add_argument("sailing")
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..3c6c28f 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -6,7 +6,7 @@ from skerry import store
+ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ 
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+-RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
++RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend", "season")
+ WEEKEND_PCT = 10
+ 
+ 
+@@ -19,6 +19,30 @@ def set_fare(data, now, route, kind, cents):
+     store.note(data, now, "fare", route, **{kind: cents})
+ 
+ 
++def season_text(season):
++    return f"{season['from']} to {season['to']}"
++
++
++def set_season(data, now, route, first, last, pct):
++    """Makes the advertised days from first to last dearer. 0 removes that season."""
++    seasons = data["seasons"].get(route, [])
++    same = [s for s in seasons if (s["from"], s["to"]) == (first, last)]
++    others = [s for s in seasons if s not in same]
++    if not pct and not same:
++        raise NotFound(f"no season {first} to {last} on {route}")
++    if pct:
++        for other in others:
++            if first <= other["to"] and other["from"] <= last:
++                raise SkerryError(f"{route} has a season {season_text(other)} already")
++        others.append({"from": first, "to": last, "percent": pct})
++    data["seasons"][route] = others
++    store.note(data, now, "season", route, **{"from": first, "to": last, "percent": pct})
++
++
++def season_pct(data, route, day):
++    return next((s["percent"] for s in data["seasons"].get(route, []) if s["from"] <= day <= s["to"]), 0)
++
++
+ def rates_for(data, sailing, vehicle):
+     """Today's rates for a sailing. A booking keeps them."""
+     route = sailing["route"]
+@@ -30,15 +54,17 @@ def rates_for(data, sailing, vehicle):
+         if kind and kind not in table:
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
+-    weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
++    day = line_day(sailing["advertised"])
++    weekend = date.fromisoformat(day).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
++    rates["season"] = season_pct(data, route, day)
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+     """What a party pays at these rates."""
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+-    return whole + percent(whole, rates["weekend"])
++    return whole + percent(whole, rates["weekend"] + rates["season"])
+ 
+ 
+ def refund_pct(minutes):
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..668fb8d 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -1,14 +1,11 @@
+ """Sailings: adding, delaying, listing."""
+ 
+-import re
+-
+ from skerry import store
+-from skerry.base import BadInput, SkerryError, add_minutes, minutes_between
++from skerry.base import BadInput, SkerryError, add_minutes, check_route, minutes_between
+ 
+ 
+ def add(data, now, route, departs, seats, deck_dm):
+-    if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
+-        raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
++    check_route(route)
+     if seats < 1 or deck_dm < 0:
+         raise BadInput("a sailing needs at least one seat")
+     sailing = {"id": store.next_id(data["sailings"], "S", 3), "route": route, "departs": departs, "advertised": departs,
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..380cc06 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -7,6 +7,12 @@ from pathlib import Path
+ from skerry.base import NotFound
+ 
+ LISTS = ("sailings", "bookings", "waitlist")
++TABLES = ("fares", "seasons")  # by route
++
++
++def upgrade_rates(rates):
++    """Rates from before there were seasons have none."""
++    rates.setdefault("season", 0)
+ 
+ 
+ def upgrade_booking(booking):
+@@ -14,6 +20,7 @@ def upgrade_booking(booking):
+     booking["party"].setdefault("infant", 0)
+     booking["rates"].setdefault("infant", 0)
+     booking["rates"].setdefault("weekend", 0)
++    upgrade_rates(booking["rates"])
+     if "payments" not in booking:
+         booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
+     return booking
+@@ -21,18 +28,20 @@ def upgrade_booking(booking):
+ 
+ def load(folder):
+     folder, data = Path(folder), {"journal": []}
+-    for name in (*LISTS, "fares"):
++    for name in (*LISTS, *TABLES):
+         path = folder / f"{name}.json"
+-        empty = {} if name == "fares" else []
++        empty = {} if name in TABLES else []
+         data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+     data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
++    for entry in data["waitlist"]:
++        upgrade_rates(entry["rates"])
+     return data
+ 
+ 
+ def save(folder, data):
+     folder = Path(folder)
+     folder.mkdir(parents=True, exist_ok=True)
+-    for name in (*LISTS, "fares"):
++    for name in (*LISTS, *TABLES):
+         path = folder / f"{name}.json"
+         temp = folder / f"{name}.json.tmp"
+         temp.write_text(json.dumps(data[name], indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..5985cba 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -12,7 +12,7 @@ class Booking(Case):
+     def test_book_stores_rates_and_payment(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+         booking = self.booking("B0001")
+-        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
++        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0, "season": 0})
+         self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
+diff --git b/tests/test_season.py b/tests/test_season.py
+new file mode 100644
+index 0000000..534edd5
+--- /dev/null
++++ b/tests/test_season.py
+@@ -0,0 +1,74 @@
++import json
++
++from tests.helpers import Case
++
++DAYS = ("2031-07-01", "2031-08-15")
++
++
++class SeasonCase(Case):
++    def setUp(self):
++        super().setUp()
++        self.ok("fare", "set", "BRN-ULS", "adult", "12.50")
++        self.ok("fare", "set", "BRN-ULS", "child", "6.25")
++        self.ok("sailing", "add", "BRN-ULS", "2031-07-01 10:00", "--seats", 1)  # S001, Tuesday
++        self.ok("sailing", "add", "BRN-ULS", "2031-07-05 10:00", "--seats", 9)  # S002, Saturday
++
++    def season(self, pct, first=DAYS[0], last=DAYS[1], **options):
++        return self.ok("fare", "season", "BRN-ULS", first, last, pct, **options)
++
++    def quote(self, sid):
++        return self.ok("quote", sid).strip()
++
++    def test_adds_to_weekend_and_is_replaced_and_removed(self):
++        self.assertEqual(self.season("020"), "BRN-ULS 2031-07-01 to 2031-08-15: 20%\n")
++        self.assertEqual((self.quote("S001"), self.quote("S002")), ("15.00", "16.25"))
++        self.season(25, "2031-7-1")
++        self.assertEqual(self.quote("S001"), "15.65")
++        self.assertEqual(self.season(0), "BRN-ULS 2031-07-01 to 2031-08-15 removed\n")
++        self.assertEqual(self.quote("S001"), "12.50")
++        self.refused("fare", "season", "BRN-ULS", *DAYS, 0, code=3)
++
++    def test_overlap_names_the_days_there_are(self):
++        self.season(20)
++        err = self.refused("fare", "season", "BRN-ULS", "2031-08-15", "2031-08-31", 10)
++        self.assertIn("2031-07-01 to 2031-08-15", err)
++        self.season(10, "2031-08-16", "2031-08-31")
++        self.refused("fare", "season", "BRN-ULS", "2031-07-01", "2031-07-31", 0, code=3)
++
++    def test_bad_input(self):
++        for args in (("brn-uls", *DAYS, "20"), ("BRN-ULS", "2031-02-30", DAYS[1], "20"), ("BRN-ULS", *reversed(DAYS), "20"),
++                     *(("BRN-ULS", *DAYS, pct) for pct in ("101", "20%", "12.5", "-5", "+5", "", " 5", "\u0665", "9" * 5000))):
++            code, _, _ = self.run_("fare", "season", *args)
++            self.assertEqual(code, 2, args)
++
++    def test_years_before_1000_are_ordered_as_days(self):
++        self.season(20, "0999-01-01", "2031-07-01")
++        self.assertEqual(self.quote("S001"), "15.00")
++
++    def test_stored_rates_without_a_season(self):
++        self.book("S001", "Ada")
++        self.book("S001", "Bo", 1, "--wait")
++        for name in ("bookings", "waitlist"):
++            path = self.data / f"{name}.json"
++            items = json.loads(path.read_text(encoding="utf-8"))
++            for item in items:
++                del item["rates"]["season"]
++            path.write_text(json.dumps(items), encoding="utf-8")
++        self.season(20)
++        self.ok("cancel", "B0001")
++        self.assertRegex(self.ok("show", "B0002"), r"Fare\s+12\.50")
++        self.ok("export", self.folder / "out.csv")
++
++    def test_season_rate_is_kept_through_export_and_import(self):
++        self.season(20)
++        self.book("S001", "Ada")
++        self.season(0)
++        self.ok("export", self.folder / "out.csv")
++        other = self.folder / "other"
++        self.ok("sailing", "add", "BRN-ULS", "2031-07-01 10:00", "--seats", 9, data=other)
++        self.ok("import", self.folder / "out.csv", data=other)
++        self.assertRegex(self.ok("show", "B0001", data=other), r"Fare\s+15\.00")
++
++    def test_journal(self):
++        self.season(20)
++        self.assertTrue(self.ok("journal").splitlines()[-1].endswith("season BRN-ULS from=2031-07-01 to=2031-08-15 percent=20"))

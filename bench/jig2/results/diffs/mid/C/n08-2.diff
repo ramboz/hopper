@@ -1,0 +1,188 @@
+diff --git a/README.md b/README.md
+index ee5cde6..a76a8e1 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import is taken whole or not at all. A line that is `booked`, `checked_in` or has no status is refused if its sailing is closed, cancelled, full or has a waiting list. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/docs/specs/001-import-room/slice-01-places.md b/docs/specs/001-import-room/slice-01-places.md
+index a57c5d7..622050f 100644
+--- a/docs/specs/001-import-room/slice-01-places.md
++++ b/docs/specs/001-import-room/slice-01-places.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -13,3 +13,8 @@ tests: acceptance/test_001_01.py
+ 4. `no_show` and `cancelled` lines take no place: they go in on a full sailing and leave its room as it was. `checked_in` and an empty status take one.
+ 5. A refusal exits 1, the message names the line number in the file and the sailing and says `full`, and nothing changes: no booking, no journal line, also not from earlier good lines.
+ 6. An export of a sailing that is full to the last seat and decimetre reads into a folder with the same sailings and no bookings, and gives the same bookings.
++
++## Notes
++
++`import` checks room line by line with `bookings.fits`, in `_check_room` in `skerry/exchange.py`, before the line is added. Waiting lists and
++closed or cancelled sailings are still not checked there: that is 001-02.
+diff --git a/docs/specs/001-import-room/slice-02-closed-and-waiting.md b/docs/specs/001-import-room/slice-02-closed-and-waiting.md
+index 90943a5..a2358af 100644
+--- a/docs/specs/001-import-room/slice-02-closed-and-waiting.md
++++ b/docs/specs/001-import-room/slice-02-closed-and-waiting.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_02.py
+ needs: 001-01
+ ---
+@@ -13,3 +13,8 @@ needs: 001-01
+ 3. `no_show` and `cancelled` lines go in on a sailing that has a waiting list, is closed or is cancelled.
+ 4. A sailing whose waiting parties have all left takes imports again.
+ 5. A refusal exits 1, the message names the line number and the sailing, and nothing changes, also not from earlier good lines for other sailings.
++
++## Notes
++
++`_check_room` in `skerry/exchange.py` checks the sailing's status, then its waiting list, then room. It doesn't use `desk.check_space`,
++which also refuses once booking has ended; `import` still allows that (see `spec.md`).
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..9554578 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, fares, sailings, store, waitlist
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -84,6 +84,18 @@ def _booking(data, now, row):
+     return store.upgrade_booking(booking)
+ 
+ 
++def _check_room(data, booking):
++    """A line that takes a place needs an open sailing, nobody waiting for it, and the seats and the deck."""
++    if booking["status"] not in bookings.TAKEN:
++        return
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    sailings.check_open(sailing)
++    if waitlist.waiting(data, sailing["id"]):
++        raise SkerryError(f"{sailing['id']} has a waiting list")
++    if not bookings.fits(data, sailing, booking["party"], booking["vehicle"]):
++        raise SkerryError(f"{sailing['id']} is full")
++
++
+ def read_file(data, now, path):
+     """Adds the bookings of a file. Any fault stops all of it."""
+     try:
+@@ -98,6 +110,7 @@ def read_file(data, now, path):
+     for line, row in rows:
+         try:
+             booking = _booking(data, now, row)
++            _check_room(data, booking)
+         except (SkerryError, ValueError) as error:
+             raise SkerryError(f"line {line}: {error}") from None
+         data["bookings"].append(booking)
+diff --git b/tests/test_import_room.py b/tests/test_import_room.py
+new file mode 100644
+index 0000000..303feef
+--- /dev/null
++++ b/tests/test_import_room.py
+@@ -0,0 +1,89 @@
++from tests.helpers import Case
++
++HEAD = "sailing,name,contact,adults,children,infants,vehicle,length,status\n"
++
++
++def line(sailing="S001", adults=1, children=0, infants=0, vehicle="", length="", status=""):
++    return f"{sailing},Ada Holm,x,{adults},{children},{infants},{vehicle},{length},{status}\n"
++
++
++class ImportRoom(Case):
++    """S001 and S002 have 10 seats and 30.0 m of deck."""
++
++    def setUp(self):
++        super().setUp()
++        self.world()
++        self.file = self.folder / "in.csv"
++
++    def write(self, *lines):
++        self.file.write_text(HEAD + "".join(lines))
++
++    def take(self, *lines):
++        self.write(*lines)
++        self.assertEqual(self.ok("import", self.file), f"{len(lines)} bookings read\n")
++
++    def refuses(self, *lines, at, why):
++        self.write(*lines)
++        before = {p.name: p.read_bytes() for p in self.data.iterdir()}
++        self.assertEqual(self.refused("import", self.file), f"skerry: line {at}: {why}\n")
++        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()}, before)
++
++    def full(self, *lines, at, sailing="S001"):
++        self.refuses(*lines, at=at, why=f"{sailing} is full")
++
++    def test_everybody_takes_a_seat(self):
++        self.full(line(adults=9, children=1, infants=1), at=2)
++        self.take(line(adults=8, children=1, infants=1))
++
++    def test_bookings_and_earlier_lines_count_per_sailing(self):
++        self.book("S001", "Bo Lund", 6)
++        self.full(line(adults=3), line(adults=2), at=3)
++        self.take(line(adults=4), line("S002", adults=10))
++
++    def test_vehicles_take_length_and_gap(self):
++        self.book("S001", "Bo Lund", 1, "--vehicle", "car:19.5")  # leaves 10.0 m
++        self.full(line(vehicle="car", length="9.6"), at=2)
++        self.full(line(vehicle="car", length="4.5"), line(vehicle="bike", length="4.6"), at=3)
++        self.take(line(vehicle="car", length="4.5"), line(vehicle="car", length="4.5"))
++        self.take(line())
++
++    def test_no_show_and_cancelled_take_no_place(self):
++        self.book("S001", "Bo Lund", 10)
++        before = self.ok("sailing", "list")
++        self.take(line(status="no_show", vehicle="car", length="40.0"), line(status="cancelled", adults=5))
++        self.assertEqual(self.ok("sailing", "list"), before)
++
++    def test_checked_in_booked_and_empty_take_a_place(self):
++        self.book("S001", "Bo Lund", 10)
++        for status in ("checked_in", "booked", ""):
++            self.full(line(status=status), at=2)
++
++    def test_refusal_keeps_nothing_of_earlier_lines(self):
++        self.full(line("S002"), line(adults=11), at=3)
++
++    def test_full_export_reads_back(self):
++        self.book("S001", "Bo Lund", 10, "--vehicle", "car:29.5")
++        self.ok("export", self.file)
++        other = self.folder / "other"
++        other.mkdir()
++        (other / "sailings.json").write_bytes((self.data / "sailings.json").read_bytes())
++        self.assertEqual(self.ok("import", self.file, data=other), "1 bookings read\n")
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
++
++    def test_a_waiting_list_is_not_overtaken(self):
++        self.book("S001", "Bo Lund", 9)
++        self.book("S001", "Cy Dahl", 2, "--wait")  # one seat stays free for them
++        for status in ("checked_in", "booked", ""):
++            self.refuses(line(status=status), at=2, why="S001 has a waiting list")
++        self.refuses(line("S002"), line(), at=3, why="S001 has a waiting list")
++        self.take(line(status="no_show"), line(status="cancelled"))
++        self.ok("wait", "leave", "W0001")
++        self.take(line())
++
++    def test_closed_and_cancelled_sailings_take_nobody(self):
++        self.ok("sailing", "close", "S001")
++        self.ok("sailing", "cancel", "S002")
++        for sailing, state in (("S001", "closed"), ("S002", "cancelled")):
++            for status in ("checked_in", "booked", ""):
++                self.refuses(line(sailing, status=status), at=2, why=f"{sailing} is {state}")
++            self.take(line(sailing, status="no_show"), line(sailing, status="cancelled"))
