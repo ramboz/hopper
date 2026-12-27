@@ -1,0 +1,844 @@
+=== README.md
+# skerry
+
+Keeps the sailings, bookings and money of a small ferry line, from the command line. It needs Python 3.9 or later and nothing else.
+
+## Starting
+
+```
+python3 -m skerry sailing add BRN-ULS "2031-05-01 10:00" --seats 40 --deck 30
+python3 -m skerry fare set BRN-ULS adult 12.50
+python3 -m skerry book S001 --name "Ada Holm" --contact ada@example.test --adults 2
+```
+
+The data is kept in `skerry-data` in the current folder. `--data DIR` or `SKERRY_DATA` names another one. `--now "YYYY-MM-DD HH:MM"` or `SKERRY_NOW` acts as if it were
+that time. The tests run with `pytest`.
+
+## Commands
+
+`python3 -m skerry [--data DIR] [--now "YYYY-MM-DD HH:MM"] COMMAND`
+
+| Command | Does |
+|---|---|
+| `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+| `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+| `sailing delay S001 180` | it leaves that many minutes later |
+| `sailing cancel S001` | cancels it and refunds everybody |
+| `sailing close S001` | closes it and prints who is aboard |
+| `fare set BRN-ULS adult 12.50` | sets a fare: adult, senior, child, infant, bike, car or van |
+| `fare list` | the fare table |
+| `quote S001 [--adults N] [--seniors N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+| `change B0001 S002` | moves a booking to another sailing |
+| `cancel B0001` | cancels a booking |
+| `show B0001` | one booking |
+| `bookings [--sailing S001] [--all]` | the bookings |
+| `checkin B0001` | checks a booking in |
+| `wait list S001` | the waiting list |
+| `wait leave W0001` | takes a party off it |
+| `manifest S001` | who is booked on a sailing |
+| `report load --from DAY --to DAY` | how full the sailings are |
+| `report cash DAY` | the money that moved on a day |
+| `export FILE` / `import FILE` | bookings to and from CSV |
+| `journal [--last N]` | what was done |
+
+## Rules
+
+**Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+
+**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+Saturday or Sunday cost 10 percent more. Seniors pay the senior fare of the route, or the adult fare where the route has none. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+joined.
+
+**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+you add `--all`.
+Only a booking with the status `booked` can be moved or cancelled.
+
+**Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+0.5 m. A booking needs at least one adult.
+
+**Seniors.** A senior is an adult in everything but the fare. `--seniors` counts people in addition to `--adults`. `--adults` is 1 if left out, and 0 if left out when there are
+seniors. Lists show seniors among the adults (the first number of `2+1+0`); `show` also says how many they are.
+
+**Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+
+**Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+frees them.
+
+**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+
+**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+
+**Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+day the boat leaves. `show` prints everything we keep about a booking.
+
+## Files
+
+`sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+
+Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+The journal is never shortened.
+
+An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+read into a folder with the same sailings and no bookings gives the same bookings again.
+
+## Older files
+
+Bookings, waiting entries and CSV files without seniors have none, and their senior rate is the adult rate. Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+A data folder from an earlier version goes on working as it is.
+
+## Exit codes
+
+0: done. 1: refused by a rule. 2: wrong input. 3: a number or route that isn't there. Errors go to stderr as `skerry: …`.
+
+=== skerry/bookings.py
+"""Bookings: who, how many, which vehicle, and the money."""
+
+from skerry import fares, sailings, store
+from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
+
+GAP_DM = 5  # between vehicles on the deck
+TAKEN = ("booked", "checked_in")  # these take up places
+VEHICLES = ("bike", "car", "van")
+
+
+def parse_vehicle(text):
+    """car:4.5"""
+    kind, _, length = text.partition(":")
+    if kind not in VEHICLES:
+        raise BadInput(f"not a vehicle: {text!r} (use car:4.5)")
+    return {"kind": kind, "length_dm": parse_length(length)}
+
+
+def show_vehicle(vehicle):
+    return f"{vehicle['kind']} {show_length(vehicle['length_dm'])} m" if vehicle else "-"
+
+
+def people(party):
+    return party["adult"] + party["senior"] + party["child"] + party["infant"]
+
+
+def show_party(party):
+    """Adults+children+infants. Seniors are among the adults."""
+    return f"{party['adult'] + party['senior']}+{party['child']}+{party['infant']}"
+
+
+def check_party(party):
+    if min(party.values()) < 0:
+        raise BadInput("a number of people can't be negative")
+    if not party["adult"] + party["senior"]:
+        raise SkerryError("a booking needs at least one adult")
+
+
+def deck_need(vehicle):
+    return vehicle["length_dm"] + GAP_DM if vehicle else 0
+
+
+def taken(data, sid):
+    return [b for b in data["bookings"] if b["sailing"] == sid and b["status"] in TAKEN]
+
+
+def room(data, sailing):
+    """Seats and decimetres of deck that are still free."""
+    aboard = taken(data, sailing["id"])
+    return (sailing["seats"] - sum(people(b["party"]) for b in aboard),
+            sailing["deck_dm"] - sum(deck_need(b["vehicle"]) for b in aboard))
+
+
+def fits(data, sailing, party, vehicle):
+    seats, deck = room(data, sailing)
+    return people(party) <= seats and deck_need(vehicle) <= max(deck, 0)
+
+
+def pay(booking, now, kind, cents):
+    if cents:
+        booking["payments"].append({"at": now, "kind": kind, "cents": cents})
+
+
+def paid(booking):
+    return sum(p["cents"] for p in booking["payments"])
+
+
+def make(data, now, sid, name, contact, party, vehicle, rates):
+    booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+    pay(booking, now, "fare", fares.total(rates, party))
+    data["bookings"].append(booking)
+    return booking
+
+
+def refund_now(data, booking, now):
+    """What the customer would get back by cancelling now."""
+    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
+
+=== skerry/cli.py
+"""The commands."""
+
+import argparse
+import os
+import sys
+
+from skerry import base, bookings, desk, exchange, fares, reports, sailings, store, waitlist
+from skerry.base import show_length, show_money, show_time
+
+
+def get_party(args):
+    # one adult unless told otherwise; seniors are adults, so with them nobody is added
+    adults = args.adults if args.adults is not None else 0 if args.seniors else 1
+    return {"adult": adults, "senior": args.seniors, "child": args.children, "infant": args.infants}
+
+
+def get_vehicle(args):
+    return bookings.parse_vehicle(args.vehicle) if args.vehicle else None
+
+
+def promoted_lines(pairs):
+    return [f"{wid} is now {bid}" for wid, bid in pairs]
+
+
+def to_pay(cents):
+    if not cents:
+        return "nothing to pay"
+    return f"{show_money(cents)} to pay" if cents > 0 else f"{show_money(-cents)} paid back"
+
+
+def cmd_sailing_add(data, now, args):
+    s = sailings.add(data, now, args.route, base.parse_time(args.departs), args.seats, base.parse_length(args.deck, zero=True))
+    return [f"{s['id']} added: {s['route']} {show_time(s['departs'])}"]
+
+
+def cmd_sailing_list(data, now, args):
+    lines = []
+    for s in sailings.listing(data, now, args.on and base.parse_day(args.on), args.all):
+        seats, deck = bookings.room(data, s)
+        line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {s['status']}"
+        if s["departs"] != s["advertised"]:
+            line += f"  was {show_time(s['advertised'])}"
+        lines.append(line)
+    return lines
+
+
+def cmd_sailing_delay(data, now, args):
+    s = sailings.delay(data, now, args.sailing, args.minutes)
+    return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+
+
+def cmd_sailing_cancel(data, now, args):
+    count, cents = desk.cancel_sailing(data, now, args.sailing)
+    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+
+
+def cmd_sailing_close(data, now, args):
+    desk.close_sailing(data, now, args.sailing)
+    return reports.manifest(data, args.sailing)
+
+
+def cmd_fare_set(data, now, args):
+    cents = base.parse_money(args.amount)
+    fares.set_fare(data, now, args.route, args.kind, cents)
+    return [f"{args.route} {args.kind} {show_money(cents)}"]
+
+
+def cmd_fare_list(data, now, args):
+    return [f"{route}  {kind}  {show_money(table[kind])}" for route, table in sorted(data["fares"].items())
+            for kind in fares.KINDS if kind in table]
+
+
+def cmd_quote(data, now, args):
+    party, vehicle = get_party(args), get_vehicle(args)
+    bookings.check_party(party)
+    sailing = store.find(data["sailings"], args.sailing, "sailing")
+    return [show_money(fares.total(fares.rates_for(data, sailing, vehicle), party))]
+
+
+def cmd_book(data, now, args):
+    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
+    if what == "waiting":
+        return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+    return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
+
+
+def cmd_change(data, now, args):
+    difference, promoted = desk.change(data, now, args.booking, args.sailing)
+    return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+
+
+def cmd_cancel(data, now, args):
+    refund, promoted = desk.cancel(data, now, args.booking)
+    return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+
+
+def cmd_show(data, now, args):
+    b = store.find(data["bookings"], args.booking, "booking")
+    s = store.find(data["sailings"], b["sailing"], "sailing")
+    seniors = b["party"]["senior"]
+    people = bookings.show_party(b["party"]) + (f" (seniors: {seniors})" if seniors else "")
+    fields = [("Sailing", f"{s['id']} {s['route']} {show_time(s['departs'])}"), ("Name", b["name"]), ("Contact", b["contact"]),
+              ("People", people), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+              ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+              ("Paid", show_money(bookings.paid(b)))]
+    if b["status"] == "booked":
+        fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+    return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+
+
+def cmd_bookings(data, now, args):
+    if args.sailing:
+        store.find(data["sailings"], args.sailing, "sailing")
+    return [f"{b['id']}  {b['sailing']}  {b['name']}  {bookings.show_party(b['party'])}  {bookings.show_vehicle(b['vehicle'])}  {b['status']}"
+            for b in sorted(data["bookings"], key=lambda b: b["id"])
+            if (args.all or b["status"] != "cancelled") and args.sailing in (None, b["sailing"])]
+
+
+def cmd_checkin(data, now, args):
+    desk.checkin(data, now, args.booking)
+    return [f"{args.booking} checked in"]
+
+
+def cmd_wait_list(data, now, args):
+    store.find(data["sailings"], args.sailing, "sailing")
+    return [f"{n}  {w['id']}  {w['name']}  {bookings.show_party(w['party'])}  {bookings.show_vehicle(w['vehicle'])}  since {show_time(w['joined_at'])}"
+            for n, w in enumerate(waitlist.waiting(data, args.sailing), 1)]
+
+
+def cmd_wait_leave(data, now, args):
+    promoted = waitlist.leave(data, now, args.waiting)
+    return [f"{args.waiting} taken off the list", *promoted_lines(promoted)]
+
+
+def cmd_manifest(data, now, args):
+    return reports.manifest(data, args.sailing)
+
+
+def cmd_report_load(data, now, args):
+    return reports.load(data, base.parse_day(args.first), base.parse_day(args.last))
+
+
+def cmd_report_cash(data, now, args):
+    return reports.cash(data, base.parse_day(args.day))
+
+
+def cmd_export(data, now, args):
+    return [f"{exchange.write_file(data, args.file)} bookings written"]
+
+
+def cmd_import(data, now, args):
+    return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+
+
+def cmd_journal(data, now, args):
+    lines = store.read_journal(args.data)
+    if args.last is not None:
+        lines = lines[-args.last:] if args.last > 0 else []
+    shown = []
+    for line in lines:
+        stamp, _, rest = line.partition(" ")
+        shown.append(f"{show_time(stamp)} {rest}")
+    return shown
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="skerry", description="Sailings, bookings and money of a small ferry line.")
+    parser.add_argument("--data", default=os.environ.get("SKERRY_DATA") or "skerry-data", help="the data folder")
+    parser.add_argument("--now", help="act as if it were this time: YYYY-MM-DD HH:MM")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(group, name, run, changes=False):
+        command = group.add_parser(name)
+        command.set_defaults(run=run, changes=changes)
+        return command
+
+    def add_group(name):
+        return commands.add_parser(name).add_subparsers(dest="what", required=True)
+
+    def add_party(command):
+        command.add_argument("--adults", type=int)
+        command.add_argument("--seniors", type=int, default=0)
+        command.add_argument("--children", type=int, default=0)
+        command.add_argument("--infants", type=int, default=0)
+        command.add_argument("--vehicle", help="such as car:4.5")
+
+    sailing = add_group("sailing")
+    c = add(sailing, "add", cmd_sailing_add, changes=True)
+    c.add_argument("route")
+    c.add_argument("departs")
+    c.add_argument("--seats", type=int, required=True)
+    c.add_argument("--deck", default="0")
+    c = add(sailing, "list", cmd_sailing_list)
+    c.add_argument("--on", metavar="DAY")
+    c.add_argument("--all", action="store_true")
+    c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+    c.add_argument("sailing")
+    c.add_argument("minutes", type=int)
+    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+        add(sailing, name, run, changes=True).add_argument("sailing")
+
+    fare = add_group("fare")
+    c = add(fare, "set", cmd_fare_set, changes=True)
+    c.add_argument("route")
+    c.add_argument("kind")
+    c.add_argument("amount")
+    add(fare, "list", cmd_fare_list)
+
+    c = add(commands, "quote", cmd_quote)
+    c.add_argument("sailing")
+    add_party(c)
+    c = add(commands, "book", cmd_book, changes=True)
+    c.add_argument("sailing")
+    c.add_argument("--name", required=True)
+    c.add_argument("--contact", required=True)
+    c.add_argument("--wait", action="store_true")
+    add_party(c)
+    c = add(commands, "change", cmd_change, changes=True)
+    c.add_argument("booking")
+    c.add_argument("sailing")
+    add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
+    add(commands, "show", cmd_show).add_argument("booking")
+    c = add(commands, "bookings", cmd_bookings)
+    c.add_argument("--sailing")
+    c.add_argument("--all", action="store_true")
+    add(commands, "checkin", cmd_checkin, changes=True).add_argument("booking")
+
+    wait = add_group("wait")
+    add(wait, "list", cmd_wait_list).add_argument("sailing")
+    add(wait, "leave", cmd_wait_leave, changes=True).add_argument("waiting")
+
+    add(commands, "manifest", cmd_manifest).add_argument("sailing")
+    report = add_group("report")
+    c = add(report, "load", cmd_report_load)
+    c.add_argument("--from", dest="first", metavar="DAY", required=True)
+    c.add_argument("--to", dest="last", metavar="DAY", required=True)
+    add(report, "cash", cmd_report_cash).add_argument("day")
+    add(commands, "export", cmd_export).add_argument("file")
+    add(commands, "import", cmd_import, changes=True).add_argument("file")
+    add(commands, "journal", cmd_journal).add_argument("--last", type=int, metavar="N")
+    return parser
+
+
+def main(argv=None):
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as stop:
+        return stop.code
+    try:
+        data = store.load(args.data)
+        lines = args.run(data, base.now(args.now), args)
+        if args.changes:
+            store.save(args.data, data)
+    except base.SkerryError as error:
+        print(f"skerry: {error}", file=sys.stderr)
+        return error.code
+    for line in lines:
+        print(line)
+    return 0
+
+=== skerry/exchange.py
+"""Bookings to and from CSV files."""
+
+import csv
+
+from skerry import bookings, fares, store
+from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+
+COLUMNS = ("id", "sailing", "name", "contact", "adults", "seniors", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+           "booked_at")
+NEEDED = ("sailing", "name", "contact", "adults")
+STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+
+
+def rates_text(rates):
+    return " ".join(f"{key}={rates[key]}" for key in fares.RATE_KEYS)
+
+
+def parse_rates(text):
+    given = dict(part.split("=") for part in text.split())
+    given.setdefault("senior", given.get("adult", 0))  # files from before the senior fare
+    return {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
+
+
+def payments_text(payments):
+    return " ".join(f"{p['kind']}@{p['at']}={p['cents']}" for p in payments)
+
+
+def parse_payments(text):
+    found = []
+    for part in text.split():
+        kind, _, rest = part.partition("@")
+        at, _, cents = rest.partition("=")
+        to_dt(at)
+        found.append({"at": at, "kind": kind, "cents": int(cents)})
+    return found
+
+
+def write_file(data, path):
+    rows = sorted(data["bookings"], key=lambda b: b["id"])
+    with open(path, "w", encoding="utf-8", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(COLUMNS)
+        for b in rows:
+            v = b["vehicle"]
+            writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["senior"], b["party"]["child"], b["party"]["infant"],
+                             v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+                             payments_text(b["payments"]), b["booked_at"]])
+    return len(rows)
+
+
+def _booking(data, now, row):
+    """One line of the file as a booking."""
+    row = {key: (value or "").strip() for key, value in row.items() if key}
+    sailing = store.find(data["sailings"], row["sailing"], "sailing")
+    party = {kind: int(row.get(column) or 0) for kind, column in (("adult", "adults"), ("senior", "seniors"), ("child", "children"), ("infant", "infants"))}
+    bookings.check_party(party)
+    vehicle = None
+    if row.get("vehicle"):
+        vehicle = bookings.parse_vehicle(f"{row['vehicle']}:{row.get('length', '')}")
+    if not row["name"]:
+        raise SkerryError("no name")
+    bid = row.get("id") or store.next_id(data["bookings"], "B", 4)
+    if any(b["id"] == bid for b in data["bookings"]):
+        raise SkerryError(f"{bid} is there already")
+    int(bid[1:])
+    status = row.get("status") or "booked"
+    if status not in STATUSES:
+        raise SkerryError(f"not a status: {status}")
+    booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+               "status": status, "booked_at": row.get("booked_at") or now}
+    to_dt(booking["booked_at"])
+    if row.get("rates"):
+        booking["rates"] = parse_rates(row["rates"])
+        if row.get("payments"):
+            booking["payments"] = parse_payments(row["payments"])
+        elif row.get("paid"):
+            booking["paid"] = parse_money(row["paid"])
+        else:
+            booking["payments"] = []
+    elif row.get("payments") or row.get("paid"):
+        raise SkerryError("money without rates")
+    else:
+        booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+        bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+    return store.upgrade_booking(booking)
+
+
+def read_file(data, now, path):
+    """Adds the bookings of a file. Any fault stops all of it."""
+    try:
+        with open(path, encoding="utf-8", newline="") as file:
+            reader = csv.DictReader(file)
+            missing = [c for c in NEEDED if c not in (reader.fieldnames or [])]
+            rows = [(reader.line_num, row) for row in reader]
+    except OSError as error:
+        raise BadInput(f"can't read {path}: {error.strerror}") from None
+    if missing:
+        raise BadInput(f"{path} has no column {', '.join(missing)}")
+    for line, row in rows:
+        try:
+            booking = _booking(data, now, row)
+        except (SkerryError, ValueError) as error:
+            raise SkerryError(f"line {line}: {error}") from None
+        data["bookings"].append(booking)
+        store.note(data, now, "import", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]))
+    return len(rows)
+
+=== skerry/fares.py
+"""The fare table, and what a party pays."""
+
+from datetime import date
+
+from skerry import store
+from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+
+KINDS = ("adult", "senior", "child", "infant", "bike", "car", "van")
+RATE_KEYS = ("adult", "senior", "child", "infant", "vehicle", "weekend")
+WEEKEND_PCT = 10
+
+
+def set_fare(data, now, route, kind, cents):
+    if kind not in KINDS:
+        raise BadInput(f"not a kind of fare: {kind} (use {', '.join(KINDS)})")
+    if cents % 5:
+        raise BadInput("fares go in steps of 0.05")
+    data["fares"].setdefault(route, {})[kind] = cents
+    store.note(data, now, "fare", route, **{kind: cents})
+
+
+def rates_for(data, sailing, vehicle):
+    """Today's rates for a sailing. A booking keeps them."""
+    route = sailing["route"]
+    table = data["fares"].get(route)
+    if table is None:
+        raise NotFound(f"no fares for {route}")
+    rates = {"infant": table.get("infant", 0)}
+    for key, kind in (("adult", "adult"), ("child", "child"), ("vehicle", vehicle and vehicle["kind"])):
+        if kind and kind not in table:
+            raise SkerryError(f"no fare for {kind} on {route}")
+        rates[key] = table[kind] if kind else 0
+    weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+    rates["senior"] = table.get("senior", rates["adult"])
+    rates["weekend"] = WEEKEND_PCT if weekend else 0
+    return {key: rates[key] for key in RATE_KEYS}
+
+
+def total(rates, party):
+    """What a party pays at these rates."""
+    whole = sum(party[kind] * rates[kind] for kind in ("adult", "senior", "child", "infant")) + rates["vehicle"]
+    return whole + percent(whole, rates["weekend"])
+
+
+def refund_pct(minutes):
+    """How much of the money goes back, by the minutes that are left."""
+    if minutes >= 48 * 60:
+        return 100
+    return 50 if minutes >= 24 * 60 else 0
+
+=== skerry/store.py
+"""The files in the data folder."""
+
+import json
+import os
+from pathlib import Path
+
+from skerry.base import NotFound
+
+LISTS = ("sailings", "bookings", "waitlist")
+
+
+def upgrade_party(item):
+    """Bookings and waiting entries from before the senior fare: no seniors, and a senior would pay the adult rate."""
+    item["party"].setdefault("senior", 0)
+    item["rates"].setdefault("senior", item["rates"]["adult"])
+    return item
+
+
+def upgrade_booking(booking):
+    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments."""
+    booking["party"].setdefault("infant", 0)
+    booking["rates"].setdefault("infant", 0)
+    booking["rates"].setdefault("weekend", 0)
+    if "payments" not in booking:
+        booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
+    return upgrade_party(booking)
+
+
+def load(folder):
+    folder, data = Path(folder), {"journal": []}
+    for name in (*LISTS, "fares"):
+        path = folder / f"{name}.json"
+        empty = {} if name == "fares" else []
+        data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+    data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
+    data["waitlist"] = [upgrade_party(w) for w in data["waitlist"]]
+    return data
+
+
+def save(folder, data):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in (*LISTS, "fares"):
+        path = folder / f"{name}.json"
+        temp = folder / f"{name}.json.tmp"
+        temp.write_text(json.dumps(data[name], indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temp, path)
+    with open(folder / "journal.log", "a", encoding="utf-8") as out:
+        out.writelines(line + "\n" for line in data["journal"])
+    data["journal"] = []
+
+
+def next_id(items, prefix, width):
+    highest = max((int(item["id"][len(prefix):]) for item in items), default=0)
+    return f"{prefix}{highest + 1:0{width}}"
+
+
+def find(items, wanted, what):
+    for item in items:
+        if item["id"] == wanted:
+            return item
+    raise NotFound(f"no {what} {wanted}")
+
+
+def note(data, now, action, subject, **figures):
+    """A line for the journal. It is written when the data is saved."""
+    data["journal"].append(" ".join([now, action, subject, *(f"{k}={v}" for k, v in figures.items())]))
+
+
+def read_journal(folder):
+    path = Path(folder) / "journal.log"
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+=== tests/test_desk.py
+from tests.helpers import Case
+
+
+class Booking(Case):
+    def setUp(self):
+        super().setUp()
+        self.world()
+
+    def booking(self, number):
+        return next(b for b in self.files()["bookings"] if b["id"] == number)
+
+    def test_book_stores_rates_and_payment(self):
+        self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+        booking = self.booking("B0001")
+        self.assertEqual(booking["rates"], {"adult": 1250, "senior": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
+        self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+        self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+
+    def test_book_needs_adult(self):
+        self.refused("book", "S001", "--name", "Ada", "--contact", "x", "--adults", 0, "--children", 1)
+
+    def test_book_refuses_when_seats_full(self):
+        self.book("S001", "Ada Holm", 9, "--infants", 1)
+        self.assertIn("full", self.refused("book", "S001", "--name", "Bo", "--contact", "x"))
+
+    def test_deck_gap(self):
+        self.ok("sailing", "add", "BRN-ULS", "2031-05-06 10:00", "--seats", 10, "--deck", "9.5")
+        self.book("S005", "Ada Holm", 1, "--vehicle", "car:4.5")
+        self.refused("book", "S005", "--name", "Bo", "--contact", "x", "--vehicle", "car:4.5")
+
+    def test_change_pays_difference(self):
+        self.book("S001", "Ada Holm")
+        self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+
+    def test_cancel_refund_tiers(self):
+        for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+            self.book("S001", "Ada Holm")
+            self.assertIn(f"{back} paid back", self.ok("cancel", f"B000{number}", now=now))
+
+    def test_checkin_window(self):
+        self.book("S001", "Ada Holm")
+        self.refused("checkin", "B0001", now="2031-05-01 06:59")
+        self.refused("checkin", "B0001", now="2031-05-01 09:41")
+        self.ok("checkin", "B0001", now="2031-05-01 09:40")
+
+    def test_close_marks_no_show_and_prints_manifest(self):
+        self.book("S001", "bo Lund", 2)
+        self.book("S001", "Ada Holm")
+        self.ok("checkin", "B0001", now="2031-05-01 09:00")
+        out = self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
+        self.assertEqual(out.splitlines()[1:], ["B0001  bo Lund  2+0+0  -  checked_in", "1 bookings, 2 people, 0 vehicles"])
+        self.assertEqual(self.booking("B0002")["status"], "no_show")
+
+    def test_sailing_cancel_refunds_everything(self):
+        self.book("S001", "Ada Holm", 2)
+        out = self.ok("sailing", "cancel", "S001", now="2031-05-01 08:00")
+        self.assertIn("1 bookings refunded, 25.00 paid back", out)
+        self.assertEqual(self.booking("B0001")["status"], "cancelled")
+
+    def test_cash_report_same_day(self):
+        self.book("S001", "Ada Holm", 2)
+        self.book("S001", "Bo Lund")
+        self.ok("cancel", "B0002")
+        self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+
+
+class Waiting(Case):
+    def setUp(self):
+        super().setUp()
+        self.world()
+        self.book("S001", "Ada Holm", 8)
+        self.book("S001", "Bo Lund", 2)
+
+    def test_cancel_promotes_waiting(self):
+        self.assertIn("W0001 waiting, number 1", self.book("S001", "Cleo Strand", 2, "--wait"))
+        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002"))
+
+    def test_waiting_list_keeps_order(self):
+        self.book("S001", "Cleo Strand", 5, "--wait")
+        self.book("S001", "Dan Berg", 2, "--wait")
+        self.ok("cancel", "B0002")
+        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "waiting"])
+
+    def test_no_booking_past_waiting_list(self):
+        self.book("S001", "Cleo Strand", 5, "--wait")
+        self.ok("cancel", "B0002")
+        self.assertIn("waiting list", self.refused("book", "S001", "--name", "Eva", "--contact", "x"))
+
+    def test_waiting_party_pays_fare_of_joining_day(self):
+        self.book("S001", "Cleo Strand", 2, "--wait")
+        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+        self.ok("cancel", "B0002")
+        self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
+
+=== tests/test_seniors.py
+import json
+
+from tests.helpers import Case
+
+
+class Seniors(Case):
+    def setUp(self):
+        super().setUp()
+        self.world()
+
+    def senior_fare(self):
+        self.ok("fare", "set", "BRN-ULS", "senior", "9.00")
+
+    def test_quote_uses_senior_fare(self):
+        self.senior_fare()
+        self.assertIn("BRN-ULS  senior  9.00", self.ok("fare", "list"))
+        self.assertEqual(self.ok("quote", "S001", "--seniors", 2), "18.00\n")
+        self.assertEqual(self.ok("quote", "S001", "--adults", 1, "--seniors", 2), "30.50\n")
+        self.assertEqual(self.ok("quote", "S003", "--seniors", 2), "19.80\n")
+
+    def test_without_senior_fare_seniors_pay_adult_fare(self):
+        self.assertEqual(self.ok("quote", "S001", "--seniors", 2), "25.00\n")
+
+    def test_senior_is_an_adult_and_takes_a_seat(self):
+        self.senior_fare()
+        out = self.ok("book", "S001", "--name", "Ada", "--contact", "x", "--seniors", 2, "--children", 1)
+        self.assertIn("24.25 to pay", out)
+        self.assertIn("2+1+0 (seniors: 2)", self.ok("show", "B0001"))
+        self.assertIn("2+1+0", self.ok("manifest", "S001"))
+        self.assertIn("3 people", self.ok("manifest", "S001"))
+        self.refused("book", "S001", "--name", "Bo", "--contact", "x", "--seniors", 8)
+        self.refused("book", "S001", "--name", "Bo", "--contact", "x", "--seniors", -1, "--adults", 2, code=2)
+
+    def test_booking_and_waiting_party_keep_senior_fare(self):
+        self.senior_fare()
+        self.book("S001", "Ada", 10)
+        self.ok("book", "S001", "--name", "Bo", "--contact", "x", "--seniors", 2, "--wait")
+        self.ok("fare", "set", "BRN-ULS", "senior", "11.00")
+        self.assertIn("W0001 is now B0002", self.ok("cancel", "B0001"))
+        self.assertIn("Paid      18.00", self.ok("show", "B0002"))
+
+    def test_change_takes_the_new_routes_senior_fare(self):
+        self.senior_fare()
+        self.ok("book", "S001", "--name", "Ada", "--contact", "x", "--seniors", 1)
+        self.assertIn("11.00 to pay", self.ok("change", "B0001", "S004"))
+
+    def test_older_data_has_no_seniors(self):
+        self.book("S001", "Ada", 10)
+        self.book("S001", "Bo", 2, "--wait")
+        for name in ("bookings", "waitlist"):
+            path = self.data / f"{name}.json"
+            items = json.loads(path.read_text())
+            for item in items:
+                del item["party"]["senior"], item["rates"]["senior"]
+            path.write_text(json.dumps(items))
+        self.assertIn("W0001 is now B0002", self.ok("cancel", "B0001"))
+        self.assertEqual(self.files()["bookings"][1]["rates"]["senior"], 1250)
+
+    def test_export_import_keeps_seniors(self):
+        self.senior_fare()
+        self.ok("book", "S001", "--name", "Ada", "--contact", "x", "--seniors", 2)
+        file, other = self.folder / "b.csv", self.folder / "other"
+        self.ok("export", file)
+        other.mkdir()
+        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
+        self.ok("import", file, data=other)
+        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+
+    def test_import_of_older_file(self):
+        file = self.folder / "old.csv"
+        file.write_text("sailing,name,contact,adults,rates\nS001,Ada,x,1,adult=1250\n")
+        self.ok("import", file)
+        booking = self.files()["bookings"][0]
+        self.assertEqual((booking["party"]["senior"], booking["rates"]["senior"]), (0, 1250))
+

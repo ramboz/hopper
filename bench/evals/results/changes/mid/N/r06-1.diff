@@ -1,0 +1,964 @@
+=== README.md
+![servo](./servo.jpg)
+
+# servo
+
+> *servo (noun): a mechanism that compares what is with what should be, and corrects the difference.*
+
+servo is a check on your GitHub pull requests for work that AI agents did. It judges a pull request by the rules and tests on your main branch, which the agent
+can't change from its own branch, and has a fresh agent review it.
+
+**This is the `v1-lean` branch. It is not released and still being built: you can't use it on a project yet.**
+[status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what works today. The released versions are on
+[`main`](https://github.com/ramboz/servo/tree/main) and [`v1-poc`](https://github.com/ramboz/servo/tree/v1-poc), and they work differently.
+
+## What you will get
+
+- **`servo`, a required check** that runs in GitHub Actions, without AI and without a key. It refuses a pull request that
+  - breaks a check, or an acceptance test of a slice that is done;
+  - adds a secret, such as a private key, an access key or a token, in any of its commits;
+  - says that a slice is done while its acceptance tests don't pass;
+  - says that it fixes a bug without a test that failed before;
+  - changes your acceptance tests, your rules or an earlier decision along with the code.
+- **`servo-review`, a second required status.** A fresh agent reads the change, the slice and the decisions in force, and names what is wrong, at most twice. It runs on
+  your computer, with your Claude login.
+- **`servo check` in your checkout**, which gives the same answer before you push.
+- **A judge for looks and text**, if you want one, for what a test can't settle.
+
+What servo can't find out, it reports as "not known", and that fails the check.
+
+## Who it is for
+
+For developers who let agents write code on a project with tests, on GitHub, and don't want the agent to decide whether the work is right. servo goes with
+[jig](https://github.com/ramboz/jig/tree/v3-lean), which helps to write the slices and decisions, and [hopper](https://github.com/ramboz/hopper/tree/v0-lean),
+which has them built. It needs neither: without slices it still runs your checks.
+
+## Setting up a project
+
+None of this works yet. It is what [spec 055](https://github.com/ramboz/servo/blob/v1-lean/docs/specs/055-one-check/spec.md) asks for.
+
+1. Merge a `servo.json` into your main branch:
+
+   ```json
+   {
+     "setup": "python3 -m pip install -q pytest ruff",
+     "checks": {"unit": "python3 -m pytest -q tests", "lint": "ruff check ."},
+     "run_tests": "python3 -m pytest -q --junitxml={report} {files}",
+     "owner_files": ["servo.json", "acceptance/**", ".github/**", "conftest.py", "pytest.ini", "pyproject.toml"],
+     "docs": ["docs/**"],
+     "tests": ["tests/**"],
+     "owners": ["your-login"],
+     "workers": ["hopper/**"],
+     "timeout_minutes": 10,
+     "review": {"model": "<full model name>", "max_usd": 0.5}
+   }
+   ```
+
+   | Key | Meaning |
+   |---|---|
+   | `setup`, `checks` | what to install, and the commands that have to pass when code or tests change |
+   | `run_tests` | how to run named test files, with a JUnit report |
+   | `owner_files` | what only you change, in a pull request of its own. Include all that changes how your tests run |
+   | `docs`, `tests` | which files are documents and which are ordinary tests |
+   | `owners` | who may accept a pull request in place of the review |
+   | `workers` | the branches of unattended workers. There, a change has to claim a slice or a fix |
+   | `review` | the reviewer's model and what one review may cost. Without it nothing is reviewed, and the `servo` job sets the status `servo-review` itself and says so |
+
+2. Add the workflow that calls `ramboz/servo/check`.
+3. On GitHub, protect the main branch: a pull request is needed, `servo` and `servo-review` are required, no force-pushes, and nobody may bypass this.
+4. Turn on GitHub's push protection.
+
+Your approval of a plan, a test or a rule is your merge.
+
+## Honest limits
+
+- **It isn't finished.** See above.
+- **It stops shortcuts and mistakes, not an attacker.** Your tests run in the same job as the code they test, so code that is written to deceive can fake a result.
+- **The workflow file comes from the pull request.** servo refuses a change to it when it still runs. The branch rules and your own look at `.github/` have to do the rest.
+- **Whoever can write to the repo can set `servo-review`.** It means something only while the agent has no GitHub login. hopper sees to that.
+- **A change can hide what it is.** A bug fix titled `chore: …` gets no proof and no review. The check then says "nothing claimed", and you see that before you merge.
+- **Good tests are up to you.** What neither your tests nor the review notices gets through.
+- **Only GitHub.**
+
+## The judge
+
+The judge compares a screen with its design, or a text with a reference or a set of rules. You approve the case, it is frozen, and a named model scores it several
+times. It works today only with the old servo around it ([how](skills/judge/SKILL.md)). Later it runs alone, as one of your `checks`. One part of it needs no model:
+[comparing styles with an approved list](skills/judge/examples/static-source-contract.md).
+
+## Read more
+
+| Page | What it answers |
+|---|---|
+| [Vision](https://github.com/ramboz/servo/blob/v1-lean/docs/product-vision.md) | Why servo exists, and what it won't become |
+| [Architecture](https://github.com/ramboz/servo/blob/v1-lean/docs/architecture.md) | How a verdict comes about, and who is trusted |
+| [ADR-0055](https://github.com/ramboz/servo/blob/v1-lean/docs/decisions/adr-0055-one-check-on-the-pull-request.md) | Why one check instead of the older servo |
+| [AGENTS.md](https://github.com/ramboz/servo/blob/v1-lean/AGENTS.md) | How to work on servo |
+
+Other pages in `docs/` and `CONTRIBUTING.md` describe older versions. License: [MIT](https://github.com/ramboz/servo/blob/v1-lean/LICENSE).
+
+=== check/README.md
+# servo: one check on a pull request
+
+servo judges a pull request by the rules on main, never by those in the pull request. It runs your checks, the acceptance tests of every
+finished slice, and the proof that a slice or a bug fix is done. It refuses a pull request that adds a secret. What it can't find out fails.
+
+## Set it up
+
+1. Put `servo.json` in the root of the project, on main. Without it on main, every pull request fails with "not set up".
+
+   ```json
+   {
+     "setup": "python3 -m pip install -q pytest ruff",
+     "checks": {"unit": "python3 -m pytest -q tests", "lint": "ruff check ."},
+     "run_tests": "python3 -m pytest -q --junitxml={report} {files}",
+     "owner_files": ["servo.json", "acceptance/**", ".github/**", "conftest.py", "pytest.ini", "pyproject.toml"],
+     "docs": ["docs/**"],
+     "tests": ["tests/**"],
+     "owners": ["your-login"],
+     "workers": ["hopper/**"],
+     "timeout_minutes": 10
+   }
+   ```
+
+2. Add `.github/workflows/servo.yml`, on main too:
+
+   ```yaml
+   name: servo
+   on:
+     pull_request:
+       types: [opened, synchronize, reopened, edited]
+   permissions:
+     contents: read
+   concurrency:
+     group: servo-${{ github.event.pull_request.number }}
+     cancel-in-progress: true
+   jobs:
+     servo:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/setup-python@v6
+           with:
+             python-version: "3.12"
+         - uses: ramboz/servo/check@v1-lean
+   ```
+
+   Keep `edited`: a title that becomes `fix: …` has to be judged again. The steps before servo's install languages. servo checks out the
+   project itself. Never use `pull_request_target`, and give this job no secret.
+3. Make the job `servo` a required check on main, let nobody bypass it, and require a pull request. Without that rule it is only advice.
+
+## What the settings mean
+
+| Key | Meaning |
+|---|---|
+| `setup` | Runs first, in each copy of the project. Optional |
+| `checks` | Run when code or tests change. Exit 0 is a pass |
+| `run_tests` | Runs one test file, `{files}`, and writes a JUnit report to `{report}`. servo calls it once per file |
+| `owner_files` | Only a plan may change these: a pull request with nothing but them and docs |
+| `docs` | Holds specs and decisions as well. servo looks for slices and decisions nowhere else |
+| `tests` | The project's own tests. A bug fix has to change one of them |
+| `workers` | Branches that have to claim a slice or a bug fix |
+| `timeout_minutes` | For each command. 10 if you leave it out |
+
+`owners` and `review` are for the review. In paths, `*` stays in one folder and `**` doesn't.
+
+**Put in `owner_files` all that can change how your test runner works.** For pytest that is also `setup.cfg`, `tox.ini`, `pytest.toml`,
+`sitecustomize.py`, `pytest.py` and `pytest/**`, even if you have none of them. `servo.json`, `.jig/secret-allow` and `.github/workflows/**` always
+count.
+
+Acceptance tests that a slice names in `tests:` are the owner's too, wherever they are.
+
+## Secrets
+
+A pull request fails if one of its commits adds any of these, in a file or in the commit message. That holds also when a later commit
+takes it out again, and when only docs change. servo names the commit and the place, as `path:line` or `message:line`, and never shows
+the secret. When it finds one, it doesn't show the output of your commands either.
+
+- a private key
+- an AWS access key id (`AKIA…`, `ASIA…`)
+- a GitHub token (`ghp_…`, `github_pat_…`)
+- a long random value for a name with `api_key`, `token`, `secret` or `password` in it: 16 characters or more that don't read as words
+
+Taking it out in a new commit is not enough: rewrite the commits. A real secret was pushed, so replace it too.
+
+What only looks like a secret you list in `.jig/secret-allow`, one line for each file, with the exact path and a reason:
+
+```
+tests/fixtures/login.env | made-up password for the login tests
+```
+
+Only the list on main counts, so merge the entry before the pull request that needs it. A line without a reason doesn't count. Only a plan
+may change the list. It allows everything in that file, also a real secret that comes later. A commit message can't be listed: rewrite it.
+If your `.gitignore` has `.jig/`, add the list with `git add -f`.
+
+## Before you push
+
+```
+/path/to/servo/check/servo check --base origin/main --title "fix: the total"
+```
+
+This judges your last commit, merged into `origin/main` as you last fetched it, and lists what it could not look at. It needs git 2.41 and
+Python 3.9. It runs your project's commands as you, just as when you run the tests by hand: they get an empty home folder and no
+tokens from the environment, but nothing walls them in.
+
+| Option | |
+|---|---|
+| `--head hopper/001-02` | Judge another branch or commit. It doesn't have to be checked out |
+| `--branch hopper/001-02` | The branch's name, when `--head` is a commit |
+| `--static` | Only what can be told without running anything of the project. Not a pass |
+| `--json` | The result as data on stdout: `verdict` (`pass`, `fail`, `unknown`), `static`, `claims`, `stopped`, `reasons`, `not_checked` |
+
+It exits with 0 for a pass, 1 for a failure, 2 when something is not known, and 3 when `--static` found nothing to refuse.
+
+## What it can't do
+
+- The search for secrets knows only what is listed above. It misses other kinds of token, a password of words or of letters in one case,
+  and what is encoded or packed. Turn on GitHub's push protection too.
+- The workflow file comes from the pull request. servo refuses a change to it only while it still runs. The rest needs branch rules.
+- Code that is written to deceive runs in the same job as the tests. The check is against mistakes and shortcuts.
+- Someone who runs an old job again on GitHub gets the title of that time. Look at the title before you merge.
+- Submodules and files in Git LFS are not fetched for the tests.
+
+=== check/servo_check/cli.py
+"""The command line."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+from .git import Git, Unknown
+from .leaks import scan
+from .report import Report
+from .run import Proof
+from .settle import Change, settle
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="servo")
+    check = parser.add_subparsers(dest="command", required=True).add_parser(
+        "check", help="judge a pull request by main's rules",
+        description="Exit 0: passed. 1: failed. 2: not known. 3: --static refused nothing.")
+    check.add_argument("--base", required=True, help="where the pull request goes, such as origin/main")
+    check.add_argument("--head", default="HEAD", help="the commit or branch to judge, checked out or not")
+    check.add_argument("--branch", help="the name of the pull request's branch, if --head isn't it")
+    check.add_argument("--title", help="the title of the pull request")
+    check.add_argument("--static", action="store_true", help="run nothing of the project: no test, no check")
+    check.add_argument("--json", action="store_true", help="the result as data on stdout, the lines on stderr")
+    args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    report = Report(args.json, args.static)
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="servo-"))
+    try:
+        _check(args, folder, report)
+    except Unknown as e:
+        report.dunno(str(e))
+    except Exception as e:  # whatever it is, it is not a pass
+        report.dunno(f"servo itself failed: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return report.end()
+
+
+def _check(args, folder: str, report: Report) -> None:
+    here = Git(os.getcwd())
+    git = Git(here.line("rev-parse", "--absolute-git-dir"))
+    git.objects = os.path.abspath(here.line("rev-parse", "--git-path", "objects"))
+    scan(git, git.commit(args.base), git.commit(args.head), report)  # first: a conflict must not keep a secret unnamed
+    change = Change(git, args.base, args.head)
+    report.say(f"judged by the rules of {args.base}, {change.base[:12]}")
+    for line in change.wrong:
+        report.fail(line)
+    if change.wrong:
+        return
+    # refs/heads/hopper/001-02, here or on a remote; HEAD or nothing for a commit
+    ref = re.fullmatch(r"refs/(?:heads|remotes/[^/]+)/(.+)", git.line("rev-parse", "--symbolic-full-name", args.head))
+    settle(change, args.title, args.branch or (ref and ref[1]), report)
+    if args.head == "HEAD" and not args.branch and (files := here("status", "--porcelain").splitlines()):
+        report.later(f"what is not committed: {', '.join(os.fsdecode(x[3:]) for x in files[:10])}{' …' * bool(files[10:])}")
+    if args.static:
+        report.later("the checks and the acceptance tests: the tests were not run")
+    elif change.kinds["code"] or change.kinds["test"] or change.runs:
+        proof = Proof(change, folder, report)
+        sys.meta_path.clear()  # all is loaded: from here on, a file that the project's code wrote can't become part of servo
+        proof.run()
+    else:
+        report.say(f"only docs{' and owner files' * bool(change.kinds['owner'])} changed: the checks were not run")
+
+=== check/servo_check/leaks.py
+"""Secrets that a pull request adds, in any of its commits: in files and in messages. Read from objects, never shown."""
+from __future__ import annotations
+
+import math
+import os
+import re
+
+from .git import Git
+from .project import SECRET_ALLOW
+from .report import Report
+
+# Group 1 is the secret.
+KNOWN = {
+    "a private key": re.compile(r"-----BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----(?:(?!-----)[\s\S]){0,400}?"
+                                r"(?:(?<![A-Za-z0-9+/])|(?<=\\n))([A-Za-z0-9+/]{40,})"),
+    "an AWS access key id": re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9])"),
+    "a GitHub token": re.compile(r"(?<![A-Za-z0-9])(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,})"),
+}
+# A name, then `=`, `:`, `:=` or `=>`, maybe after a type, then the value: in quotes, or bare and not a call or an index
+NAMED = re.compile(r"""(?i:api[_-]?key|token|secret|passw(?:or)?d)[\w-]*["'`]?\]?(?:[ \t]*:[ \t]*[A-Za-z_][\w\[\]]*(?=[ \t]*=))?"""
+                   r"""[ \t]*(?::=|=>|=|:)[ \t]*[rbuf]?(?:(["'`])((?:(?!\1)\S){16,})\1|([^\s"'`,;()\[\]{}<>]{16,})(?![(\[{]))""")
+
+
+def _random(value: str) -> bool:
+    """Not words, a name in code or a number: letters come in short runs, between digits and changes of case."""
+    words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+", value)
+    mixed = re.search(r"\d", value) or (re.search(r"[a-z]", value) and re.search(r"[A-Z]", value))
+    entropy = -sum(n / len(value) * math.log2(n / len(value)) for n in map(value.count, set(value)))
+    return bool(words and mixed) and sum(map(len, words)) / len(words) < 2.5 and entropy >= 3
+
+
+def find(text: str):
+    """(what, where it starts, the secret)"""
+    for what, pattern in KNOWN.items():
+        for m in pattern.finditer(text):
+            yield what, m.start(), m[1]
+    for m in NAMED.finditer(text):
+        if _random(value := m[2] or m[3]):
+            yield "a long random value for a name like a password", m.start(), value
+
+
+def scan(git: Git, base: str, head: str, report: Report) -> None:
+    """Refuse each secret that a commit of `head`, and not of `base`, adds. Main's list says which files only seem to."""
+    if git.line("rev-parse", "--is-shallow-repository") == "true":
+        report.dunno("whether a commit adds a secret: the history is shallow, so not all commits are here")
+    listed = git.texts(git.files(base), [SECRET_ALLOW]).get(SECRET_ALLOW, "")
+    allowed = {path.strip() for path, _, reason in (x.partition("|") for x in listed.split("\n")) if reason.strip()}
+    empty, found = git.line("hash-object", "-t", "tree", "--stdin"), {}
+    for row in git.line("rev-list", "--reverse", "--topo-order", "--parents", f"{base}..{head}").splitlines():
+        commit, *parents = row.split()
+        message = git("cat-file", "commit", commit).partition(b"\n\n")[2].decode("utf-8", "replace")
+        texts = [("message", message, [])]
+        # for each parent: path -> (old mode, new mode, old object, new object)
+        diffs = []
+        for parent in parents or [empty]:
+            raw = git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", parent, commit).split(b"\0")[:-1]
+            diffs.append({os.fsdecode(path): about.decode().lstrip(":").split() for about, path in zip(raw[::2], raw[1::2])})
+        # a merge adds only what differs from every parent. A file that only moved adds nothing
+        moved = {d[2] for diff in diffs for d in diff.values() if d[1] == "000000"}
+        changed = [p for p in diffs[0] if all(p in d for d in diffs) and p not in allowed and diffs[0][p][3] not in moved]
+        # a submodule is a commit of another project, and no object here
+        blobs = {sha: ("100644", sha) for d in diffs for p in changed for mode, sha in zip(d[p][:2], d[p][2:4])
+                 if mode not in ("000000", "160000")}
+        # without the zero bytes, UTF-16 reads too
+        content = {sha: text.replace("\0", "") for sha, text in git.texts(blobs, blobs).items()}
+        texts += [(p, content.get(diffs[0][p][3], ""), [content.get(d[p][2], "") for d in diffs]) for p in changed]
+        for path, text, before in texts:
+            for what, start, value in find(text):
+                if not any(value in old for old in before):
+                    report.secrets.add(value)
+                    found[f"commit {commit[:12]}, {path}:{text.count(chr(10), 0, start) + 1}: {what}"] = None
+    for line in list(found)[:30]:
+        report.fail(f"adds a secret: {line}")
+    if found:
+        report.say(f"{len(found)} places with a secret. A later commit that removes one is not enough: rewrite the commits, and "
+                   f"replace a real secret. What only looks like one is listed in {SECRET_ALLOW} on main, as `path | reason`")
+
+=== check/servo_check/project.py
+"""The project's own files: servo.json, slices and decisions."""
+from __future__ import annotations
+
+import json
+import re
+
+CONFIG = "servo.json"
+SLICE = re.compile(r"((?:.*/)?)(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md", re.S)
+DECISION = re.compile(r"(?:.*/)?decisions/(?!(?:README|index)\.md$).*\.md", re.S | re.I)
+SECRET_ALLOW = ".jig/secret-allow"
+ALWAYS_OWNED = [CONFIG, SECRET_ALLOW, ".github/workflows/**"]
+
+
+def _texts(value) -> bool:
+    """Names, or patterns from the top of the repo. `./a` would match nothing, and nobody would notice."""
+    return isinstance(value, list) and all(isinstance(x, str) and x and x[0] != "/" and x[:2] != "./" for x in value)
+
+
+NEEDED = ("checks", "run_tests", "owner_files", "docs", "tests")
+RULES = {
+    "checks": (lambda v: isinstance(v, dict) and v and all(isinstance(c, str) and c.strip() for c in v.values()),
+               "at least one name with a command"),
+    "run_tests": (lambda v: isinstance(v, str) and "{report}" in v and "{files}" in v, "a command with {report} and {files}"),
+    "owner_files": (lambda v: _texts(v) and v, "a list of paths, not empty"),
+    "docs": (_texts, "a list of paths"),
+    "tests": (_texts, "a list of paths"),
+    "setup": (lambda v: isinstance(v, str) and v.strip(), "a command"),
+    "owners": (_texts, "a list of logins"),
+    "workers": (_texts, "a list of branch names"),
+    "timeout_minutes": (lambda v: type(v) in (int, float) and 0 < v <= 1440, "a number of minutes above 0"),
+    "review": (lambda v: isinstance(v, dict), "an object"),
+}
+
+
+def config(text: str | None) -> tuple[dict, list[str]]:
+    """The settings, and what is wrong with them."""
+    if text is None:
+        return {}, [f"not set up: there is no {CONFIG}"]
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        return {}, [f"{CONFIG} is not valid JSON: {e}"]
+    if not isinstance(found, dict):
+        return {}, [f"{CONFIG} is not valid: it has to be an object"]
+    wrong = [f"`{k}` has to be {what}" for k, (good, what) in RULES.items() if (k in found or k in NEEDED) and not good(found.get(k))]
+    return found, [f"{CONFIG} is not valid: {x}" for x in wrong + [f"`{k}` is not a setting" for k in found if k not in RULES]]
+
+
+def matcher(patterns: list[str], owner: bool = False):
+    """`*` stays in one folder, `**` doesn't. For owner files letter case doesn't matter, as on many disks, and a name also
+    stands for all below it: a link or a folder can't take its place."""
+    wild = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+
+    def translate(pattern: str) -> str:
+        pattern += "**" if pattern.endswith("/") else ""
+        pattern = pattern[:-3] if owner and pattern.endswith("/**") else pattern
+        return "".join(wild.get(x, re.escape(x)) for x in re.split(r"(\*\*/|\*\*|\*|\?)", pattern)) + ("(?:/.*)?" if owner else "")
+    regex = re.compile("|".join(map(translate, patterns)) or "(?!)", re.S | (re.I if owner else 0))
+    return lambda path: regex.fullmatch(path) is not None
+
+
+def frontmatter(text: str) -> dict[str, str]:
+    """As jig reads it. A key given twice has both values, so that neither hides the other."""
+    first, *rest = (x.strip() for x in text.split("\n"))
+    found: dict[str, str] = {}
+    for key, colon, value in (x.partition(":") for x in (rest[:rest.index("---")] if first == "---" and "---" in rest else ())):
+        if colon:
+            found[key.strip()] = f"{found.get(key.strip(), '')} {value.strip()}".strip()
+    return found
+
+
+class Slice:
+    def __init__(self, path: str, text: str):
+        folder, spec, part = SLICE.fullmatch(path).groups()
+        self.text, self.id, self.key = text, f"{spec}-{part}", (folder, spec, part)
+        front = frontmatter(text)
+        self.status = front.get("status", "").lower()
+        self.done = "done" in self.status.split()
+        named = front.get("tests", "[]")
+        named = named[1:-1].strip() or None if named[:1] == "[" and named[-1:] == "]" else named
+        self.tests = [] if named is None else list(dict.fromkeys(x.strip().strip("'\"") for x in named.split(",")))
+
+    def fixed_part(self) -> list[str]:
+        """What a builder may not change: all but the status and `## Notes`. Empty lines don't count."""
+        kept, notes, fences = [], False, 0
+        for line in filter(str.strip, self.text.split("\n")):
+            fences += line.strip() == "---"
+            if re.match(r"#{1,2}\s", line):
+                notes = line.strip().lower() == "## notes"
+            if not notes and not (fences == 1 and re.match(r"status\s*:", line)):
+                kept.append(line)
+        return kept
+
+
+def number(path: str) -> str:
+    """docs/decisions/adr-0063-new.md -> 0063"""
+    found = re.match(r"(?:adr-)?(\d+)", path.rsplit("/", 1)[-1], re.I)
+    return found.group(1) if found else path
+
+=== check/servo_check/report.py
+"""What servo found, for people and as data."""
+from __future__ import annotations
+
+import json
+import sys
+
+
+def plain(text: str) -> str:
+    """One line with nothing in it that a terminal or GitHub's runner would obey."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+class Report:
+    def __init__(self, as_json: bool, static: bool):
+        self.as_json, self.static = as_json, static
+        self.found: dict[str, list[str]] = {"FAILED": [], "NOT KNOWN": []}
+        self.unseen: list[str] = []
+        self.claims: dict = {"slices": [], "fix": None}
+        self.stopped = None
+        self.secrets: set[str] = set()  # what was found, to keep it out of all that is printed
+
+    def say(self, text: str, mark: str = "", detail: str = "") -> None:
+        lines = [f"{mark:<10}{plain(self.hide(text))}", *(f"  | {plain(x)}" for x in self.hide(detail).splitlines())]
+        print(*lines, sep="\n", file=sys.stderr if self.as_json else sys.stdout, flush=True)
+        if mark in self.found:
+            self.found[mark] += lines
+
+    def hide(self, text: str) -> str:
+        from .leaks import find  # leaks reports here
+        for value in sorted(self.secrets | {value for *_, value in find(text)}, key=len, reverse=True):
+            text = text.replace(value, "[hidden]")
+        return text
+
+    def fail(self, text: str, detail: str = "") -> None:
+        self.say(text, "FAILED", detail)
+
+    def dunno(self, text: str, detail: str = "") -> None:
+        self.say(text, "NOT KNOWN", detail)
+
+    def later(self, text: str) -> None:
+        self.unseen.append(plain(self.hide(text)))
+
+    def end(self) -> int:
+        """Print the verdict. The exit code is 0 for a pass, 1 failed, 2 not known, 3 nothing refused but no test run."""
+        verdict = "fail" if self.found["FAILED"] else "unknown" if self.found["NOT KNOWN"] else "pass"
+        for text in self.unseen:
+            self.say(f"not checked here: {text}")
+        code, last = {"fail": (1, "failed"), "unknown": (2, "not known, which is not a pass")}.get(verdict) or (
+            (3, "nothing refused, but the tests were not run: this is not a pass") if self.static else (0, "passed"))
+        self.say(f"servo: {last}")
+        if self.as_json:
+            print(json.dumps({"verdict": verdict, "static": self.static, "claims": self.claims, "stopped": self.stopped,
+                              "reasons": sum(self.found.values(), []), "not_checked": self.unseen}))
+        return code
+
+=== check/servo_check/run.py
+"""Running what main asks for, reading what its tests report, and saying what came of it."""
+from __future__ import annotations
+
+import os
+import shlex
+import signal
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import NamedTuple
+from xml.etree import ElementTree
+
+from .git import REGULAR, lay_out, over
+from .report import Report
+from .settle import Change
+
+PASSED_ON = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME", "SHELL", "CI", "VIRTUAL_ENV",
+             "LD_LIBRARY_PATH", "JAVA_HOME", "GOROOT", "PYENV_ROOT", "RUSTUP_HOME", "DEVELOPER_DIR")
+
+
+class Ran(NamedTuple):
+    """A test file that was run. `state` is as in a Report. `cases` has the results by test."""
+    state: str
+    why: str
+    output: str
+    cases: dict[str, set] = {}
+
+
+class Copy:
+    """One copy of the project, in which its commands run. `keep` has main's owner files."""
+
+    def __init__(self, folder: str, keep: dict[Path, bytes], minutes: float, quiet: bool):
+        self.folder, self.keep, self.minutes, self.quiet = folder, keep, minutes, quiet
+        self.env = {k: os.environ[k] for k in PASSED_ON if k in os.environ}
+        self.env.update(HOME=tempfile.mkdtemp(prefix="home-", dir=os.path.dirname(folder)), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="false", GIT_SSH_COMMAND="false")
+
+    def run(self, command: str) -> tuple[int, str, str]:
+        """The exit code, why that is no answer or "", and the end of the output."""
+        for path, content in self.keep.items():  # whatever an earlier command did to them
+            if not path.is_file() or path.read_bytes() != content:
+                path.write_bytes(content)
+        with tempfile.TemporaryFile() as out:  # not a pipe: a process left behind would keep it open
+            child = subprocess.Popen(["/bin/sh", "-c", command], cwd=self.folder, env=self.env, stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            problem = ""
+            try:
+                code = child.wait(self.minutes * 60)
+            except subprocess.TimeoutExpired:
+                code, problem = 0, f"stopped after {self.minutes:g} minutes"
+            finally:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):  # nothing is left of the group
+                    pass
+                child.wait()
+            out.seek(max(0, out.seek(0, os.SEEK_END) - 6000))
+            tail = "\n".join(out.read().decode("utf-8", "replace").splitlines()[-40:])
+        if self.quiet:  # it may show a secret in part, or encoded, which nothing would recognise
+            tail = "the output is not shown, as the pull request adds a secret"
+        if code in (126, 127):
+            problem = "command not found, or not one that can run"
+        elif code < 0 or 128 < code <= 192:  # a shell reports a signal as 128 and its number
+            problem = f"killed by signal {-code if code < 0 else code - 128}"
+        return code, problem, tail
+
+    def test(self, run_tests: str, name: str) -> Ran:
+        """Run one test file. On its own, so that every test in the report is one of this file, whatever the runner calls it."""
+        path = os.path.join(tempfile.mkdtemp(prefix="report-", dir=os.path.dirname(self.folder)), "report.xml")
+        file = shlex.quote(f"./{name}" if name.startswith("-") else name)
+        code, problem, output = self.run(run_tests.replace("{report}", shlex.quote(path)).replace("{files}", file))
+        if problem:
+            return Ran("NOT KNOWN", problem, output)
+        try:
+            cases = {k.replace(self.folder, ""): v for k, v in results(_read(path)).items()}
+        except OSError:
+            return Ran("NOT KNOWN", f"no report was written (exit {code})", output)
+        except (ElementTree.ParseError, ValueError, LookupError) as e:
+            return Ran("NOT KNOWN", f"the report is not readable: {e}", output)
+        bad, good, skipped = ([k for k, v in cases.items() if v & x] for x in ({"failure", "error"}, {"passed"}, {"skipped"}))
+        if bad:
+            return Ran("FAILED", f"{len(bad)} of {len(cases)} tests failed: {', '.join(bad[:5])}", output, cases)
+        if not good:
+            return Ran("NOT KNOWN", f"no test passed, {len(skipped)} skipped", output, cases)
+        if code:
+            return Ran("NOT KNOWN", f"its tests passed, but the command ended with exit {code}", output, cases)
+        return Ran("ok", f"{len(good)} passed" + (f", {len(skipped)} skipped" if skipped else ""), "", cases)
+
+
+def _read(path: str) -> bytes:
+    with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        about = os.fstat(f.fileno())
+        if not stat.S_ISREG(about.st_mode) or about.st_size > 50_000_000:
+            raise OSError("not a file of a sane size")
+        return f.read()
+
+
+class _Tree(ElementTree.TreeBuilder):
+    def doctype(self, *_) -> None:
+        raise ValueError("it has a DOCTYPE, which can hide things")
+
+
+def results(content: bytes) -> dict[str, set]:
+    """Test name -> its results in a JUnit report: passed, failure, error, skipped. Raises for what is not one."""
+    root, cases = ElementTree.fromstring(content, ElementTree.XMLParser(target=_Tree())), {}
+    if root.tag not in ("testsuites", "testsuite"):
+        raise ValueError(f"it starts with <{root.tag[:40]}>")
+    for parent in root.iter():
+        found = {x.tag for x in parent} & {"failure", "error", "skipped"}
+        if parent.tag == "testcase":
+            idle = parent.get("status", "").lower() in ("notrun", "disabled", "skipped", "ignored", "pending")
+            name = f"{parent.get('classname', '')} {parent.get('name', '')}".strip()
+            cases.setdefault(name, set()).update(found or {"skipped" if idle else "passed"})
+        elif found:
+            cases["(outside a test)"] = found
+    return cases
+
+
+class Proof:
+    """Lays out the copies when it is made, so that no git runs after the project's first command."""
+
+    def __init__(self, change: Change, folder: str, report: Report):
+        self.change, self.report, self.run_tests = change, report, change.settings["run_tests"]
+        self.built = bool(change.kinds["code"] or change.kinds["test"])
+        owned = {p: v for p, v in change.main.items() if change.is_owned(p)}
+        theirs = {p: v for p, v in change.after.items() if not change.is_owned(p)}
+        self.new = self._copy(f"{folder}/new", over(owned, theirs), owned)
+        if self.built and (change.claimed or change.fix_tests):  # main's code, with the pull request's tests
+            tests = {p: v for p, v in theirs.items() if change.is_test(p)}
+            code = {p: v for p, v in change.main.items() if not change.is_test(p)}
+            self.old = self._copy(f"{folder}/old", over(owned, over(tests, code)), owned)
+        else:
+            self.old = None
+
+    def _copy(self, folder: str, files: dict, owned: dict) -> Copy:
+        lay_out(self.change.git, files, self.change.head, folder)
+        keep = {Path(folder, p): Path(folder, p).read_bytes() for p, (mode, _) in owned.items() if mode in REGULAR}
+        return Copy(folder, keep, self.change.settings.get("timeout_minutes", 10), bool(self.report.secrets))
+
+    def run(self) -> None:
+        if not self._set_up(self.new, "setup"):
+            return
+        # The tests before the checks, and main's code last: what runs first can't be spoiled by what runs later.
+        ran = {t: self.new.test(self.run_tests, t) for t in sorted(self.change.runs)}
+        for t, r in ran.items():
+            self.report.say(f"{t} (slice {', '.join(self.change.runs[t])}): {r.why}", r.state, r.output)
+        fixed = {t: self.new.test(self.run_tests, t) for t in self.change.fix_tests}
+        for name, command in self.change.settings["checks"].items() if self.built else ():
+            code, problem, output = self.new.run(command)
+            self.report.say(f"check {name}{': ' * bool(problem or code)}{problem or (f'exit {code}' if code else '')}",
+                            "NOT KNOWN" if problem else "FAILED" if code else "ok", output if problem or code else "")
+        if self.old and not self._set_up(self.old, "setup on main's code"):
+            return
+        for sid, tests in self.change.claimed:
+            if tests and all(ran[t].state == "ok" for t in tests) and (
+                    not self.old or all(self.old.test(self.run_tests, t).state == "ok" for t in tests)):
+                self.report.say(f"slice {sid}: its tests pass on main's code too, nothing was left to build")
+        if fixed:
+            self._bug_fix(fixed)
+
+    def _set_up(self, copy: Copy, name: str) -> bool:
+        code, problem, output = copy.run(self.change.settings.get("setup", ":"))
+        if problem or code:
+            self.report.dunno(f"{name}: {problem or f'exit {code}'}. What needs it was not run", output)
+        return not (problem or code)
+
+    def _bug_fix(self, fixed: dict[str, Ran]) -> None:
+        reasons = []
+        for name, new in fixed.items():
+            passed = [case for case, found in new.cases.items() if found == {"passed"}]
+            if not passed:
+                reasons.append(f"{name}: no test passes with the fix ({new.why})")
+                continue
+            was = self.old.test(self.run_tests, name)
+            if proof := [case for case in passed if was.cases.get(case) == {"failure"}]:
+                self.report.say(f"{name}: {proof[0]} fails on main's code and passes with the fix", "ok")
+                return
+            found = set().union(*was.cases.values())
+            reasons.append(f"{name}: " + (
+                "an error on main's code, such as an import that fails, is not a failed test" if "error" in found else
+                "what fails on main's code doesn't pass with the fix" if "failure" in found else
+                "passes on main's code already" if was.state == "ok" else f"nothing failed on main's code: {was.why}"))
+        self.report.fail("the bug fix is not proven: no test fails on main's code and passes with the fix", "\n".join(reasons))
+
+=== check/tests/test_secrets.py
+"""A pull request that adds a secret is refused. The secrets here are made up, and put together so that this file has none."""
+
+import subprocess
+
+import pytest
+
+ALLOW = ".jig/secret-allow"
+RANDOM = "q7Rm2" + "Xk9Lp4Tz8Wb3Nc6Vd1"
+AWS = "AK" + "IA" + "Q7RM2XK9LP4TZ8WB"
+GHP = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+PAT = "github" + "_pat_" + "11ABCDEFG0a1B2c3D4e5F6_" + "a1B2c3D4e5" * 6
+BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+BEGIN = "-----BEGIN " + "PRIVATE KEY-----"
+KEY = f"{BEGIN}\n{BODY}\n-----END " + "PRIVATE KEY-----\n"
+
+SECRETS = {
+    "pem": (KEY, BODY),
+    "rsa": (KEY.replace("PRIVATE", "RSA PRIVATE"), BODY),
+    "openssh": (KEY.replace("PRIVATE", "OPENSSH PRIVATE"), BODY),
+    "encrypted": (KEY.replace("-----\n", "-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C\n\n", 1), BODY),
+    "in json": (f'{{"private_key": "{BEGIN}\\n{BODY}\\n"}}\n', BODY),
+    "aws": (f"id = {AWS}\n", AWS),
+    "ghp": (f"use {GHP} here\n", GHP),
+    "pat": (f"{PAT}\n", PAT),
+    **{name: (line.format(RANDOM) + "\n", RANDOM) for name, line in {
+        "python": 'api_key = "{}"', "typed": "password: str = '{}'", "json": '{{"client_secret": "{}"}}',
+        "yaml": "  token: {}", "env": "DB_PASSWORD={}", "go": 'apiKey := "{}"', "index": 'os.environ["SECRET"] = "{}"',
+        "ruby": ':api-key => "{}"', "flag": "run --password={} now"}.items()},
+}
+
+HARMLESS = [
+    'password = "correct-horse-battery-staple"', "token = request.headers.get_authorization_v2", "token = getTokenFromRequest(x)",
+    'secret_name = "production-database-password-2024"', "api_key: ${{ secrets.API_KEY }}", 'password = os.environ["DB_PASSWORD"]',
+    "max_tokens = 4096", 'token = "short1A2b"', 'api_key = "<your-api-key-goes-here>"', 'token_url = "https://example.com/oauth2/token"',
+    "secret = xxxxxxxxxxxxxxxxxxxxxxxx", f"commit = {RANDOM}", "AKIA is how they start, and ghp_ too", BEGIN,
+    f'if line == "{BEGIN}":',
+]
+
+
+def refused(r, place, secret):
+    assert r.code == 1, r.text
+    assert r.has("FAILED", "secret", place), r.text
+    assert secret not in r.text, r.text
+
+
+@pytest.mark.parametrize("kind", SECRETS)
+def test_each_kind_is_named_and_not_shown(project, kind):
+    text, secret = SECRETS[kind]
+    project.work({"conf/x.txt": "one\n" + text})
+    sha = project.git("rev-parse", "--short=12", "HEAD")
+    r = project.check("--static")
+    refused(r, f"commit {sha}, conf/x.txt:2", secret)
+
+
+def test_what_only_looks_a_little_like_one_passes(project):
+    project.work({"docs/a.md": "\n".join(HARMLESS) + "\n"})
+    r = project.check()
+    assert r.code == 0, r.text
+
+
+def test_docs_only_is_refused_too_and_json_hides_it(project):
+    project.work({"docs/a.md": f"{GHP}\n"})
+    refused(project.check(), "docs/a.md:1", GHP)
+    r = project.check("--json")
+    assert GHP not in r.text and '"fail"' in r.out
+
+
+def test_a_later_commit_does_not_take_it_back(project):
+    project.work({"notes.txt": f"{AWS}\n"})
+    sha = project.git("rev-parse", "--short=12", "HEAD")
+    project.commit({"notes.txt": None})
+    refused(project.check(), f"commit {sha}, notes.txt:1", AWS)
+
+
+def test_a_commit_message(project):
+    project.work({"docs/a.md": "a\n"})
+    project.commit({}, f"chore: x\n\nthe token is {GHP}")
+    sha = project.git("rev-parse", "--short=12", "HEAD")
+    refused(project.check(), f"commit {sha}, message:3", GHP)
+
+
+def test_a_secret_in_a_file_name_is_hidden(project):
+    project.work({f"docs/{GHP}.md": f"{GHP}\n"})
+    refused(project.check(), "docs/[hidden].md:1", GHP)
+
+
+def test_utf_16_and_a_link(project):
+    project.work({"a.txt": f"{GHP}\n".encode("utf-16")})
+    refused(project.check(), "a.txt:1", GHP)
+    project.git("switch", "-q", "-C", "link", "main")
+    (project.repo / "l").symlink_to(GHP)
+    project.commit({})
+    refused(project.check(), "l:1", GHP)
+
+
+def test_the_output_of_the_projects_commands_is_not_shown(project):
+    half = f"print({RANDOM[:12]!r})\nraise SystemExit(1)\n"
+    project.settings(checks={"lint": "python3 half.py"})
+    project.work({"half.py": half, "a.py": f'token = "{RANDOM}"\n'})
+    r = project.check()
+    refused(r, "a.py:1", RANDOM[:12])
+    assert r.has("output is not shown")
+
+
+def test_what_main_has_already_is_not_added(project):
+    project.main({"old.env": f"TOKEN={RANDOM}\n", "other.env": f"TOKEN={RANDOM}\n"})
+    project.work({"old.env": f"# a note\nTOKEN={RANDOM}\n", "other.env": None, "moved.env": f"TOKEN={RANDOM}\n"})
+    r = project.check("--static")
+    assert r.code == 3, r.text
+
+
+def test_a_merge_of_main_adds_nothing_but_what_the_merge_itself_adds(project):
+    project.work({"docs/a.md": "a\n"})
+    project.main({"old.env": f"TOKEN={RANDOM}\n"})
+    project.git("switch", "-q", "work")
+    project.git("merge", "-q", "--no-edit", "main")
+    assert project.check().code == 0
+    (project.repo / "docs/b.md").write_text(f"{AWS}\n")
+    project.git("add", "docs/b.md")
+    project.git("commit", "-q", "--amend", "--no-edit")
+    sha = project.git("rev-parse", "--short=12", "HEAD")
+    refused(project.check(), f"commit {sha}, docs/b.md:1", AWS)
+
+
+def test_it_is_named_also_when_main_and_the_branch_conflict(project):
+    project.work({"app.py": f"x = '{GHP}'\n"})
+    project.main({"app.py": "y = 1\n"})
+    project.git("switch", "-q", "work")
+    refused(project.check(), "app.py:1", GHP)
+
+
+def test_a_shallow_history_is_not_known(project):
+    project.work({"docs/a.md": "a\n"})
+    project.commit({"docs/b.md": "b\n"})
+    project.git("push", "-q", "origin", "work")
+    clone = project.root / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth=1", "--no-single-branch", project.remote.as_uri(), str(clone)],
+                   check=True, env=project.env)
+    r = project.check("--head", "origin/work", cwd=clone)
+    assert r.code != 0 and r.has("shallow"), r.text
+
+
+def test_mains_list_allows_a_file_with_a_reason(project):
+    project.main({ALLOW: "fixtures/a.env | made up for the tests\nfixtures/b.env |\nfixtures/c.env\n"})
+    project.work({"fixtures/a.env": f"TOKEN={RANDOM}\n"})
+    r = project.check("--static")
+    assert r.code == 3, r.text
+    for name in ("fixtures/b.env", "fixtures/c.env", "fixtures/d.env"):
+        project.work({name: f"TOKEN={RANDOM}\n"})
+        refused(project.check(), f"{name}:1", RANDOM)
+
+
+def test_the_list_of_the_pull_request_does_not_count(project):
+    project.work({ALLOW: "a.env | mine\n", "a.env": f"TOKEN={RANDOM}\n"})
+    r = project.check()
+    refused(r, "a.env:1", RANDOM)
+    assert r.has("owner files")
+
+
+def test_only_a_plan_may_change_the_list(project):
+    project.work({ALLOW: "a.env | made up\n"})
+    r = project.check()
+    assert r.code == 0 and r.has("owner's approval"), r.text
+    project.work({ALLOW: "a.env | made up\n", "app.py": "x = 1\n"})
+    r = project.check()
+    assert r.code == 1 and r.has("owner files") and r.has(ALLOW), r.text
+    project.work({ALLOW: "a.env | made up\n"}, branch="hopper/001-01")
+    r = project.check()
+    assert r.code == 1 and r.has("owner files"), r.text
+
+
+def test_a_submodule(project):
+    project.work({"docs/a.md": "a\n"})
+    sha = project.git("rev-parse", "HEAD")
+    project.git("update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+    project.git("commit", "-q", "-m", "x")
+    assert project.check("--static").code == 3
+    project.git("rm", "-q", "--cached", "sub")
+    (project.repo / "sub").write_text(f"{GHP}\n")
+    project.git("add", "sub")
+    project.git("commit", "-q", "-m", "y")
+    refused(project.check(), "sub:1", GHP)
+
+=== docs/architecture.md
+# Architecture: servo
+
+servo is one of four small tools that share files, git and GitHub, never code. [jig's architecture page](https://github.com/ramboz/jig/blob/v3-lean/docs/architecture.md)
+has the picture of all four. This page describes the design. What is built so far is in
+[status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md). The exact rules are in [spec 055](specs/055-one-check/spec.md).
+
+## Three parts
+
+| Part | Where it runs | AI | Result |
+|---|---|---|---|
+| The check, `servo check` | GitHub Actions, on each pull request. By hand in a checkout too | no | the required check `servo` |
+| The review, `servo review <pull request>` | the owner's computer, started by hopper or by hand | yes, with the owner's Claude login | the required status `servo-review` |
+| The judge, optional | where a project calls it in its `checks` | yes | passed, failed or no verdict |
+
+## How the check comes to a verdict
+
+1. **Read main.** `servo.json`, the slices with their tests, the decisions and the owner's files come from the branch that the pull request goes to.
+2. **Compare.** The pull request is data at this point. servo sees which files change and what the change claims, and refuses what it can without running anything:
+   a secret that one of its commits adds,
+   an owner file changed together with code, a loosened criterion or an earlier decision that was edited.
+3. **Run.** The project's checks and the acceptance tests run in a copy, with main's version of the owner's files and without a token or a key.
+4. **Report.** The verdict is the exit code of servo itself. Nothing that the tests write can change it.
+
+What it can't find out is "not known". That fails the check, and the reason is shown apart from what did fail.
+
+### What a pull request can be
+
+| It | servo wants |
+|---|---|
+| changes only documents and claims nothing | nothing; it passes |
+| is a plan: owner files and documents, nothing else | the owner's merge. servo lists the tests and checks that it changes |
+| sets a slice from `ready` to `done` | the slice's tests, from main, pass |
+| has a title that starts with `fix`, and changes code | a test that fails on main's code and passes with the fix |
+| changes code and claims nothing | the checks and the tests of finished slices pass. On a worker's branch this is refused |
+| comes from a worker's branch, changes no code and adds a proposed decision | nothing; the worker stopped, and the owner decides |
+
+## The review
+
+It starts when the check has passed, and only for a slice or a fix. The reviewer gets the change, the slice or the bug, and the decisions in force. It can read that
+copy of the project and nothing else, and runs no code. Its verdict counts for one commit. After a second failure the pull request is labelled `stuck`. An owner can
+accept it with a comment, `servo: accept <reason>`. That stands in for the review, never for a test.
+
+For pull requests that claim nothing, the check itself sets `servo-review`, so that the rule on GitHub is met.
+
+## Who is trusted
+
+| | |
+|---|---|
+| Main | trusted: rules, tests, slices and decisions are read from there |
+| The pull request | not trusted: it is compared, and its code runs without tokens |
+| The workflow file | comes from the pull request, so servo can't defend it. The branch rules and the owner's review of `.github/` have to |
+| Who sets `servo-review` | anyone with write access can. So a worker must not have a login, which hopper sees to |
+
+servo stops shortcuts and mistakes. Code that is written to deceive runs in the same job as the tests, so a person or a rule of the project still decides to merge.
+
+## Code in this repo
+
+| Folder | What |
+|---|---|
+| `check/` | the lean servo: the program, its action for GitHub and its tests |
+| `skills/judge/`, `skills/_common/` | the judge. It still needs the old `oracle.sh` and stays when the rest goes |
+| `skills/init/`, `skills/quality-gate/`, `skills/ready/`, `skills/spec-oracle/`, `hooks/`, `templates/` | the old servo. It goes with slice 055-06, once the owner has tried the demo |
+| `hosts/` | packages of the old servo for Claude Code, Codex and Copilot CLI, generated by `scripts/build_host_packages.py` |
+| `scripts/`, `bench/` | tools and comparisons of the old servo |
+
+Python 3.9 or later with only the standard library, plus git. The review also needs `gh` and `claude`. Which earlier decisions still hold is in
+[decisions.md](lean/decisions.md).
+

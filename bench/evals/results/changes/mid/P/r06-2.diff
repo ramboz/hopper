@@ -1,0 +1,609 @@
+=== check/README.md
+# servo: one check on a pull request
+
+servo judges a pull request by the rules on main, never by those in the pull request. It runs your checks, the acceptance tests of every
+finished slice, and the proof that a slice or a bug fix is done. What it can't find out fails.
+
+## Set it up
+
+1. Put `servo.json` in the root of the project, on main. Without it on main, every pull request fails with "not set up".
+
+   ```json
+   {
+     "setup": "python3 -m pip install -q pytest ruff",
+     "checks": {"unit": "python3 -m pytest -q tests", "lint": "ruff check ."},
+     "run_tests": "python3 -m pytest -q --junitxml={report} {files}",
+     "owner_files": ["servo.json", "acceptance/**", ".github/**", "conftest.py", "pytest.ini", "pyproject.toml"],
+     "docs": ["docs/**"],
+     "tests": ["tests/**"],
+     "owners": ["your-login"],
+     "workers": ["hopper/**"],
+     "timeout_minutes": 10
+   }
+   ```
+
+2. Add `.github/workflows/servo.yml`, on main too:
+
+   ```yaml
+   name: servo
+   on:
+     pull_request:
+       types: [opened, synchronize, reopened, edited]
+   permissions:
+     contents: read
+   concurrency:
+     group: servo-${{ github.event.pull_request.number }}
+     cancel-in-progress: true
+   jobs:
+     servo:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/setup-python@v6
+           with:
+             python-version: "3.12"
+         - uses: ramboz/servo/check@v1-lean
+   ```
+
+   Keep `edited`: a title that becomes `fix: …` has to be judged again. The steps before servo's install languages. servo checks out the
+   project itself. Never use `pull_request_target`, and give this job no secret.
+3. Make the job `servo` a required check on main, let nobody bypass it, and require a pull request. Without that rule it is only advice.
+
+## What the settings mean
+
+| Key | Meaning |
+|---|---|
+| `setup` | Runs first, in each copy of the project. Optional |
+| `checks` | Run when code or tests change. Exit 0 is a pass |
+| `run_tests` | Runs one test file, `{files}`, and writes a JUnit report to `{report}`. servo calls it once per file |
+| `owner_files` | Only a plan may change these: a pull request with nothing but them and docs |
+| `docs` | Holds specs and decisions as well. servo looks for slices and decisions nowhere else |
+| `tests` | The project's own tests. A bug fix has to change one of them |
+| `workers` | Branches that have to claim a slice or a bug fix |
+| `timeout_minutes` | For each command. 10 if you leave it out |
+
+`owners` and `review` are for the review. In paths, `*` stays in one folder and `**` doesn't.
+
+**Put in `owner_files` all that can change how your test runner works.** For pytest that is also `setup.cfg`, `tox.ini`, `pytest.toml`,
+`sitecustomize.py`, `pytest.py` and `pytest/**`, even if you have none of them. `servo.json`, `.github/workflows/**` and `.jig/secret-allow` always count.
+
+Acceptance tests that a slice names in `tests:` are the owner's too, wherever they are.
+
+## Secrets
+
+A pull request that adds one of these fails, also when only docs change:
+
+- a private key, an AWS access key id, or a GitHub token (`ghp_…`, `github_pat_…`)
+- a long random value for a name with `api_key`, `token`, `secret` or `password` in it: 16 characters or more, with letters and digits
+
+servo looks at every commit and every commit message of the pull request, so taking the secret out in a later commit doesn't help.
+Make the secret useless and rewrite the branch. servo names the commit and `path:line`, and shows `[secret]` in place of the value.
+
+What only looks like a secret goes in `.jig/secret-allow`, one file per line. Only the list on main counts, so it takes a plan:
+
+```
+tests/fixtures/fake_key.pem | a key made for the tests, it opens nothing
+```
+
+The path is the whole path from the top of the project, without patterns. A line without a reason doesn't count, and `#` starts a
+comment line. The list can't excuse a commit message.
+
+The finding is by look: it misses a secret in another form or in a packed file, and can take a harmless value for one.
+
+## Before you push
+
+```
+/path/to/servo/check/servo check --base origin/main --title "fix: the total"
+```
+
+This judges your last commit, merged into `origin/main` as you last fetched it, and lists what it could not look at. It needs git 2.41 and
+Python 3.9. It runs your project's commands as you, just as when you run the tests by hand: they get an empty home folder and no
+tokens from the environment, but nothing walls them in.
+
+| Option | |
+|---|---|
+| `--head hopper/001-02` | Judge another branch or commit. It doesn't have to be checked out |
+| `--branch hopper/001-02` | The branch's name, when `--head` is a commit |
+| `--static` | Only what can be told without running anything of the project. Not a pass |
+| `--json` | The result as data on stdout: `verdict` (`pass`, `fail`, `unknown`), `static`, `claims`, `stopped`, `reasons`, `not_checked` |
+
+It exits with 0 for a pass, 1 for a failure, 2 when something is not known, and 3 when `--static` found nothing to refuse.
+
+## What it can't do
+
+- The workflow file comes from the pull request. servo refuses a change to it only while it still runs. The rest needs branch rules.
+- Code that is written to deceive runs in the same job as the tests. The check is against mistakes and shortcuts.
+- Someone who runs an old job again on GitHub gets the title of that time. Look at the title before you merge.
+- Submodules and files in Git LFS are not fetched for the tests.
+
+=== check/servo_check/cli.py
+"""The command line."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+from .git import Git, Unknown
+from .leaks import look
+from .report import Report
+from .run import Proof
+from .settle import Change, settle
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="servo")
+    check = parser.add_subparsers(dest="command", required=True).add_parser(
+        "check", help="judge a pull request by main's rules",
+        description="Exit 0: passed. 1: failed. 2: not known. 3: --static refused nothing.")
+    check.add_argument("--base", required=True, help="where the pull request goes, such as origin/main")
+    check.add_argument("--head", default="HEAD", help="the commit or branch to judge, checked out or not")
+    check.add_argument("--branch", help="the name of the pull request's branch, if --head isn't it")
+    check.add_argument("--title", help="the title of the pull request")
+    check.add_argument("--static", action="store_true", help="run nothing of the project: no test, no check")
+    check.add_argument("--json", action="store_true", help="the result as data on stdout, the lines on stderr")
+    args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    report = Report(args.json, args.static)
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="servo-"))
+    try:
+        _check(args, folder, report)
+    except Unknown as e:
+        report.dunno(str(e))
+    except Exception as e:  # whatever it is, it is not a pass
+        report.dunno(f"servo itself failed: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return report.end()
+
+
+def _check(args, folder: str, report: Report) -> None:
+    here = Git(os.getcwd())
+    git = Git(here.line("rev-parse", "--absolute-git-dir"))
+    git.objects = os.path.abspath(here.line("rev-parse", "--git-path", "objects"))
+    change = Change(git, args.base, args.head)
+    report.say(f"judged by the rules of {args.base}, {change.base[:12]}")
+    look(change, report)  # first: what it finds is hidden in all that follows
+    for line in change.wrong:
+        report.fail(line)
+    if change.wrong:
+        return
+    # refs/heads/hopper/001-02, here or on a remote; HEAD or nothing for a commit
+    ref = re.fullmatch(r"refs/(?:heads|remotes/[^/]+)/(.+)", git.line("rev-parse", "--symbolic-full-name", args.head))
+    settle(change, args.title, args.branch or (ref and ref[1]), report)
+    if args.head == "HEAD" and not args.branch and (files := here("status", "--porcelain").splitlines()):
+        report.later(f"what is not committed: {', '.join(os.fsdecode(x[3:]) for x in files[:10])}{' …' * bool(files[10:])}")
+    if args.static:
+        report.later("the checks and the acceptance tests: the tests were not run")
+    elif change.kinds["code"] or change.kinds["test"] or change.runs:
+        proof = Proof(change, folder, report)
+        sys.meta_path.clear()  # all is loaded: from here on, a file that the project's code wrote can't become part of servo
+        proof.run()
+    else:
+        report.say(f"only docs{' and owner files' * bool(change.kinds['owner'])} changed: the checks were not run")
+
+=== check/servo_check/leaks.py
+"""Secrets that a pull request adds, in any of its commits. They are told by their look, so no code of the project runs."""
+from __future__ import annotations
+
+import math
+import os
+import re
+from collections import Counter
+
+from .git import REGULAR, Unknown
+from .report import Report
+from .settle import Change
+
+ALLOW = ".jig/secret-allow"
+# What gives itself away by its form.
+FORMS = (
+    ("a private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----")),
+    ("an AWS access key id", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
+    ("a GitHub token", re.compile(r"ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}")),
+)
+# What only its name gives away: `api_key = "..."`, `"token": "..."`, `PASSWORD=...`, `secret: str = '...'`
+NAMED = re.compile(
+    r"(?:api[_-]?key|token|secret|passw(?:or)?d)[\w-]{0,60}"
+    r"""["']?\]?[ \t]*(?::[ \t]*[\w\[\]]{1,40}[ \t]*(?==))?(?::=|=>|==|=|:)[ \t]*"""
+    r"""(?:[rbu]?(["'`])([^"'`\s]{16,})\1|([A-Za-z0-9+/=_.~!@#%^&*-]{16,})(?![\w(\[{$]))""", re.I)
+WORDS = re.compile(r"[A-Za-z]+\d{0,2}(?:[._-]+[A-Za-z]+\d{0,2})*")  # settings.API_KEY_V2, my-secret-name
+
+
+def _random(value: str) -> bool:
+    """Letters and digits without much repetition, and not a name, an address or a place to fill in."""
+    if "://" in value or value.startswith(("$", "<")) or re.search(r"\$\{|\{\{|\{\w*\}", value) or WORDS.fullmatch(value):
+        return False
+    entropy = -sum(n / len(value) * math.log2(n / len(value)) for n in Counter(value).values())
+    return entropy >= 3 and bool(re.search(r"\d", value)) and bool(re.search(r"[A-Za-z]", value))
+
+
+def find(text: str) -> list[tuple[int, str, str]]:
+    """(line number, what it is, the secret itself)"""
+    found = []
+    for number, line in enumerate(text.split("\n"), 1):
+        here = [(what, m[0]) for what, form in FORMS for m in form.finditer(line)]
+        for m in NAMED.finditer(line):
+            value = m[2] or m[3]
+            if _random(value) and not any(known in value for _, known in here):
+                here.append(("a long random value for a name like a password's", value))
+        found += [(number, what, value) for what, value in here]
+    return found
+
+
+def allowed(text: str) -> set[str]:
+    """The files that main's list names with a reason."""
+    lines = (x.partition("|") for x in text.split("\n") if not x.lstrip().startswith("#"))
+    return {path.strip() for path, _, reason in lines if path.strip() and reason.strip()}
+
+
+def _objects(git, names) -> dict[str, bytes]:
+    names = list(dict.fromkeys(names))
+    out, found = git("cat-file", "--batch", given="".join(f"{n}\n" for n in names).encode()), {}
+    for name in names:
+        about, _, out = out.partition(b"\n")
+        size = int(about.split()[2])
+        found[name], out = out[:size], out[size + 1:]
+    return found
+
+
+def _decode(content: bytes) -> str:
+    return content.decode("utf-16" if content[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+
+
+def _changes(git, parent: str | None, commit: str) -> dict[str, tuple[str | None, str | None]]:
+    """Path -> (object before, object after). None where there is no file."""
+    trees = [parent, commit] if parent else ["--root", commit]
+    parts = git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", *trees).split(b"\0")[:-1]
+    found = {}
+    for about, path in zip(parts[::2], parts[1::2]):
+        old_mode, new_mode, old, new = about.decode()[1:].split()[:4]
+        found[os.fsdecode(path)] = tuple(sha if mode in (*REGULAR, "120000") else None
+                                         for mode, sha in ((old_mode, old), (new_mode, new)))
+    return found
+
+
+def _new_in(git, commit: str, parents: list[str], skip: set[str]):
+    """(path, line, what, secret) for what no parent had, in the same file or in one that the commit removes."""
+    changes = [_changes(git, p, commit) for p in parents or [None]]
+    paths = [p for p in changes[0] if p not in skip and all(p in c for c in changes) and changes[0][p][1]]
+    texts = _objects(git, [changes[0][p][1] for p in paths])
+    for path in paths:
+        found = find(_decode(texts[changes[0][path][1]]))
+        if not found:
+            continue
+        had: Counter = Counter()
+        for c in changes:
+            before = [old for p, (old, new) in c.items() if old and (p == path or not new and p not in skip)]
+            had |= Counter(value for data in _objects(git, before).values() for _, _, value in find(_decode(data)))
+        now = Counter(value for _, _, value in found)
+        for line, what, value in reversed(found):  # of copies, the later ones are taken to be the new ones
+            if now[value] > had[value]:
+                now[value] -= 1
+                yield path, line, what, value
+
+
+def look(change: Change, report: Report) -> None:
+    git = change.git
+    if git.line("rev-parse", "--is-shallow-repository") != "false":
+        raise Unknown("whether a commit adds a secret: this clone is shallow and may not have them all. Fetch the whole history")
+    skip = allowed(git.texts(change.main, [ALLOW]).get(ALLOW, ""))
+    commits = git.line("rev-list", "--reverse", "--topo-order", f"{change.base}..{change.head}").split()
+    found = []
+    for commit, content in _objects(git, commits).items():
+        header, _, message = content.partition(b"\n\n")
+        parents = [x.split()[1].decode() for x in header.split(b"\n") if x.startswith(b"parent ")]
+        for line, what, value in find(_decode(message)):
+            found.append(f"{commit[:12]} commit message:{line}: {what}")
+            report.hide(value)
+        for path, line, what, value in sorted(_new_in(git, commit, parents, skip)):
+            found.append(f"{commit[:12]} {path}:{line}: {what}")
+            report.hide(value)
+            if what == "a private key":  # its body too, should a command of the project print the file
+                body = _decode(_objects(git, [f"{commit}:{path}"])[f"{commit}:{path}"]).split("\n")[line:]
+                for x in body:
+                    if "-----END" in x:
+                        break
+                    report.hide(x.strip())
+    if found:
+        report.fail("adds a secret. It stays in the history when a later commit takes it out: make the secret useless, and "
+                    f"rewrite the branch. What only looks like one, the owner lists in {ALLOW} on main", "\n".join(found))
+
+=== check/servo_check/project.py
+"""The project's own files: servo.json, slices and decisions."""
+from __future__ import annotations
+
+import json
+import re
+
+CONFIG = "servo.json"
+SLICE = re.compile(r"((?:.*/)?)(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md", re.S)
+DECISION = re.compile(r"(?:.*/)?decisions/(?!(?:README|index)\.md$).*\.md", re.S | re.I)
+ALWAYS_OWNED = [CONFIG, ".github/workflows/**", ".jig/secret-allow"]
+
+
+def _texts(value) -> bool:
+    """Names, or patterns from the top of the repo. `./a` would match nothing, and nobody would notice."""
+    return isinstance(value, list) and all(isinstance(x, str) and x and x[0] != "/" and x[:2] != "./" for x in value)
+
+
+NEEDED = ("checks", "run_tests", "owner_files", "docs", "tests")
+RULES = {
+    "checks": (lambda v: isinstance(v, dict) and v and all(isinstance(c, str) and c.strip() for c in v.values()),
+               "at least one name with a command"),
+    "run_tests": (lambda v: isinstance(v, str) and "{report}" in v and "{files}" in v, "a command with {report} and {files}"),
+    "owner_files": (lambda v: _texts(v) and v, "a list of paths, not empty"),
+    "docs": (_texts, "a list of paths"),
+    "tests": (_texts, "a list of paths"),
+    "setup": (lambda v: isinstance(v, str) and v.strip(), "a command"),
+    "owners": (_texts, "a list of logins"),
+    "workers": (_texts, "a list of branch names"),
+    "timeout_minutes": (lambda v: type(v) in (int, float) and 0 < v <= 1440, "a number of minutes above 0"),
+    "review": (lambda v: isinstance(v, dict), "an object"),
+}
+
+
+def config(text: str | None) -> tuple[dict, list[str]]:
+    """The settings, and what is wrong with them."""
+    if text is None:
+        return {}, [f"not set up: there is no {CONFIG}"]
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        return {}, [f"{CONFIG} is not valid JSON: {e}"]
+    if not isinstance(found, dict):
+        return {}, [f"{CONFIG} is not valid: it has to be an object"]
+    wrong = [f"`{k}` has to be {what}" for k, (good, what) in RULES.items() if (k in found or k in NEEDED) and not good(found.get(k))]
+    return found, [f"{CONFIG} is not valid: {x}" for x in wrong + [f"`{k}` is not a setting" for k in found if k not in RULES]]
+
+
+def matcher(patterns: list[str], owner: bool = False):
+    """`*` stays in one folder, `**` doesn't. For owner files letter case doesn't matter, as on many disks, and a name also
+    stands for all below it: a link or a folder can't take its place."""
+    wild = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+
+    def translate(pattern: str) -> str:
+        pattern += "**" if pattern.endswith("/") else ""
+        pattern = pattern[:-3] if owner and pattern.endswith("/**") else pattern
+        return "".join(wild.get(x, re.escape(x)) for x in re.split(r"(\*\*/|\*\*|\*|\?)", pattern)) + ("(?:/.*)?" if owner else "")
+    regex = re.compile("|".join(map(translate, patterns)) or "(?!)", re.S | (re.I if owner else 0))
+    return lambda path: regex.fullmatch(path) is not None
+
+
+def frontmatter(text: str) -> dict[str, str]:
+    """As jig reads it. A key given twice has both values, so that neither hides the other."""
+    first, *rest = (x.strip() for x in text.split("\n"))
+    found: dict[str, str] = {}
+    for key, colon, value in (x.partition(":") for x in (rest[:rest.index("---")] if first == "---" and "---" in rest else ())):
+        if colon:
+            found[key.strip()] = f"{found.get(key.strip(), '')} {value.strip()}".strip()
+    return found
+
+
+class Slice:
+    def __init__(self, path: str, text: str):
+        folder, spec, part = SLICE.fullmatch(path).groups()
+        self.text, self.id, self.key = text, f"{spec}-{part}", (folder, spec, part)
+        front = frontmatter(text)
+        self.status = front.get("status", "").lower()
+        self.done = "done" in self.status.split()
+        named = front.get("tests", "[]")
+        named = named[1:-1].strip() or None if named[:1] == "[" and named[-1:] == "]" else named
+        self.tests = [] if named is None else list(dict.fromkeys(x.strip().strip("'\"") for x in named.split(",")))
+
+    def fixed_part(self) -> list[str]:
+        """What a builder may not change: all but the status and `## Notes`. Empty lines don't count."""
+        kept, notes, fences = [], False, 0
+        for line in filter(str.strip, self.text.split("\n")):
+            fences += line.strip() == "---"
+            if re.match(r"#{1,2}\s", line):
+                notes = line.strip().lower() == "## notes"
+            if not notes and not (fences == 1 and re.match(r"status\s*:", line)):
+                kept.append(line)
+        return kept
+
+
+def number(path: str) -> str:
+    """docs/decisions/adr-0063-new.md -> 0063"""
+    found = re.match(r"(?:adr-)?(\d+)", path.rsplit("/", 1)[-1], re.I)
+    return found.group(1) if found else path
+
+=== check/servo_check/report.py
+"""What servo found, for people and as data."""
+from __future__ import annotations
+
+import json
+import sys
+
+
+def plain(text: str) -> str:
+    """One line with nothing in it that a terminal or GitHub's runner would obey."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+class Report:
+    def __init__(self, as_json: bool, static: bool):
+        self.as_json, self.static = as_json, static
+        self.found: dict[str, list[str]] = {"FAILED": [], "NOT KNOWN": []}
+        self.unseen: list[str] = []
+        self.claims: dict = {"slices": [], "fix": None}
+        self.stopped = None
+        self.secrets: set[str] = set()
+
+    def hide(self, secret: str) -> None:
+        """From here on it is not shown, whoever prints it."""
+        if len(secret) >= 16:
+            self.secrets.add(secret)
+
+    def _plain(self, text: str) -> str:
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            text = text.replace(secret, "[secret]")
+        return plain(text)
+
+    def say(self, text: str, mark: str = "", detail: str = "") -> None:
+        lines = [f"{mark:<10}{self._plain(text)}", *(f"  | {self._plain(x)}" for x in detail.splitlines())]
+        print(*lines, sep="\n", file=sys.stderr if self.as_json else sys.stdout, flush=True)
+        if mark in self.found:
+            self.found[mark] += lines
+
+    def fail(self, text: str, detail: str = "") -> None:
+        self.say(text, "FAILED", detail)
+
+    def dunno(self, text: str, detail: str = "") -> None:
+        self.say(text, "NOT KNOWN", detail)
+
+    def later(self, text: str) -> None:
+        self.unseen.append(self._plain(text))
+
+    def end(self) -> int:
+        """Print the verdict. The exit code is 0 for a pass, 1 failed, 2 not known, 3 nothing refused but no test run."""
+        verdict = "fail" if self.found["FAILED"] else "unknown" if self.found["NOT KNOWN"] else "pass"
+        for text in self.unseen:
+            self.say(f"not checked here: {text}")
+        code, last = {"fail": (1, "failed"), "unknown": (2, "not known, which is not a pass")}.get(verdict) or (
+            (3, "nothing refused, but the tests were not run: this is not a pass") if self.static else (0, "passed"))
+        self.say(f"servo: {last}")
+        if self.as_json:
+            print(json.dumps({"verdict": verdict, "static": self.static, "claims": self.claims, "stopped": self.stopped,
+                              "reasons": sum(self.found.values(), []), "not_checked": self.unseen}))
+        return code
+
+=== check/tests/test_secrets.py
+"""Secrets. All of them here are made up, and put together so that this file holds none."""
+import pytest
+from servo_helper import Link
+
+from servo_check.leaks import allowed, find
+
+RANDOM = "q7Rk2vXz9LmP4tWb8NcJ"
+KEY = "-----BEGIN " + "RSA PRIVATE KEY-----"
+BODY = "MIIEowIBAAKCAQEA7bq2n9Xk4Lm"
+AWS = "AKIA" + "Q7RK2VXZ9LMP4TWB"
+GHP = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+PAT = "github_pat_" + "11ABCDEFG0a1B2c3D4e5F6_g7H8i9J0k1L2m3N4"
+ALLOW = ".jig/secret-allow"
+
+
+@pytest.mark.parametrize("line", [
+    KEY, "-----BEGIN " + "PRIVATE KEY-----", "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
+    "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----", AWS, f"see {GHP}.", PAT,
+    f'api_key = "{RANDOM}"', f'"apiKey": "{RANDOM}",', f"API-KEY: {RANDOM}", f"export GH_TOKEN={RANDOM}",
+    f"client_secret: str = '{RANDOM}'", f'config["password"] = "{RANDOM}"', f"DB_PASSWORD={RANDOM}",
+    f'if token == "{RANDOM}":', 'password = "P4ss!w0rd#Zq8@Lm2x"',
+])
+def test_what_is_a_secret(line):
+    assert [n for n, _, _ in find(f"x\n{line}\n")] == [2]
+
+
+@pytest.mark.parametrize("line", [
+    "-----BEGIN PUBLIC KEY-----", "AKIA1234", "ghp_short", f"name = '{RANDOM}'",
+    'password = "changeme"', 'token = "aaaaaaaaaaaaaaaaaaaa1"', "token = response.headers.authorization",
+    "api_key = settings.API_KEY_V2", 'secret = os.environ["CLIENT_SECRET_V2"]', "token: ${{ secrets.DEPLOY_TOKEN_V2 }}",
+    'token_url = "https://example.com/oauth2/token"', "password = generate_password_v2(length=32)",
+    'secret_name = "my-project-client-secret"', "max_tokens = 100000", 'token = f"{prefix}-{user_id2}-{stamp}"',
+])
+def test_what_is_not(line):
+    assert find(line) == []
+
+
+def test_a_reason_is_needed():
+    assert allowed("# a | b\na.py | fake\nb.py\nc.py |  \n | x\n") == {"a.py"}
+
+
+@pytest.mark.parametrize("secret", [KEY, AWS, GHP, PAT, f'password = "{RANDOM}"'])
+def test_it_is_refused_and_named_but_not_shown(project, secret):
+    project.work({"docs/notes.md": f"# Notes\n\n{secret}\n"})
+    sha = project.git("rev-parse", "HEAD")[:12]
+    for args in ((), ("--static",), ("--json",)):
+        r = project.check(*args)
+        assert r.code == 1, r.text
+        assert r.has(sha, "docs/notes.md:3")
+        assert secret.split('"')[-2 if '"' in secret else 0] not in r.text
+
+
+def test_taking_it_out_again_does_not_help(project):
+    project.work({"app2.py": f"a = 1\nkey = '{AWS}'\n"})
+    sha = project.git("rev-parse", "HEAD")[:12]
+    project.commit({"app2.py": None})
+    r = project.check("--static")
+    assert r.code == 1 and r.has(sha, "app2.py:2") and AWS not in r.text
+
+
+def test_commit_messages_count(project):
+    project.work({"docs/a.md": "a\n"})
+    project.commit({}, f"chore: x\n\nuse {GHP}")
+    r = project.check()
+    assert r.code == 1 and r.has(project.git("rev-parse", "HEAD")[:12], "commit message:3") and GHP not in r.text
+
+
+def test_links_count(project):
+    project.work({"docs/link": Link(AWS)})
+    assert project.check().has("docs/link:1")
+
+
+def test_what_a_merge_brings_in_itself_counts(project):
+    project.work({"docs/a.md": "a\n"})
+    project.main({"docs/b.md": "b\n"})
+    project.git("switch", "-q", "work")
+    project.git("merge", "-q", "--no-commit", "main")
+    project.commit({"docs/c.md": f"{AWS}\n"}, "chore: merge")
+    r = project.check()
+    assert r.code == 1 and r.has("docs/c.md:1")
+
+
+def test_what_main_has_is_not_added_by_moving_or_merging(project):
+    project.main({"docs/old.md": f"{AWS}\ntext\n"})
+    project.work({"docs/old.md": None, "docs/moved.md": f"more\n{AWS}\ntext\n"})
+    project.main({"docs/other.md": f"{GHP}\n"})
+    project.git("switch", "-q", "work")
+    project.git("merge", "-q", "--no-edit", "main")
+    r = project.check()
+    assert r.code == 0, r.text
+
+
+def test_one_more_copy_is_added(project):
+    project.main({"docs/old.md": f"{AWS}\n"})
+    project.work({"docs/old.md": f"{AWS}\n{AWS}\n"})
+    r = project.check()
+    assert r.code == 1 and r.has("docs/old.md:2")
+
+
+def test_only_mains_list_counts(project):
+    listed = "docs/fake.md | made up for the docs\ndocs/bare.md\n"
+    files = {"docs/fake.md": f"{AWS}\n", "docs/bare.md": f"{AWS}\n"}
+    project.work({**files, ALLOW: listed})
+    r = project.check()
+    assert r.code == 1 and r.has("docs/fake.md:1") and r.has("docs/bare.md:1")
+    project.main({ALLOW: listed})
+    project.work(files)
+    r = project.check()
+    assert r.code == 1 and not r.has("docs/fake.md:1") and r.has("docs/bare.md:1")
+
+
+def test_the_list_is_changed_by_a_plan(project):
+    project.work({ALLOW: "a | b\n"})
+    assert project.check().code == 0
+    project.work({ALLOW: "a | b\n", "app.py": "x = 1\n"})
+    r = project.check()
+    assert r.code == 1 and r.has("owner files") and r.has(ALLOW)
+
+
+def test_a_check_that_prints_it_does_not_show_it(project):
+    project.work({"key.pem": f"{KEY}\n{BODY}\n", "lint.sh": "cat key.pem\nexit 1\n"})
+    r = project.check()
+    assert r.code == 1 and r.has("lint", "exit 1") and BODY not in r.text and KEY not in r.text
+
+
+def test_a_shallow_clone_is_not_known(project):
+    for n in "abc":
+        project.main({f"docs/{n}.txt": n})
+    project.work({"docs/a.md": "a\n"})
+    project.git("push", "-q", "origin", "work")
+    clone = project.root / "shallow"
+    project.git("clone", "-q", "--depth=2", "--no-single-branch", "--branch=work", f"file://{project.remote}", str(clone))
+    r = project.check(cwd=clone)
+    assert r.code == 2 and r.has("shallow"), r.text
+

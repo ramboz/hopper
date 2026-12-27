@@ -1,0 +1,840 @@
+=== README.md
+# hopper
+
+> Feeds ready work to your coding agents, one item at a time.
+
+**hopper** (noun): the funnel on a machine that feeds stock in at a steady rate.
+
+hopper is the dispatcher on the [AI Pegboard](https://github.com/ramboz/ai-pegboard)
+tool wall. It wakes on a schedule your agent host already provides, takes the next
+ready slice of work, checks it is safe to run unattended, claims it, launches the run,
+records what happened, and exits.
+
+> **Status: pre-alpha.** One round at a time; no budget split or stale-claim reclaim yet.
+
+```sh
+hopper claim 001-02            # or: python -m hopper claim 001-02 [--remote origin]
+```
+
+Run inside a clone. It creates `hopper/001-02` on the remote at the tip of the default
+branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-branch-push.md)).
+Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
+exit 2 means a bad id or a git or remote failure, and no claim.
+
+### Rounds
+
+```sh
+hopper run --once     # one round, for your scheduler
+hopper next           # what a round would take, and why it skips the others
+hopper claims         # open claims, their age, and any work in them
+hopper release 001-02 # give up a claim that has no work
+```
+
+Needs `jig` and `servo` on `PATH`, and a POSIX system. Run it in a clone whose checkout
+is up to date (pull first): the list of ready slices is read from the files there.
+
+A round takes the first slice in `jig status --json` that is `ready`, has an `NNN-MM` id
+and is neither claimed nor left over here. It calls `servo ready check <slice path>`
+(exit 0 means yes), then `servo ready launch <slice path>`, whose output it runs with the
+shell in `.hopper/worktrees/<NNN-MM>` on branch `hopper/<NNN-MM>`. If servo says no, the
+round ends; it does not try the next slice. Each round adds a line to
+`.hopper/passes.jsonl`; a round that is killed leaves none, but its claim shows in
+`hopper claims`. The claim and worktree stay after a run. hopper pushes no work itself.
+
+`run` exits 0 if the command succeeded or there was nothing to take, 1 if it started
+nothing because servo said no or the slice was taken, 2 on an error, 3 if the command
+failed.
+
+`release` keeps a claim that has commits not on the default branch, or uncommitted or
+ignored files in its worktree, or whose run is still alive here. For a claim made in
+another clone it can only see what was pushed. The age is known only for claims made
+from this clone.
+
+## Where it sits
+
+```text
+TRIAGE    SHAPE     DESIGN    BUILD    PROVE    RUN       STEER
+coaster   shaper    vellum    jig      servo    hopper    gauge
+```
+
+- **jig** (v3) says which slices are ready and whether finished work is proven.
+- **servo** (v1) says whether a goal is safe to run unattended, caps and records spend,
+  and judges the outcome.
+- **The host** (Claude Code, GitHub Copilot CLI, Codex) runs the agent loop, sessions
+  and schedules.
+- **hopper** connects them, one pass at a time: choose, check, claim, launch, record.
+- **gauge** (coming soon) reports what happened. hopper never renders anything.
+
+## What hopper never does
+
+- Run or supervise the agent loop. The host does that.
+- Judge outcomes. servo does that.
+- Change a slice's status. jig does that, through commit trailers and CI.
+- Approve specs, criteria or readiness, or open, approve or merge pull requests.
+- Run as a daemon or keep a database.
+- Require a particular sandbox. A local git worktree is the default; isolated sandbox
+  services are opt-in hardening, never a dependency.
+
+See [ADR-0001](docs/decisions/adr-0001-hopper-boundaries.md) for the full boundary.
+
+=== hopper/claim.py
+"""hopper claim: take a slice for one worker with a create-only branch push (ADR-0002)."""
+
+import re
+import subprocess
+import sys
+
+from hopper import local
+
+SLICE_ID = re.compile(r"[0-9]{3}-[0-9]{2}")
+
+
+class GitError(Exception):
+    pass
+
+
+def run(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+def last_line(r):
+    lines = r.stderr.strip().splitlines()
+    return lines[-1] if lines else f"git {r.args[1]} exited {r.returncode}"
+
+
+def git(*args):
+    """Run git in the current directory; return stdout, raise GitError on failure."""
+    r = run(*args)
+    if r.returncode != 0:
+        raise GitError(last_line(r))
+    return r.stdout
+
+
+def fail(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 2
+
+
+def default_tip(remote):
+    """The SHA at the tip of the remote's default branch."""
+    head = None
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and not value.startswith("ref: "):
+            head = value
+    if not head:
+        raise GitError(f"{remote} advertises no default branch (HEAD)")
+    return head
+
+
+def remote_has(remote, ref):
+    return any(line.split("\t")[-1] == ref
+               for line in git("ls-remote", remote, ref).splitlines())
+
+
+def claimed(branch):
+    print(f"CLAIMED {branch}")
+    return 1
+
+
+def push_result(r, ref):
+    """The porcelain flag and summary git push printed for ref, or None."""
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[1].endswith(":" + ref):
+            return parts[0], parts[2]
+    return None
+
+
+def take(slice_id, remote):
+    """Claim the slice. Return (won, default tip); raise GitError when that is unknown."""
+    ref = f"refs/heads/hopper/{slice_id}"
+    tip = default_tip(remote)
+    # The worker may not have the tip; fetch it by SHA without touching local refs.
+    git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+    # Create-only: the empty expected value means the ref must not exist yet.
+    r = run("push", "--porcelain", f"--force-with-lease={ref}:", remote, f"{tip}:{ref}")
+    result = push_result(r, ref)
+    if result is None:
+        raise GitError(last_line(r))
+    flag, summary = result
+    if flag == "*" and r.returncode == 0:
+        local.note_claim(slice_id)
+        return True, tip
+    # "=": git skips the lease when the ref already holds this SHA, and reports
+    # "up to date". That is someone's claim (perhaps our own, reply lost).
+    if flag == "=" or (flag == "!" and remote_has(remote, ref)):
+        return False, tip
+    raise GitError(f"push {flag!r} {summary}")
+
+
+def main(slice_id, remote):
+    if not SLICE_ID.fullmatch(slice_id):
+        return fail(f"slice id must look like NNN-MM, got {slice_id!r}")
+    branch = f"hopper/{slice_id}"
+    try:
+        won, _ = take(slice_id, remote)
+    except GitError as e:
+        return fail(f"no claim: {e}")
+    if not won:
+        return claimed(branch)
+    print(branch)
+    return 0
+
+=== hopper/claims.py
+"""hopper claims and hopper release: see open claims, and give up those with no work."""
+
+from hopper import local
+from hopper.claim import SLICE_ID, GitError, default_tip, fail, git, push_result, run
+
+PREFIX = "refs/heads/hopper/"
+
+
+def remote_claims(remote):
+    """{slice id: SHA} of the claim branches on the remote."""
+    out = {}
+    for line in git("ls-remote", remote, PREFIX + "*").splitlines():
+        sha, _, ref = line.partition("\t")
+        out[ref.removeprefix(PREFIX)] = sha
+    return out
+
+
+def fetch(remote, *shas):
+    git("fetch", "--quiet", "--no-write-fetch-head", remote, *shas)
+
+
+def local_sha(branch):
+    r = run("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def commits(*revs):
+    return int(git("rev-list", "--count", *revs, "--"))
+
+
+def work_in(slice_id, sha, tip):
+    """What would be lost with this claim, as phrases; empty when there is nothing."""
+    branch = f"hopper/{slice_id}"
+    found = []
+    pushed = commits(sha, f"^{tip}") if sha else 0
+    if pushed:
+        found.append(f"{pushed} pushed commit(s)")
+    seen = [f"^{tip}"] + ([f"^{sha}"] if sha else [])
+    heads = [h for h in [local_sha(branch)] if h]
+    path = local.worktree_path(slice_id)
+    if path.is_dir():
+        heads.append(git("-C", str(path), "rev-parse", "HEAD").strip())
+    unpushed = commits(*heads, *seen) if heads else 0
+    if unpushed:
+        found.append(f"{unpushed} unpushed commit(s)")
+    if path.is_dir():
+        # Ignored files count too: removing the worktree would delete them.
+        files = git("-C", str(path), "status", "--porcelain", "--ignored",
+                    "--untracked-files=all").splitlines()
+        if files:
+            names = ", ".join(line[3:] for line in files[:3])
+            more = ", ..." if len(files) > 3 else ""
+            found.append(f"{len(files)} uncommitted or ignored file(s): {names}{more}")
+    return found
+
+
+def age(since):
+    if since is None:
+        return "age unknown (not claimed from this clone)"
+    minutes = int((local.now() - since).total_seconds() // 60)
+    if minutes < 60:
+        return f"{minutes}m old"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h old"
+    return f"{minutes // (24 * 60)}d old"
+
+
+def list_main(remote):
+    try:
+        claims = remote_claims(remote)
+        if not claims:
+            print("no open claims")
+            return 0
+        tip = default_tip(remote)
+        fetch(remote, tip, *claims.values())
+        for slice_id, sha in sorted(claims.items()):
+            parts = [f"hopper/{slice_id}", age(local.claim_time(slice_id))]
+            if not SLICE_ID.fullmatch(slice_id):
+                parts.append("not a slice id; hopper leaves it alone")
+            else:
+                work = work_in(slice_id, sha, tip)
+                parts.append("work: " + "; ".join(work) if work else "no work")
+                with local.lock(slice_id) as free:
+                    if free is None:
+                        parts.append("running here")
+            print("  ".join(parts))
+        return 0
+    except GitError as e:
+        return fail(str(e))
+
+
+def release_main(slice_id, remote):
+    if not SLICE_ID.fullmatch(slice_id):
+        return fail(f"slice id must look like NNN-MM, got {slice_id!r}")
+    try:
+        with local.lock(slice_id) as free:
+            if free is None:
+                return keep(slice_id, "its run, or a process it started, is still alive")
+            return release(slice_id, remote)
+    except GitError as e:
+        return fail(f"not released: {e}")
+
+
+def keep(slice_id, why):
+    print(f"KEPT hopper/{slice_id}: {why}")
+    return 1
+
+
+def release(slice_id, remote):
+    """Delete the claim and this clone's empty branch and worktree. Never uses --force
+    on anything that could hold work. The caller holds the slice's lock."""
+    branch = f"hopper/{slice_id}"
+    ref = f"refs/heads/{branch}"
+    path = local.worktree_path(slice_id)
+    sha = remote_claims(remote).get(slice_id)
+    head = local_sha(branch)
+    if not (sha or head or path.exists()):
+        return keep(slice_id, "there is no such claim")
+    elsewhere = [p for p, b in local.worktrees() if b == branch and p != path]
+    if elsewhere:
+        return keep(slice_id, f"the branch is checked out at {elsewhere[0]}")
+    tip = default_tip(remote)
+    fetch(remote, tip, *([sha] if sha else []))
+    work = work_in(slice_id, sha, tip)
+    if work:
+        return keep(slice_id, "it has work: " + "; ".join(work))
+    if sha:
+        # Delete only if the branch still holds what was just checked.
+        r = run("push", "--porcelain", f"--force-with-lease={ref}:{sha}", remote, f":{ref}")
+        result = push_result(r, ref)
+        if r.returncode != 0 or result is None or result[0] != "-":
+            raise GitError(f"the remote refused to delete {branch}: {r.stderr.strip()}")
+    if path in [p for p, _ in local.worktrees()]:
+        git("worktree", "remove", str(path))  # refuses a dirty worktree
+    if head:
+        git("update-ref", "-d", ref, head)
+    local.claim_file(slice_id).unlink(missing_ok=True)
+    print(f"released {branch}" + ("" if head else
+          " (only pushed work could be checked: this clone has no branch for it)"))
+    return 0
+
+=== hopper/cli.py
+"""Command line entry point."""
+
+import argparse
+import sys
+
+from hopper import claim, claims, rounds
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="hopper")
+    commands = parser.add_subparsers(dest="command", required=True)
+    p_claim = commands.add_parser("claim", help="claim a slice with a create-only branch push")
+    p_claim.add_argument("slice_id", metavar="NNN-MM")
+    p_run = commands.add_parser("run", help="one round: choose, check, claim, launch, record")
+    p_run.add_argument("--once", action="store_true", required=True, help="run one round, then exit")
+    p_next = commands.add_parser("next", help="show what a round would take; changes nothing")
+    p_claims = commands.add_parser("claims", help="list the open claims")
+    p_release = commands.add_parser("release", help="give up a claim that has no work")
+    p_release.add_argument("slice_id", metavar="NNN-MM")
+    for p in (p_claim, p_run, p_next, p_claims, p_release):
+        p.add_argument("--remote", default="origin", help="git remote (default: origin)")
+    args = parser.parse_args(argv)
+    if args.command == "claim":
+        return claim.main(args.slice_id, args.remote)
+    if args.command == "run":
+        return rounds.run_main(args.remote)
+    if args.command == "next":
+        return rounds.next_main(args.remote)
+    if args.command == "claims":
+        return claims.list_main(args.remote)
+    if args.command == "release":
+        return claims.release_main(args.slice_id, args.remote)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+=== hopper/local.py
+"""What this clone keeps under .hopper/: claim times, run locks, worktrees, pass records."""
+
+import contextlib
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def worktrees():
+    """[(path, branch or None)] of every worktree of this repo; the main one is first."""
+    out = subprocess.run(["git", "worktree", "list", "--porcelain", "-z"],
+                         capture_output=True, text=True, check=True).stdout
+    found = []
+    for field in out.split("\0"):
+        key, _, value = field.partition(" ")
+        if key == "worktree":
+            found.append((Path(value), None))
+        elif key == "branch":
+            found[-1] = (found[-1][0], value.removeprefix("refs/heads/"))
+    return found
+
+
+def home():
+    """.hopper/ in the main worktree, created on first use and ignored by git."""
+    path = worktrees()[0][0] / ".hopper"
+    path.mkdir(exist_ok=True)
+    ignore = path / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n")
+    return path
+
+
+def worktree_path(slice_id):
+    return worktrees()[0][0] / ".hopper" / "worktrees" / slice_id
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def claim_file(slice_id):
+    return home() / "claims" / slice_id
+
+
+def note_claim(slice_id):
+    """Git keeps no creation time for a branch, so remember when this clone claimed."""
+    try:
+        path = claim_file(slice_id)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(now().isoformat())
+    except (OSError, subprocess.CalledProcessError) as e:
+        # The claim is already made; losing its time must not report it as failed.
+        print(f"hopper: claim time not saved: {e}", file=sys.stderr)
+
+
+def claim_time(slice_id):
+    try:
+        return datetime.fromisoformat(claim_file(slice_id).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def lock(slice_id):
+    """Yield the descriptor of the slice's run lock, or None while another process holds it.
+
+    A round passes the descriptor to the command it runs, so the lock stays held for as
+    long as that command lives, even if hopper itself is killed.
+    """
+    import fcntl  # POSIX only; `hopper claim` must not need it
+
+    path = home() / "locks" / slice_id
+    path.parent.mkdir(exist_ok=True)
+    with open(path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield f.fileno()
+
+
+def record(entry):
+    with open(home() / "passes.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+=== hopper/rounds.py
+"""hopper next and hopper run --once: choose a slice, ask servo, claim, launch, record.
+
+jig and servo are found on PATH. servo is given the slice's file path:
+`servo ready check <path>` exits 0 to allow an unattended run, and
+`servo ready launch <path>` prints the shell command that does it.
+"""
+
+import json
+import subprocess
+import time
+
+from hopper import claim, claims, local
+from hopper.claim import SLICE_ID, GitError, fail, git
+
+# Exit codes of `hopper run --once`.
+OK, NOT_STARTED, ERROR, RUN_FAILED = 0, 1, 2, 3
+
+
+class Stop(Exception):
+    """The round starts nothing."""
+
+    def __init__(self, outcome, reason, code):
+        super().__init__(reason)
+        self.outcome, self.reason, self.code = outcome, reason, code
+
+
+def tool(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True,
+                              cwd=git("rev-parse", "--show-toplevel").strip())
+    except OSError as e:
+        raise Stop("error", f"cannot run {args[0]}: {e}", ERROR)
+
+
+def said(r):
+    text = "\n".join(t.strip() for t in (r.stdout, r.stderr) if t.strip())
+    return text[-500:] or f"exit {r.returncode}, no output"
+
+
+def slices():
+    r = tool("jig", "status", "--json")
+    if r.returncode != 0:
+        raise Stop("error", f"jig status failed: {said(r)}", ERROR)
+    try:
+        data = json.loads(r.stdout)
+        if data["version"] != 1:
+            raise Stop("error", f"unknown jig status version {data['version']}", ERROR)
+        return [(s["id"], s["status"], s["path"])
+                for spec in data["specs"] for s in spec["slices"]]
+    except (ValueError, KeyError, TypeError) as e:
+        raise Stop("error", f"unreadable jig status output: {e!r}", ERROR)
+
+
+def choose(remote):
+    """(the slice to take as (id, path) or None, [(name, why it is skipped)])."""
+    listed = slices()
+    taken = claims.remote_claims(remote)
+    chosen, skipped = None, []
+    for slice_id, status, path in listed:
+        name = slice_id or path
+        if status != "ready":
+            why = f"status is {status}"
+        elif not SLICE_ID.fullmatch(slice_id or ""):
+            why = "hopper can only claim ids like NNN-MM"
+        elif slice_id in taken:
+            why = "claimed"
+        elif claims.local_sha(f"hopper/{slice_id}") or local.worktree_path(slice_id).exists():
+            why = f"left over from an earlier round here (hopper release {slice_id})"
+        elif chosen:
+            why = f"a round takes one slice, and {chosen[0]} comes first"
+        else:
+            chosen = slice_id, path
+            continue
+        skipped.append((name, why))
+    return chosen, skipped
+
+
+def check(path):
+    r = tool("servo", "ready", "check", path)
+    if r.returncode != 0:
+        raise Stop("refused", f"servo ready check said no: {said(r)}", NOT_STARTED)
+
+
+def next_main(remote):
+    try:
+        chosen, skipped = choose(remote)
+        for name, why in skipped:
+            print(f"skip {name}: {why}")
+        if not chosen:
+            print("would take nothing: no ready slice is free")
+            return 0
+        try:
+            check(chosen[1])
+        except Stop as s:
+            if s.outcome != "refused":
+                raise
+            print(f"would start nothing: {chosen[0]} is next, but {s.reason}")
+            return 0
+        print(f"would take {chosen[0]} ({chosen[1]})")
+        return 0
+    except (Stop, GitError) as e:
+        return fail(str(e))
+
+
+def run_main(remote):
+    entry = {"at": local.now().isoformat(), "slice": None, "started": False}
+    try:
+        code = one_round(remote, entry)
+    except Stop as s:
+        entry.update(outcome=s.outcome, reason=s.reason)
+        code = s.code
+    except (GitError, OSError, subprocess.CalledProcessError) as e:
+        entry.update(outcome="error", reason=str(e))
+        code = ERROR
+    try:
+        local.record(entry)
+    except (OSError, subprocess.CalledProcessError) as e:
+        return fail(f"pass not recorded ({e}): {json.dumps(entry)}")
+    print(f"hopper: {entry['outcome']}: {entry['reason']}")
+    return code
+
+
+def one_round(remote, entry):
+    chosen, _ = choose(remote)
+    if not chosen:
+        raise Stop("idle", "no ready slice is free", OK)
+    slice_id, path = chosen
+    entry["slice"] = slice_id
+    check(path)
+    r = tool("servo", "ready", "launch", path)
+    command = r.stdout.strip()
+    if r.returncode != 0 or not command:
+        raise Stop("refused", f"servo ready launch gave no command: {said(r)}", NOT_STARTED)
+    entry["command"] = command
+    with local.lock(slice_id) as held:
+        if held is None:
+            raise Stop("lost", "another round here holds this slice", NOT_STARTED)
+        won, tip = claim.take(slice_id, remote)
+        if not won:
+            raise Stop("lost", "somebody else claimed it first", NOT_STARTED)
+        branch = f"hopper/{slice_id}"
+        worktree = local.worktree_path(slice_id)
+        entry.update(branch=branch, worktree=str(worktree))
+        try:
+            git("worktree", "add", "--quiet", "-b", branch, str(worktree), tip)
+        except GitError as e:
+            claims.release(slice_id, remote)
+            raise Stop("error", f"no worktree: {e}", ERROR)
+        return launch(command, worktree, held, tip, entry)
+
+
+def launch(command, worktree, held, tip, entry):
+    started = time.monotonic()
+    status = subprocess.run(command, shell=True, cwd=worktree, pass_fds=[held],
+                            stdin=subprocess.DEVNULL).returncode
+    entry.update(started=True, exit=status, seconds=round(time.monotonic() - started, 1),
+                 outcome="ran" if status == 0 else "failed",
+                 reason=f"the command exited {status}")
+    try:
+        entry["commits"] = claims.commits("HEAD", f"refs/heads/{entry['branch']}", f"^{tip}")
+    except GitError as e:
+        entry["reason"] += f"; its commits could not be counted: {e}"
+    return OK if status == 0 else RUN_FAILED
+
+=== tests/test_rounds.py
+"""hopper run --once, next, claims and release, with stand-ins for jig and servo."""
+
+import json
+import subprocess
+import sys
+import time
+
+import pytest
+
+from conftest import env, git, hopper, remote_ref, remote_refs
+
+ONE = "refs/heads/hopper/001-01"
+
+
+class World:
+    def __init__(self, repo):
+        self.repo = repo
+        self.bin = repo.tmp / "tools"
+        self.bin.mkdir()
+        self.ready("001-01", "001-02")
+        self.script("jig", f"cat '{repo.tmp}/status.json'")
+        self.servo()
+
+    def script(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def ready(self, *ids, **other):
+        rows = [{"id": i, "status": "ready", "path": f"docs/{i}.md"} for i in ids]
+        rows += [{"id": i.replace("_", "-"), "status": s, "path": "p"} for i, s in other.items()]
+        (self.repo.tmp / "status.json").write_text(
+            json.dumps({"version": 1, "specs": [{"slices": rows}]}))
+
+    def servo(self, run="true", check="true", before_launch="true"):
+        (self.repo.tmp / "command").write_text(run)
+        self.script("servo", f"""echo "$*" >> '{self.repo.tmp}/servo.log'
+case "$2" in
+check) {check} ;;
+launch) {before_launch}; cat '{self.repo.tmp}/command' ;;
+esac""")
+
+    def __call__(self, *args):
+        return hopper(*args, cwd=self.repo.work, path_prefix=self.bin)
+
+    def passes(self):
+        path = self.repo.work / ".hopper" / "passes.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def tree(self, slice_id="001-01"):
+        return self.repo.work / ".hopper" / "worktrees" / slice_id
+
+
+@pytest.fixture
+def world(repo):
+    return World(repo)
+
+
+def test_round_claims_runs_the_printed_command_in_a_worktree_and_records(world):
+    world.servo(run="printf '%s' 'two  spaces' > out && git add out && git commit -qm w")
+    r = world("run", "--once")
+    assert r.returncode == 0, r
+    assert (world.tree() / "out").read_text() == "two  spaces"
+    assert not (world.repo.work / "out").exists()
+    assert remote_ref(world.repo.bare, ONE) == world.repo.tip()
+    [line] = world.passes()
+    assert (line["slice"], line["outcome"], line["exit"], line["commits"]) == ("001-01", "ran", 0, 1)
+    assert (world.repo.tmp / "servo.log").read_text().splitlines() == [
+        "ready check docs/001-01.md", "ready launch docs/001-01.md"]
+    assert git("status", "--porcelain", cwd=world.repo.work) == ""
+
+
+def test_next_round_takes_the_next_unclaimed_slice(world):
+    world("run", "--once")
+    world("run", "--once")
+    world("run", "--once")
+    assert [(p["slice"], p["outcome"]) for p in world.passes()] == [
+        ("001-01", "ran"), ("001-02", "ran"), (None, "idle")]
+
+
+def test_failed_command_is_recorded(world):
+    world.servo(run="exit 7")
+    r = world("run", "--once")
+    assert r.returncode == 3, r
+    [line] = world.passes()
+    assert (line["outcome"], line["exit"], line["started"]) == ("failed", 7, True)
+
+
+@pytest.mark.parametrize("servo", [{"check": "echo 'too risky'; exit 1"},
+                                   {"before_launch": "echo 'too risky' >&2; exit 1"}])
+def test_servo_saying_no_starts_nothing_and_says_why(world, servo):
+    world.servo(**servo)
+    before = remote_refs(world.repo.bare)
+    r = world("run", "--once")
+    assert r.returncode == 1, r
+    [line] = world.passes()
+    assert (line["outcome"], line["started"], line["slice"]) == ("refused", False, "001-01")
+    assert "too risky" in line["reason"]
+    assert remote_refs(world.repo.bare) == before
+    assert not world.tree().exists()
+
+
+def test_losing_the_claim_is_recorded(world):
+    # Somebody claims between the choice and our push.
+    world.servo(run="touch ran", before_launch=(
+        f"git -C '{world.repo.seed}' push -q origin main:{ONE}"))
+    r = world("run", "--once")
+    assert r.returncode == 1, r
+    [line] = world.passes()
+    assert (line["outcome"], line["started"]) == ("lost", False)
+    assert "first" in line["reason"]
+    assert not world.tree().exists()
+
+
+def test_missing_servo_and_broken_jig_are_recorded(world):
+    world.script("jig", "echo boom >&2; exit 1")
+    r = world("run", "--once")
+    assert r.returncode == 2, r
+    assert "boom" in world.passes()[0]["reason"]
+
+
+def test_next_explains_and_changes_nothing(world):
+    world.ready("001-01", "001-02", "001-03", "001-02b", **{"002_01": "draft"})
+    git("push", "-q", "origin", f"main:{ONE}", cwd=world.repo.seed)
+    before = remote_refs(world.repo.bare)
+    r = world("next")
+    assert r.returncode == 0, r
+    assert "skip 001-01: claimed" in r.stdout
+    assert "skip 001-02b: hopper can only claim" in r.stdout
+    assert "skip 001-03: a round takes one slice" in r.stdout
+    assert "skip 002-01: status is draft" in r.stdout
+    assert "would take 001-02 " in r.stdout
+    assert remote_refs(world.repo.bare) == before
+    assert not (world.repo.work / ".hopper").exists()
+    assert "launch" not in (world.repo.tmp / "servo.log").read_text()
+
+
+def test_next_says_when_servo_would_refuse(world):
+    world.servo(check="echo nope; exit 1")
+    r = world("next")
+    assert "would start nothing" in r.stdout and "nope" in r.stdout
+
+
+def test_claims_shows_age_and_work_then_release_gives_up_the_empty_one(world):
+    world("run", "--once")
+    world.servo(run="echo x > new")
+    world("run", "--once")
+    out = world("claims").stdout
+    assert "hopper/001-01  0m old  no work" in out
+    assert "hopper/001-02  0m old  work: 1 uncommitted" in out
+    r = world("release", "001-01")
+    assert r.returncode == 0, r
+    assert remote_ref(world.repo.bare, ONE) is None
+    assert not world.tree().exists()
+    assert git("branch", "--list", "hopper/001-01", cwd=world.repo.work) == ""
+    assert world("run", "--once").returncode == 0  # and it can be taken again
+    assert world.passes()[-1]["slice"] == "001-01"
+
+
+@pytest.mark.parametrize("run", [
+    "echo x > new",
+    "echo x > a",
+    "echo '*.log' >> \"$(git rev-parse --git-common-dir)/info/exclude\"; echo x > r.log",
+    "echo x > f && git add f && git commit -qm w",
+    "echo x > f && git add f && git commit -qm w && git push -q origin HEAD",
+    "git checkout -q --detach && git commit -qm w --allow-empty",
+])
+def test_release_never_throws_away_work(world, run):
+    world.servo(run=run)
+    assert world("run", "--once").returncode == 0
+    before = remote_refs(world.repo.bare)
+    head = git("rev-parse", "HEAD", cwd=world.tree())
+    r = world("release", "001-01")
+    assert r.returncode == 1, r
+    assert "KEPT" in r.stdout and "work" in r.stdout
+    assert remote_refs(world.repo.bare) == before
+    assert git("rev-parse", "HEAD", cwd=world.tree()) == head
+
+
+def test_release_keeps_work_pushed_from_another_clone(world):
+    git("checkout", "-q", "-b", "hopper/001-01", cwd=world.repo.seed)
+    git("commit", "-qm", "w", "--allow-empty", cwd=world.repo.seed)
+    git("push", "-q", "origin", "hopper/001-01", cwd=world.repo.seed)
+    assert "age unknown" in world("claims").stdout
+    assert world("release", "001-01").returncode == 1
+    assert remote_ref(world.repo.bare, ONE) is not None
+
+
+def test_release_of_a_claim_with_nothing_local_and_of_no_claim(world):
+    assert world("claim", "001-01").returncode == 0
+    assert "0m old  no work" in world("claims").stdout
+    assert world("release", "001-01").returncode == 0
+    assert remote_ref(world.repo.bare, ONE) is None
+    assert world("release", "001-01").returncode == 1
+
+
+def test_release_refuses_while_the_run_is_alive_even_after_hopper_is_killed(world):
+    flag, stop = world.repo.tmp / "started", world.repo.tmp / "stop"
+    world.servo(run=f"touch '{flag}'; while [ ! -e '{stop}' ]; do sleep 0.05; done")
+    proc = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once"],
+                            cwd=world.repo.work, env=env(world.bin),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 30
+        while not flag.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        proc.kill()
+        proc.wait()
+        assert "running here" in world("claims").stdout
+        r = world("release", "001-01")
+        assert r.returncode == 1 and "alive" in r.stdout, r
+        assert remote_ref(world.repo.bare, ONE) is not None
+    finally:
+        stop.touch()
+        proc.kill()
+    deadline = time.monotonic() + 30
+    while world("release", "001-01").returncode != 0:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+

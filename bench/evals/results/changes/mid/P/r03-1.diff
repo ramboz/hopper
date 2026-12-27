@@ -1,0 +1,740 @@
+=== README.md
+# hopper
+
+> Feeds ready work to your coding agents, one item at a time.
+
+**hopper** (noun): the funnel on a machine that feeds stock in at a steady rate.
+
+hopper is the dispatcher on the [AI Pegboard](https://github.com/ramboz/ai-pegboard)
+tool wall. It wakes on a schedule your agent host already provides, takes the next
+ready slice of work, checks it is safe to run unattended, claims it, launches the run,
+records what happened, and exits.
+
+> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are
+> built; a passed run is published as a draft pull request. The release plan
+> and the first spec are drafts waiting for the
+> owner's approval.
+
+```sh
+hopper claim 001-02            # or: python -m hopper claim 001-02 [--remote origin]
+```
+
+Run inside a clone. It creates `hopper/001-02` on the remote at the tip of the default
+branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-branch-push.md)).
+Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
+exit 2 means a bad id or a git or remote failure, and no claim.
+
+## What the agent's environment holds
+
+`hopper run` does not hand the agent your whole environment. It passes only these, where
+they are set:
+
+- `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`,
+  `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `SERVO_LEDGER`
+- for Claude Code, `CLAUDE_CONFIG_DIR`; for Copilot, `COPILOT_HOME` and `GH_HOST`
+- what servo's launch command sets itself
+
+For anything else, such as an API key your host signs in with, list the names (not the
+values) in `HOPPER_PASS_ENV`, separated by spaces:
+
+```sh
+HOPPER_PASS_ENV="ANTHROPIC_API_KEY HTTPS_PROXY" hopper run --once --host claude --budget-usd 5
+```
+
+A word that can't be a variable name stops the pass with exit 2 before anything is
+launched or claimed. This limits the environment only: the agent can still read whatever
+files your account can.
+
+## Install
+
+Each host installs from this repository's marketplace files, or from a release zip
+(`hopper-<host>-vX.Y.Z.zip`; the first release will be v0.1.0):
+
+- **Claude Code:** `/plugin marketplace add ramboz/hopper`, then
+  `/plugin install hopper@hopper`. From a zip: extract `hopper-claude-vX.Y.Z.zip` and
+  run `claude --plugin-dir <extracted-dir>`.
+- **Codex:** `codex plugin marketplace add ramboz/hopper`, then
+  `codex plugin add hopper@hopper`. From a zip: extract `hopper-codex-vX.Y.Z.zip`, run
+  `codex plugin marketplace add <absolute-extracted-dir>`, then
+  `codex plugin add hopper@hopper`.
+- **GitHub Copilot CLI:** `copilot plugin marketplace add ramboz/hopper`, then
+  `copilot plugin install hopper@hopper`; or straight from the repo with
+  `copilot plugin install ramboz/hopper:hosts/copilot`.
+
+Each package carries the `hopper` CLI (`bin/hopper`) and one skill: how to run a pass,
+and how to wake hopper on that host's schedule (Claude Code Routines or `/loop`,
+Copilot CLI `/every`, Codex automations). A Codex automation can wake hopper, but in v0
+a pass never launches a Codex worker: servo reserves Codex launches for attended runs.
+From a clone, `python -m hopper` works too.
+
+## Where it sits
+
+```text
+TRIAGE    SHAPE     DESIGN    BUILD    PROVE    RUN       STEER
+coaster   shaper    vellum    jig      servo    hopper    gauge
+```
+
+- **jig** (v3) says which slices are ready and whether finished work is proven.
+- **servo** (v1) says whether a goal is safe to run unattended, caps and records spend,
+  and judges the outcome.
+- **The host** (Claude Code, GitHub Copilot CLI, Codex) runs the agent loop, sessions
+  and schedules.
+- **hopper** connects them, one pass at a time: choose, check, claim, launch, record.
+- **gauge** (coming soon) reports what happened. hopper never renders anything.
+
+## What hopper never does
+
+- Run or supervise the agent loop. The host does that.
+- Judge outcomes. servo does that.
+- Change a slice's status. jig does that, through commit trailers and CI.
+- Approve specs, criteria or readiness, or approve or merge pull requests. The only one
+  it will open is a draft, for a run servo passed
+  ([ADR-0003](docs/decisions/adr-0003-publish-passed-runs-as-drafts.md), slice 001-04).
+- Run as a daemon or keep a database.
+- Require a particular sandbox. A local git worktree is the default; isolated sandbox
+  services are opt-in hardening, never a dependency.
+
+See [ADR-0001](docs/decisions/adr-0001-hopper-boundaries.md) for the full boundary.
+
+=== hopper/run.py
+"""hopper run --once: one dispatch pass, then exit.
+
+Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
+until one gives a launch command; claim that slice, run the command as-is in a new
+worktree on the claim branch, publish a passed run as a draft pull request (001-04),
+and record the pass in `.hopper/passes.jsonl` (a `started` line, then its end). A person
+runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
+
+The command gets only the variables named in AGENT_ENV, HOST_ENV and $HOPPER_PASS_ENV,
+plus what its own `env` prefix sets.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from hopper import claim
+from hopper.publish import publish
+from hopper.next import NextError, eligible, env_command
+
+HOSTS = ("claude", "copilot", "codex")
+DEFAULT_SERVO = "ready.py"
+RUN_ID = "PEGBOARD_RUN_ID="
+AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+             "TMPDIR", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "SERVO_LEDGER")
+HOST_ENV = {"claude": ("CLAUDE_CONFIG_DIR",), "copilot": ("COPILOT_HOME", "GH_HOST")}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def agent_env(host):
+    """The environment for the agent, or None if $HOPPER_PASS_ENV holds a non-name."""
+    extra = os.environ.get("HOPPER_PASS_ENV", "").split()
+    if not all(ENV_NAME.fullmatch(word) for word in extra):
+        return None
+    names = (*AGENT_ENV, *HOST_ENV.get(host, ()), *extra)
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def servo(*args):
+    cmd = env_command("HOPPER_SERVO", DEFAULT_SERVO)
+    try:
+        return subprocess.run([*cmd, *args], capture_output=True, text=True)
+    except OSError as e:
+        raise NextError(f"servo not found ({cmd[0]}): {e.strerror or e}") from None
+
+
+def refusal(r):
+    lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
+    return lines[-1] if lines else f"ready.py launch exited {r.returncode} with no command"
+
+
+def run_id(argv):
+    """The run id in servo's `env ... PEGBOARD_RUN_ID=<id>` prefix, or None."""
+    if not argv or argv[0] != "env":
+        return None
+    for word in argv[1:]:
+        if word.startswith(RUN_ID):
+            return word[len(RUN_ID):]
+        if "=" not in word:
+            break
+    return None
+
+
+def release(root, host, rid, record):
+    """Return servo's reservation for a run that will not start (AC 11)."""
+    if rid is None:
+        return
+    unit = "--credits" if host == "copilot" else "--usd"
+    r = servo("spend", "record", "--target", root, "--run", rid, unit, "0")
+    if r.returncode != 0:
+        record["reasons"].append(f"spend release failed: {refusal(r)}")
+
+
+def write(root, record):
+    path = Path(root) / ".hopper" / "passes.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def say(message, err=False):
+    print(f"hopper: {message}", file=sys.stderr if err else sys.stdout)
+
+
+def main(host, caps, remote):
+    if host not in HOSTS:
+        say(f"--host must be one of {', '.join(HOSTS)}", err=True)
+        return 2
+    env = agent_env(host)
+    if env is None:  # never echo the value: it may be a pasted token
+        say("HOPPER_PASS_ENV must hold only variable names, separated by spaces", err=True)
+        return 2
+    try:
+        root = claim.git("rev-parse", "--show-toplevel").strip()
+        slices = eligible(remote)
+    except (claim.GitError, NextError) as e:
+        say(str(e), err=True)
+        return 2
+    record = {"v": 1, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
+              "branch": None, "run_id": None, "command": None, "exit": None,
+              "publish": None, "pr": None}
+    code, command = 0, None
+    try:
+        for slice_id, _ in slices:
+            r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
+            # The whole of stdout is the command: servo quotes the slice text into the
+            # prompt, so it spans several lines.
+            if r.returncode == 0 and r.stdout.strip():
+                command = r.stdout.strip()
+                break
+            why = refusal(r)
+            record["outcome"] = "launch-refused"
+            record["reasons"].append(f"{slice_id}: {why}")
+            if "(codex_refused)" in why:  # recurs for every slice: stop (AC 9)
+                print(why, file=sys.stderr)
+                record["slice"] = slice_id
+                code = 2
+                break
+    except NextError as e:
+        say(str(e), err=True)
+        record["reasons"].append(str(e))
+        code = 2
+    if command is None:
+        write(root, record)
+        for reason in record["reasons"]:
+            say(reason, err=True)
+        say(record["outcome"])
+        return code
+    branch = f"hopper/{slice_id}"
+    record["slice"] = slice_id
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:  # servo reserved spend for it: give it back (AC 11)
+        rid = next((w[len(RUN_ID):] for w in command.split() if w.startswith(RUN_ID)), None)
+        record.update(outcome="launch-failed", run_id=rid,
+                      reasons=[f"cannot parse servo's launch command: {e}", *record["reasons"]])
+        release(root, host, rid, record)
+        write(root, record)
+        say(f"launch-failed: {slice_id}: cannot parse servo's launch command: {e}", err=True)
+        return 2
+    rid = run_id(argv)
+    record["run_id"] = rid
+    won, detail = claim.take(slice_id, remote)
+    if won != claim.WON:
+        release(root, host, rid, record)
+        if won == claim.CLAIMED:
+            record["outcome"] = "claimed-elsewhere"
+        else:
+            record.update(outcome="claim-failed", reasons=[detail, *record["reasons"]])
+            code = 2
+        write(root, record)
+        say(f"{record['outcome']}: {slice_id}", err=code != 0)
+        return code
+    worktree = Path(root) / ".hopper" / "worktrees" / slice_id
+    try:
+        claim.git("worktree", "add", "--quiet", "-b", branch, str(worktree), detail)
+    except claim.GitError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", branch=branch,
+                      reasons=[f"worktree: {e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e}", err=True)
+        return 2
+    record.update(branch=branch, command=command)
+    write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
+    try:
+        record["exit"] = subprocess.run(argv, cwd=worktree, env=env).returncode
+        record["outcome"] = "launched"
+    except OSError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", command=None,
+                      reasons=[f"{argv[0]}: {e.strerror or e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
+        return 2
+    done, pr, why, code = publish(servo, root, remote, worktree, slice_id, branch, detail,
+                                  rid, record["exit"])
+    record.update(publish=done, pr=pr, reasons=[*why, *record["reasons"]])
+    write(root, record)
+    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}: {done}"
+        + (f" {pr}" if pr else ""))
+    for reason in why if code else []:
+        say(reason, err=True)
+    return code
+
+=== skills/hopper/SKILL.md
+---
+name: hopper
+description: Run one hopper dispatch pass (choose, claim, launch, record, exit) and set up this host's schedule to wake hopper. Use when the user says "claim this slice", "run a hopper pass", or "wake hopper on a schedule".
+---
+
+# hopper: one dispatch pass
+
+hopper takes one ready jig v3 slice per pass: it asks servo whether the slice may run
+unattended, claims it with a branch push, launches the command servo prints, records the
+outcome, and exits. It never runs the agent loop, judges outcomes, changes a slice's
+`status:`, approves or merges anything, or runs as a daemon.
+
+Run the CLI from inside a clone of the target repository. It finds jig with
+`$HOPPER_JIG` (default `jig`) and servo's `ready.py` with `$HOPPER_SERVO` (default
+`ready.py` on `PATH`).
+
+```sh
+{{HOPPER}} next --verbose                                  # which slice a pass would take
+{{HOPPER}} run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
+{{HOPPER}} claim <NNN-MM>                                  # claim one slice by hand
+```
+
+- `run --once` takes ready, unclaimed slices in jig's order and asks
+  `ready.py launch` for each until one gives a command. A person must already have run
+  `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
+  unapproved slice is refused and the pass moves on.
+- It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
+  servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
+- The command gets only `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`,
+  `LC_CTYPE`, `TMPDIR`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR` and
+  `SERVO_LEDGER`, plus `CLAUDE_CONFIG_DIR` (Claude Code) or `COPILOT_HOME` and `GH_HOST`
+  (Copilot), plus what servo's command sets. List any other names it needs, separated by
+  spaces, in `HOPPER_PASS_ENV`. Never print that variable's value: it may hold a token
+  pasted by mistake.
+- If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
+  on the claim branch, it pushes the claim branch (a normal push) and opens one draft
+  pull request with `gh pr create --draft`, using the login `gh` already has
+  (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
+  appends the pass's final line, with `publish` and `pr`.
+- Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
+  ready, nothing to publish); exit 2 for a failed push or draft, a bad host, servo's
+  Codex refusal, a failed claim or launch, or a
+  jig, git or servo error.
+- `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
+  or 2 with nothing claimed.
+
+## Waking hopper on a schedule
+
+{{WAKE}}
+
+Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.
+
+=== tests/conftest.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+def env(path_prefix=None):
+    e = dict(os.environ, **GIT_ENV)
+    # The fake agent commits, so it needs the test's git settings.
+    e["HOPPER_PASS_ENV"] = " ".join(GIT_ENV)
+    e["PYTHONPATH"] = str(ROOT) + os.pathsep + e.get("PYTHONPATH", "")
+    if path_prefix:
+        e["PATH"] = str(path_prefix) + os.pathsep + e["PATH"]
+    return e
+
+
+def git(*args, cwd):
+    out = subprocess.run(["git", *args], cwd=cwd, env=env(), check=True,
+                         capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def hopper(*args, cwd, path_prefix=None, env_extra=None, keep_hopper_jig=True):
+    e = env(path_prefix)
+    if not keep_hopper_jig:
+        e.pop("HOPPER_JIG", None)
+    e.update(env_extra or {})
+    return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=cwd,
+                          env=e, capture_output=True, text=True, timeout=60)
+
+
+def start_hopper(*args, cwd):
+    return subprocess.Popen([sys.executable, "-m", "hopper", *args], cwd=cwd, env=env(),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def remote_ref(bare, ref):
+    """The SHA of ref on the bare remote, or None if it does not exist."""
+    out = git("for-each-ref", "--format=%(objectname)", ref, cwd=bare)
+    return out or None
+
+
+def remote_refs(bare):
+    return git("for-each-ref", "--format=%(refname) %(objectname)", cwd=bare)
+
+
+def commit(clone, name):
+    (Path(clone) / name).write_text(name)
+    git("add", name, cwd=clone)
+    git("commit", "-qm", name, cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A bare remote whose default branch is main, and a clone of it (`work`)."""
+    bare = tmp_path / "remote.git"
+    git("init", "-q", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    seed = tmp_path / "seed"
+    git("clone", "-q", str(bare), str(seed), cwd=tmp_path)
+    git("checkout", "-q", "-b", "main", cwd=seed)
+    commit(seed, "a")
+    git("push", "-q", "origin", "main", cwd=seed)
+    work = tmp_path / "work"
+    git("clone", "-q", str(bare), str(work), cwd=tmp_path)
+
+    class Repo:
+        pass
+
+    r = Repo()
+    r.tmp, r.bare, r.seed, r.work = tmp_path, bare, seed, work
+    r.tip = lambda: remote_ref(bare, "refs/heads/main")
+    return r
+
+
+def jig_status(*slices):
+    """`jig status --json` output (the v3.0.0-beta.12 shape) for (id, status) pairs."""
+    return {"version": 1, "specs": [{
+        "id": "001-x", "path": "docs/specs/001-x/spec.md", "status": "ready",
+        "release": None,
+        "slices": [{"id": i, "path": f"docs/specs/001-x/slice-{i}.md", "status": s,
+                    "repos": None, "spec_trailer": False, "review": None}
+                   for i, s in slices]}]}
+
+
+@pytest.fixture
+def jig(tmp_path):
+    """A fake jig: `status --json` prints what set() wrote; anything else exits 9."""
+    out = tmp_path / "jig-out"
+    script = tmp_path / "fakejig.py"
+    script.write_text(
+        "import sys\n"
+        f"OUT = {str(out)!r}\n"
+        "if sys.argv[1:] != ['status', '--json']:\n"
+        "    sys.exit(9)\n"
+        "data = open(OUT).read()\n"
+        "if data.startswith('EXIT:'):\n"
+        "    sys.stderr.write('jig: broken\\n'); sys.exit(int(data[5:]))\n"
+        "sys.stdout.write(data)\n")
+
+    class Jig:
+        cmd = f"{sys.executable} {script}"
+
+        def set(self, data):
+            out.write_text(data if isinstance(data, str) else json.dumps(data))
+
+    return Jig()
+
+
+FAKE_SERVO = r'''#!PYTHON
+"""Fake servo ready.py: the v1.0.0-beta.3 launch and spend surface, scripted by a JSON
+config. Every call is logged to calls.jsonl."""
+import json, shlex, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+config = json.loads((HOME / "servo.json").read_text())
+args = sys.argv[1:]
+with open(HOME / "calls.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\n")
+ledger = HOME / "ledger.json"
+book = json.loads(ledger.read_text()) if ledger.exists() else {}
+
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def refuse(code, msg):
+    print(f"ready: refused ({code}): {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+if args[0] == "launch":
+    goal, host = opt("--goal"), opt("--host")
+    if host == "codex" and "--allow-codex" not in args:
+        refuse("codex_refused", "unattended Codex has no native spend cap; "
+                                "pass --allow-codex only for an attended run")
+    rule = config.get(goal, {})
+    if "refuse" in rule:
+        refuse(rule["refuse"], f"{goal} refused for testing")
+    for cmd in rule.get("before", []):
+        __import__("subprocess").run(cmd, check=True)
+    run_id = f"run{goal.replace('-', '')}"
+    cap = opt("--budget-usd") or opt("--credits")
+    book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None,
+                    "end": rule.get("end", "pass")}
+    ledger.write_text(json.dumps(book))
+    objective = rule.get("objective", f"objective {goal}")
+    if host == "claude":
+        cmd = [host, "-p", objective, "--max-budget-usd", cap]
+    else:
+        cmd = [host, "-p", objective, "--max-ai-credits", cap]
+    prefix = [] if rule.get("no_prefix") else [
+        "env", "PEGBOARD_UNATTENDED=1", f"PEGBOARD_RUN_ID={run_id}"]
+    print(rule.get("raw") or " ".join(shlex.quote(p) for p in prefix + cmd))
+elif args[:2] == ["spend", "record"]:
+    run_id = opt("--run")
+    if run_id not in book:
+        refuse("unknown_run", f"no launched run {run_id!r}")
+    book[run_id]["settled"] = float(opt("--usd") or opt("--credits"))
+    ledger.write_text(json.dumps(book))
+    print(f"ready: recorded spend for run {run_id}")
+elif args[:2] == ["spend", "status"]:
+    if config.get("status_raw") is not None:  # a broken status, verbatim
+        print(config["status_raw"])
+        sys.exit(config.get("status_exit", 0))
+    spent = sum(r["reserved"] if r["settled"] is None else r["settled"]
+                for r in book.values())
+    # The real v1 shape (ready.py cmd_spend): runs is a list of objects.
+    print(json.dumps({"ledger": str(ledger), "ceiling": {},
+                      "spent": {"usd": spent, "credits": 0},
+                      "remaining": {"usd": None, "credits": None}, "unknown_runs": 0,
+                      "runs": [{"run_id": k, "goal": r["goal"], "reserved": r["reserved"],
+                                "settled": r["settled"], "end": r.get("end")}
+                               for k, r in book.items()]}, indent=2))
+else:
+    refuse("unexpected", " ".join(args))
+'''
+
+FAKE_HOST = r'''#!PYTHON
+"""Fake host CLI: logs its argv, cwd, branch and PEGBOARD_* env, then exits HOST_EXIT."""
+import json, os, subprocess, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True, text=True).stdout.strip()
+with open(HOME / "host.jsonl", "a") as log:
+    log.write(json.dumps({"argv": [Path(sys.argv[0]).name] + sys.argv[1:],
+                          "cwd": os.getcwd(), "branch": branch,
+                          "all_env": dict(os.environ),
+                          "env": {k: v for k, v in os.environ.items()
+                                  if k.startswith("PEGBOARD_")}}) + "\n")
+actions = HOME / "host-actions.json"
+for act in (json.loads(actions.read_text()) if actions.exists() else []):
+    if act == "commit":
+        Path("work.txt").write_text("built\n")
+        subprocess.run(["git", "add", "work.txt"], check=True)
+        subprocess.run(["git", "commit", "-qm", "feat(calc): the work"], check=True)
+    elif act == "untracked":
+        Path("stray.txt").write_text("x\n")
+    elif act == "modified":
+        Path("work.txt").write_text("changed\n")
+    elif act == "detach":
+        subprocess.run(["git", "checkout", "-q", "--detach"], check=True)
+    elif act == "sleep":
+        import time
+        time.sleep(60)
+    elif isinstance(act, list):
+        subprocess.run(act, check=True)
+code = HOME / "host-exit"
+sys.exit(int(code.read_text()) if code.exists() else 0)
+'''
+
+FAKE_GH = r'''#!PYTHON
+"""Fake gh: `pr list` and `pr create`, scripted by gh.json; every call is logged."""
+import json, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+path = HOME / "gh.json"
+config = json.loads(path.read_text()) if path.exists() else {}
+with open(HOME / "gh.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1:3] == ["pr", "list"]:
+    if config.get("list_fail"):
+        print("gh: not logged in", file=sys.stderr); sys.exit(4)
+    print("\n".join(config.get("open", [])))
+elif sys.argv[1:3] == ["pr", "create"]:
+    if config.get("create_fail"):
+        print(config["create_fail"], file=sys.stderr); sys.exit(1)
+    print("https://github.com/acme/calc/pull/7")
+else:
+    print("unexpected gh call", file=sys.stderr); sys.exit(9)
+'''
+
+
+@pytest.fixture
+def servo(tmp_path):
+    """Fake `ready.py`, `claude` and `copilot` on a bin dir; read back what they saw."""
+    home = tmp_path / "fakes"
+    bindir = home / "bin"
+    bindir.mkdir(parents=True)
+    for name, body in (("ready.py", FAKE_SERVO), ("claude", FAKE_HOST),
+                       ("copilot", FAKE_HOST), ("gh", FAKE_GH)):
+        path = bindir / name
+        path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
+        path.chmod(0o755)
+    (home / "servo.json").write_text("{}")
+
+    class Servo:
+        bin = bindir
+
+        def configure(self, **rules):
+            (home / "servo.json").write_text(json.dumps(rules))
+
+        def host_exit(self, code):
+            (home / "host-exit").write_text(str(code))
+
+        def host_actions(self, *actions):
+            (home / "host-actions.json").write_text(json.dumps(list(actions)))
+
+        def gh(self, **config):
+            (home / "gh.json").write_text(json.dumps(config))
+
+        def status(self, raw, code=0):
+            data = json.loads((home / "servo.json").read_text())
+            data.update(status_raw=raw, status_exit=code)
+            (home / "servo.json").write_text(json.dumps(data))
+
+        def gh_calls(self):
+            path = home / "gh.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def calls(self):
+            path = home / "calls.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def hosts(self):
+            path = home / "host.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def ledger(self):
+            path = home / "ledger.json"
+            return json.loads(path.read_text()) if path.exists() else {}
+
+    return Servo()
+
+
+@pytest.fixture
+def world(repo, jig, servo):
+    """A clone with a remote, a fake jig, and fake servo and hosts on PATH."""
+    class World:
+        pass
+
+    w = World()
+    w.repo, w.jig, w.servo = repo, jig, servo
+    w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
+    return w
+
+=== tests/test_agent_env.py
+"""The agent `hopper run` starts gets a short list of variables, not the whole environment."""
+
+import pytest
+
+from conftest import hopper, remote_refs
+
+COMMON = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+          "TMPDIR", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "SERVO_LEDGER")
+BY_HOST = {"claude": ("CLAUDE_CONFIG_DIR",), "copilot": ("COPILOT_HOME", "GH_HOST"),
+           "codex": ()}
+SERVO_SETS = {"PEGBOARD_UNATTENDED": "1", "PEGBOARD_RUN_ID": "run00101"}
+
+
+def run_pass(w, host, extra):
+    cap = ("--credits", "40") if host == "copilot" else ("--budget-usd", "5")
+    return hopper("run", "--once", "--host", host, *cap, cwd=w.repo.work,
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd, **extra})
+
+
+def listed(w):
+    """A value for every listed variable, each one harmless to hopper and git."""
+    values = {name: f"value-of-{name}" for name in
+              (*COMMON, *BY_HOST["claude"], *BY_HOST["copilot"])}
+    values.update(HOME=str(w.repo.tmp), TMPDIR=str(w.repo.tmp), SHELL="/bin/sh",
+                  LANG="C.UTF-8", LC_ALL="C.UTF-8", LC_CTYPE="C.UTF-8")
+    del values["PATH"]  # the test's own PATH, with the fakes on it
+    return values
+
+
+@pytest.mark.parametrize("host", ["claude", "copilot"])
+def test_the_agent_gets_only_the_listed_variables(world, host):
+    world.ready("001-01")
+    values = listed(world)
+    secrets = {"GITHUB_TOKEN": "t1", "ANTHROPIC_API_KEY": "t2", "CLAUDECODE": "1",
+               "PEGBOARD_OTHER": "outer", "HOPPER_PASS_ENV": ""}
+    r = run_pass(world, host, {**values, **secrets})
+    assert r.returncode == 0, r
+    (agent,) = world.servo.hosts()
+    got = agent["all_env"]
+    got.pop("__CF_USER_TEXT_ENCODING", None)  # macOS adds it to every process
+    path = got.pop("PATH")
+    assert path.startswith(str(world.servo.bin))
+    names = (*COMMON, *BY_HOST[host])
+    assert got == {**{k: v for k, v in values.items() if k in names}, **SERVO_SETS}
+
+
+def test_names_in_hopper_pass_env_are_passed_too(world):
+    world.ready("001-01")
+    r = run_pass(world, "claude", {
+        "HOPPER_PASS_ENV": "  MY_KEY   _empty2 NOT_SET ", "MY_KEY": "k", "_empty2": "",
+        "OTHER": "o"})
+    assert r.returncode == 0, r
+    got = world.servo.hosts()[0]["all_env"]
+    assert got["MY_KEY"] == "k" and got["_empty2"] == ""
+    assert not {"NOT_SET", "OTHER", "HOPPER_PASS_ENV"} & set(got)
+
+
+@pytest.mark.parametrize("word", ["ghp-s3cret", "KEY=s3cret", "1S3CRET", "s3cret.x",
+                                  "A,s3cret", "$s3cret", "s3crét"])
+def test_a_word_that_is_no_name_exits_2_before_anything(world, word):
+    world.ready("001-01")
+    before = remote_refs(world.repo.bare)
+    r = run_pass(world, "claude", {"HOPPER_PASS_ENV": f"MY_KEY {word}"})
+    assert r.returncode == 2, r
+    assert "HOPPER_PASS_ENV" in r.stderr
+    output = (r.stdout + r.stderr).lower()
+    assert word.lower() not in output and "s3cr" not in output and "my_key" not in output
+    assert world.servo.calls() == [] and world.servo.hosts() == []
+    assert remote_refs(world.repo.bare) == before
+    assert not (world.repo.work / ".hopper").exists()
+
+
+def test_a_valid_looking_word_is_never_printed_or_recorded(world):
+    world.ready("001-01")
+    r = run_pass(world, "claude", {"HOPPER_PASS_ENV": "ghp_s3cret"})
+    assert r.returncode == 0, r
+    record = (world.repo.work / ".hopper" / "passes.jsonl").read_text()
+    assert "ghp_s3cret" not in r.stdout + r.stderr + record
+

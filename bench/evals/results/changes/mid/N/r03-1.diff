@@ -1,0 +1,1062 @@
+=== README.md
+# hopper
+
+> Feeds ready work to your coding agents, one item at a time.
+
+**hopper** (noun): the funnel on a machine that feeds stock in at a steady rate.
+
+hopper is the dispatcher on the [AI Pegboard](https://github.com/ramboz/ai-pegboard)
+tool wall. It wakes on a schedule your agent host already provides, takes the next
+ready slice of work, checks it is safe to run unattended, claims it, launches the run,
+records what happened, and exits.
+
+> **Status: pre-alpha.** `hopper next`, `hopper claim` and `hopper run --once` are
+> built; a passed run is published as a draft pull request. The release plan
+> and the first spec are drafts waiting for the
+> owner's approval.
+
+```sh
+hopper claim 001-02            # or: python -m hopper claim 001-02 [--remote origin]
+```
+
+Run inside a clone. It creates `hopper/001-02` on the remote at the tip of the default
+branch with a create-only push ([ADR-0002](docs/decisions/adr-0002-claim-by-branch-push.md)).
+Exit 0 prints the branch; exit 1 prints `CLAIMED hopper/001-02` (someone holds it);
+exit 2 means a bad id or a git or remote failure, and no claim.
+
+## What the agent's environment holds
+
+Nobody watches a `hopper run`, so the agent it starts does not inherit your environment.
+It gets only:
+
+- `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`,
+  `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR` and `SERVO_LEDGER`;
+- `CLAUDE_CONFIG_DIR` for Claude Code, or `COPILOT_HOME` and `GH_HOST` for Copilot;
+- what servo's launch command sets itself.
+
+If the host needs more (an API key, a proxy setting), list the names in
+`HOPPER_PASS_ENV`, separated by spaces:
+
+```sh
+HOPPER_PASS_ENV="ANTHROPIC_API_KEY HTTPS_PROXY" hopper run --once --host claude --budget-usd 5
+```
+
+A word there that can't be a variable name stops the pass with exit 2 before anything is
+launched or claimed. hopper never prints the value.
+
+This limits variables only: the agent still runs as you, with your `HOME` and SSH agent.
+
+## Install
+
+Each host installs from this repository's marketplace files, or from a release zip
+(`hopper-<host>-vX.Y.Z.zip`; the first release will be v0.1.0):
+
+- **Claude Code:** `/plugin marketplace add ramboz/hopper`, then
+  `/plugin install hopper@hopper`. From a zip: extract `hopper-claude-vX.Y.Z.zip` and
+  run `claude --plugin-dir <extracted-dir>`.
+- **Codex:** `codex plugin marketplace add ramboz/hopper`, then
+  `codex plugin add hopper@hopper`. From a zip: extract `hopper-codex-vX.Y.Z.zip`, run
+  `codex plugin marketplace add <absolute-extracted-dir>`, then
+  `codex plugin add hopper@hopper`.
+- **GitHub Copilot CLI:** `copilot plugin marketplace add ramboz/hopper`, then
+  `copilot plugin install hopper@hopper`; or straight from the repo with
+  `copilot plugin install ramboz/hopper:hosts/copilot`.
+
+Each package carries the `hopper` CLI (`bin/hopper`) and one skill: how to run a pass,
+and how to wake hopper on that host's schedule (Claude Code Routines or `/loop`,
+Copilot CLI `/every`, Codex automations). A Codex automation can wake hopper, but in v0
+a pass never launches a Codex worker: servo reserves Codex launches for attended runs.
+From a clone, `python -m hopper` works too.
+
+## Where it sits
+
+```text
+TRIAGE    SHAPE     DESIGN    BUILD    PROVE    RUN       STEER
+coaster   shaper    vellum    jig      servo    hopper    gauge
+```
+
+- **jig** (v3) says which slices are ready and whether finished work is proven.
+- **servo** (v1) says whether a goal is safe to run unattended, caps and records spend,
+  and judges the outcome.
+- **The host** (Claude Code, GitHub Copilot CLI, Codex) runs the agent loop, sessions
+  and schedules.
+- **hopper** connects them, one pass at a time: choose, check, claim, launch, record.
+- **gauge** (coming soon) reports what happened. hopper never renders anything.
+
+## What hopper never does
+
+- Run or supervise the agent loop. The host does that.
+- Judge outcomes. servo does that.
+- Change a slice's status. jig does that, through commit trailers and CI.
+- Approve specs, criteria or readiness, or approve or merge pull requests. The only one
+  it will open is a draft, for a run servo passed
+  ([ADR-0003](docs/decisions/adr-0003-publish-passed-runs-as-drafts.md), slice 001-04).
+- Run as a daemon or keep a database.
+- Require a particular sandbox. A local git worktree is the default; isolated sandbox
+  services are opt-in hardening, never a dependency.
+
+See [ADR-0001](docs/decisions/adr-0001-hopper-boundaries.md) for the full boundary.
+
+=== hopper/run.py
+"""hopper run --once: one dispatch pass, then exit.
+
+Take ready, unclaimed slices in jig's order and ask servo's `ready.py launch` for each
+until one gives a launch command; claim that slice, run the command as-is in a new
+worktree on the claim branch, publish a passed run as a draft pull request (001-04),
+and record the pass in `.hopper/passes.jsonl` (a `started` line, then its end). A person
+runs `ready.py check` and `approve` beforehand; hopper never does (ADR-0001).
+
+Nobody watches the run, so it gets only the variables named below and in
+`$HOPPER_PASS_ENV`, plus what servo's command sets itself. jig, servo, git and gh keep
+hopper's whole environment.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from hopper import claim
+from hopper.publish import publish
+from hopper.next import NextError, eligible, env_command
+
+HOSTS = ("claude", "copilot", "codex")
+DEFAULT_SERVO = "ready.py"
+RUN_ID = "PEGBOARD_RUN_ID="
+AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+             "TMPDIR", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "SERVO_LEDGER")
+HOST_ENV = {"claude": ("CLAUDE_CONFIG_DIR",), "copilot": ("COPILOT_HOME", "GH_HOST")}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def agent_env(host):
+    """The environment the launched command starts from, or None if $HOPPER_PASS_ENV
+    holds a word that can't be a variable name."""
+    extra = os.environ.get("HOPPER_PASS_ENV", "").split()
+    if not all(ENV_NAME.fullmatch(name) for name in extra):
+        return None
+    names = (*AGENT_ENV, *HOST_ENV.get(host, ()), *extra)
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def servo(*args):
+    cmd = env_command("HOPPER_SERVO", DEFAULT_SERVO)
+    try:
+        return subprocess.run([*cmd, *args], capture_output=True, text=True)
+    except OSError as e:
+        raise NextError(f"servo not found ({cmd[0]}): {e.strerror or e}") from None
+
+
+def refusal(r):
+    lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
+    return lines[-1] if lines else f"ready.py launch exited {r.returncode} with no command"
+
+
+def run_id(argv):
+    """The run id in servo's `env ... PEGBOARD_RUN_ID=<id>` prefix, or None."""
+    if not argv or argv[0] != "env":
+        return None
+    for word in argv[1:]:
+        if word.startswith(RUN_ID):
+            return word[len(RUN_ID):]
+        if "=" not in word:
+            break
+    return None
+
+
+def release(root, host, rid, record):
+    """Return servo's reservation for a run that will not start (AC 11)."""
+    if rid is None:
+        return
+    unit = "--credits" if host == "copilot" else "--usd"
+    r = servo("spend", "record", "--target", root, "--run", rid, unit, "0")
+    if r.returncode != 0:
+        record["reasons"].append(f"spend release failed: {refusal(r)}")
+
+
+def write(root, record):
+    path = Path(root) / ".hopper" / "passes.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def say(message, err=False):
+    print(f"hopper: {message}", file=sys.stderr if err else sys.stdout)
+
+
+def main(host, caps, remote):
+    if host not in HOSTS:
+        say(f"--host must be one of {', '.join(HOSTS)}", err=True)
+        return 2
+    env = agent_env(host)
+    if env is None:  # never echo the value: it may be a token pasted by mistake
+        say("HOPPER_PASS_ENV must hold only variable names, separated by spaces "
+            "(its value is not shown)", err=True)
+        return 2
+    try:
+        root = claim.git("rev-parse", "--show-toplevel").strip()
+        slices = eligible(remote)
+    except (claim.GitError, NextError) as e:
+        say(str(e), err=True)
+        return 2
+    record = {"v": 1, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "slice": None, "host": host, "outcome": "nothing-ready", "reasons": [],
+              "branch": None, "run_id": None, "command": None, "exit": None,
+              "publish": None, "pr": None}
+    code, command = 0, None
+    try:
+        for slice_id, _ in slices:
+            r = servo("launch", "--target", root, "--goal", slice_id, "--host", host, *caps)
+            # The whole of stdout is the command: servo quotes the slice text into the
+            # prompt, so it spans several lines.
+            if r.returncode == 0 and r.stdout.strip():
+                command = r.stdout.strip()
+                break
+            why = refusal(r)
+            record["outcome"] = "launch-refused"
+            record["reasons"].append(f"{slice_id}: {why}")
+            if "(codex_refused)" in why:  # recurs for every slice: stop (AC 9)
+                print(why, file=sys.stderr)
+                record["slice"] = slice_id
+                code = 2
+                break
+    except NextError as e:
+        say(str(e), err=True)
+        record["reasons"].append(str(e))
+        code = 2
+    if command is None:
+        write(root, record)
+        for reason in record["reasons"]:
+            say(reason, err=True)
+        say(record["outcome"])
+        return code
+    branch = f"hopper/{slice_id}"
+    record["slice"] = slice_id
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:  # servo reserved spend for it: give it back (AC 11)
+        rid = next((w[len(RUN_ID):] for w in command.split() if w.startswith(RUN_ID)), None)
+        record.update(outcome="launch-failed", run_id=rid,
+                      reasons=[f"cannot parse servo's launch command: {e}", *record["reasons"]])
+        release(root, host, rid, record)
+        write(root, record)
+        say(f"launch-failed: {slice_id}: cannot parse servo's launch command: {e}", err=True)
+        return 2
+    rid = run_id(argv)
+    record["run_id"] = rid
+    won, detail = claim.take(slice_id, remote)
+    if won != claim.WON:
+        release(root, host, rid, record)
+        if won == claim.CLAIMED:
+            record["outcome"] = "claimed-elsewhere"
+        else:
+            record.update(outcome="claim-failed", reasons=[detail, *record["reasons"]])
+            code = 2
+        write(root, record)
+        say(f"{record['outcome']}: {slice_id}", err=code != 0)
+        return code
+    worktree = Path(root) / ".hopper" / "worktrees" / slice_id
+    try:
+        claim.git("worktree", "add", "--quiet", "-b", branch, str(worktree), detail)
+    except claim.GitError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", branch=branch,
+                      reasons=[f"worktree: {e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e}", err=True)
+        return 2
+    record.update(branch=branch, command=command)
+    write(root, {**record, "outcome": "started"})  # a killed pass leaves this (AC 13)
+    try:
+        record["exit"] = subprocess.run(argv, cwd=worktree, env=env).returncode
+        record["outcome"] = "launched"
+    except OSError as e:
+        release(root, host, rid, record)
+        record.update(outcome="launch-failed", command=None,
+                      reasons=[f"{argv[0]}: {e.strerror or e}", *record["reasons"]])
+        write(root, record)
+        say(f"launch-failed: {slice_id}: {e.strerror or e}", err=True)
+        return 2
+    done, pr, why, code = publish(servo, root, remote, worktree, slice_id, branch, detail,
+                                  rid, record["exit"])
+    record.update(publish=done, pr=pr, reasons=[*why, *record["reasons"]])
+    write(root, record)
+    say(f"launched {slice_id} on {branch} (run {rid}), exit {record['exit']}: {done}"
+        + (f" {pr}" if pr else ""))
+    for reason in why if code else []:
+        say(reason, err=True)
+    return code
+
+=== skills/hopper/SKILL.md
+---
+name: hopper
+description: Run one hopper dispatch pass (choose, claim, launch, record, exit) and set up this host's schedule to wake hopper. Use when the user says "claim this slice", "run a hopper pass", or "wake hopper on a schedule".
+---
+
+# hopper: one dispatch pass
+
+hopper takes one ready jig v3 slice per pass: it asks servo whether the slice may run
+unattended, claims it with a branch push, launches the command servo prints, records the
+outcome, and exits. It never runs the agent loop, judges outcomes, changes a slice's
+`status:`, approves or merges anything, or runs as a daemon.
+
+Run the CLI from inside a clone of the target repository. It finds jig with
+`$HOPPER_JIG` (default `jig`) and servo's `ready.py` with `$HOPPER_SERVO` (default
+`ready.py` on `PATH`).
+
+```sh
+{{HOPPER}} next --verbose                                  # which slice a pass would take
+{{HOPPER}} run --once --host claude --budget-usd 5         # one pass (Copilot: --credits N)
+{{HOPPER}} claim <NNN-MM>                                  # claim one slice by hand
+```
+
+- `run --once` takes ready, unclaimed slices in jig's order and asks
+  `ready.py launch` for each until one gives a command. A person must already have run
+  `ready.py check` and `ready.py approve` for the slice; hopper never runs either, so an
+  unapproved slice is refused and the pass moves on.
+- It then claims the slice, writes a `started` line to `.hopper/passes.jsonl`, runs
+  servo's command as-is in a new worktree under `.hopper/worktrees/`, and waits for it.
+- The agent does not get your whole environment. It gets only `HOME`, `USER`, `LOGNAME`,
+  `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `SSH_AUTH_SOCK`,
+  `XDG_CONFIG_HOME`, `GH_CONFIG_DIR` and `SERVO_LEDGER`, plus `CLAUDE_CONFIG_DIR`
+  (`--host claude`) or `COPILOT_HOME` and `GH_HOST` (`--host copilot`), plus what servo's
+  launch command sets. To pass more, such as an API key or proxy setting the host needs,
+  list the names (not the values) in `HOPPER_PASS_ENV`, separated by spaces. A word there
+  that can't be a variable name makes `run` exit 2 before anything is launched or claimed.
+- If the run exited 0, servo recorded `pass`, and the worktree is clean with new commits
+  on the claim branch, it pushes the claim branch (a normal push) and opens one draft
+  pull request with `gh pr create --draft`, using the login `gh` already has
+  (`$HOPPER_GH`, default `gh`). It never marks it ready, approves or merges it. Then it
+  appends the pass's final line, with `publish` and `pr`.
+- Exit 0 for every normal outcome (launched, all refused, claimed elsewhere, nothing
+  ready, nothing to publish); exit 2 for a failed push or draft, a bad host, servo's
+  Codex refusal, a bad `HOPPER_PASS_ENV`, a failed claim or launch, or a
+  jig, git or servo error.
+- `claim` exits 0 with the claim branch, 1 with `CLAIMED hopper/<NNN-MM>` (do not retry),
+  or 2 with nothing claimed.
+
+## Waking hopper on a schedule
+
+{{WAKE}}
+
+Keep each scheduled run to one pass: the schedule repeats, hopper does not loop.
+
+=== tests/conftest.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+def env(path_prefix=None):
+    e = dict(os.environ, **GIT_ENV)
+    e["HOPPER_PASS_ENV"] = " ".join(GIT_ENV)  # the fake host commits with these
+    e["PYTHONPATH"] = str(ROOT) + os.pathsep + e.get("PYTHONPATH", "")
+    if path_prefix:
+        e["PATH"] = str(path_prefix) + os.pathsep + e["PATH"]
+    return e
+
+
+def git(*args, cwd):
+    out = subprocess.run(["git", *args], cwd=cwd, env=env(), check=True,
+                         capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def hopper(*args, cwd, path_prefix=None, env_extra=None, keep_hopper_jig=True):
+    e = env(path_prefix)
+    if not keep_hopper_jig:
+        e.pop("HOPPER_JIG", None)
+    e.update(env_extra or {})
+    return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=cwd,
+                          env=e, capture_output=True, text=True, timeout=60)
+
+
+def start_hopper(*args, cwd):
+    return subprocess.Popen([sys.executable, "-m", "hopper", *args], cwd=cwd, env=env(),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def remote_ref(bare, ref):
+    """The SHA of ref on the bare remote, or None if it does not exist."""
+    out = git("for-each-ref", "--format=%(objectname)", ref, cwd=bare)
+    return out or None
+
+
+def remote_refs(bare):
+    return git("for-each-ref", "--format=%(refname) %(objectname)", cwd=bare)
+
+
+def commit(clone, name):
+    (Path(clone) / name).write_text(name)
+    git("add", name, cwd=clone)
+    git("commit", "-qm", name, cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A bare remote whose default branch is main, and a clone of it (`work`)."""
+    bare = tmp_path / "remote.git"
+    git("init", "-q", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    seed = tmp_path / "seed"
+    git("clone", "-q", str(bare), str(seed), cwd=tmp_path)
+    git("checkout", "-q", "-b", "main", cwd=seed)
+    commit(seed, "a")
+    git("push", "-q", "origin", "main", cwd=seed)
+    work = tmp_path / "work"
+    git("clone", "-q", str(bare), str(work), cwd=tmp_path)
+
+    class Repo:
+        pass
+
+    r = Repo()
+    r.tmp, r.bare, r.seed, r.work = tmp_path, bare, seed, work
+    r.tip = lambda: remote_ref(bare, "refs/heads/main")
+    return r
+
+
+def jig_status(*slices):
+    """`jig status --json` output (the v3.0.0-beta.12 shape) for (id, status) pairs."""
+    return {"version": 1, "specs": [{
+        "id": "001-x", "path": "docs/specs/001-x/spec.md", "status": "ready",
+        "release": None,
+        "slices": [{"id": i, "path": f"docs/specs/001-x/slice-{i}.md", "status": s,
+                    "repos": None, "spec_trailer": False, "review": None}
+                   for i, s in slices]}]}
+
+
+@pytest.fixture
+def jig(tmp_path):
+    """A fake jig: `status --json` prints what set() wrote; anything else exits 9."""
+    out = tmp_path / "jig-out"
+    script = tmp_path / "fakejig.py"
+    script.write_text(
+        "import sys\n"
+        f"OUT = {str(out)!r}\n"
+        "if sys.argv[1:] != ['status', '--json']:\n"
+        "    sys.exit(9)\n"
+        "data = open(OUT).read()\n"
+        "if data.startswith('EXIT:'):\n"
+        "    sys.stderr.write('jig: broken\\n'); sys.exit(int(data[5:]))\n"
+        "sys.stdout.write(data)\n")
+
+    class Jig:
+        cmd = f"{sys.executable} {script}"
+
+        def set(self, data):
+            out.write_text(data if isinstance(data, str) else json.dumps(data))
+
+    return Jig()
+
+
+FAKE_SERVO = r'''#!PYTHON
+"""Fake servo ready.py: the v1.0.0-beta.3 launch and spend surface, scripted by a JSON
+config. Every call is logged to calls.jsonl."""
+import json, shlex, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+config = json.loads((HOME / "servo.json").read_text())
+args = sys.argv[1:]
+with open(HOME / "calls.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\n")
+ledger = HOME / "ledger.json"
+book = json.loads(ledger.read_text()) if ledger.exists() else {}
+
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def refuse(code, msg):
+    print(f"ready: refused ({code}): {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+if args[0] == "launch":
+    goal, host = opt("--goal"), opt("--host")
+    if host == "codex" and "--allow-codex" not in args:
+        refuse("codex_refused", "unattended Codex has no native spend cap; "
+                                "pass --allow-codex only for an attended run")
+    rule = config.get(goal, {})
+    if "refuse" in rule:
+        refuse(rule["refuse"], f"{goal} refused for testing")
+    for cmd in rule.get("before", []):
+        __import__("subprocess").run(cmd, check=True)
+    run_id = f"run{goal.replace('-', '')}"
+    cap = opt("--budget-usd") or opt("--credits")
+    book[run_id] = {"goal": goal, "reserved": float(cap), "settled": None,
+                    "end": rule.get("end", "pass")}
+    ledger.write_text(json.dumps(book))
+    objective = rule.get("objective", f"objective {goal}")
+    if host == "claude":
+        cmd = [host, "-p", objective, "--max-budget-usd", cap]
+    else:
+        cmd = [host, "-p", objective, "--max-ai-credits", cap]
+    prefix = [] if rule.get("no_prefix") else [
+        "env", "PEGBOARD_UNATTENDED=1", f"PEGBOARD_RUN_ID={run_id}"]
+    print(rule.get("raw") or " ".join(shlex.quote(p) for p in prefix + cmd))
+elif args[:2] == ["spend", "record"]:
+    run_id = opt("--run")
+    if run_id not in book:
+        refuse("unknown_run", f"no launched run {run_id!r}")
+    book[run_id]["settled"] = float(opt("--usd") or opt("--credits"))
+    ledger.write_text(json.dumps(book))
+    print(f"ready: recorded spend for run {run_id}")
+elif args[:2] == ["spend", "status"]:
+    if config.get("status_raw") is not None:  # a broken status, verbatim
+        print(config["status_raw"])
+        sys.exit(config.get("status_exit", 0))
+    spent = sum(r["reserved"] if r["settled"] is None else r["settled"]
+                for r in book.values())
+    # The real v1 shape (ready.py cmd_spend): runs is a list of objects.
+    print(json.dumps({"ledger": str(ledger), "ceiling": {},
+                      "spent": {"usd": spent, "credits": 0},
+                      "remaining": {"usd": None, "credits": None}, "unknown_runs": 0,
+                      "runs": [{"run_id": k, "goal": r["goal"], "reserved": r["reserved"],
+                                "settled": r["settled"], "end": r.get("end")}
+                               for k, r in book.items()]}, indent=2))
+else:
+    refuse("unexpected", " ".join(args))
+'''
+
+FAKE_HOST = r'''#!PYTHON
+"""Fake host CLI: logs its argv, cwd, branch and PEGBOARD_* env, then exits HOST_EXIT."""
+import json, os, subprocess, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True, text=True).stdout.strip()
+with open(HOME / "host.jsonl", "a") as log:
+    log.write(json.dumps({"argv": [Path(sys.argv[0]).name] + sys.argv[1:],
+                          "cwd": os.getcwd(), "branch": branch,
+                          "env": {k: v for k, v in os.environ.items()
+                                  if k.startswith("PEGBOARD_")},
+                          "environ": dict(os.environ)}) + "\n")
+actions = HOME / "host-actions.json"
+for act in (json.loads(actions.read_text()) if actions.exists() else []):
+    if act == "commit":
+        Path("work.txt").write_text("built\n")
+        subprocess.run(["git", "add", "work.txt"], check=True)
+        subprocess.run(["git", "commit", "-qm", "feat(calc): the work"], check=True)
+    elif act == "untracked":
+        Path("stray.txt").write_text("x\n")
+    elif act == "modified":
+        Path("work.txt").write_text("changed\n")
+    elif act == "detach":
+        subprocess.run(["git", "checkout", "-q", "--detach"], check=True)
+    elif act == "sleep":
+        import time
+        time.sleep(60)
+    elif isinstance(act, list):
+        subprocess.run(act, check=True)
+code = HOME / "host-exit"
+sys.exit(int(code.read_text()) if code.exists() else 0)
+'''
+
+FAKE_GH = r'''#!PYTHON
+"""Fake gh: `pr list` and `pr create`, scripted by gh.json; every call is logged."""
+import json, sys
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+path = HOME / "gh.json"
+config = json.loads(path.read_text()) if path.exists() else {}
+with open(HOME / "gh.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1:3] == ["pr", "list"]:
+    if config.get("list_fail"):
+        print("gh: not logged in", file=sys.stderr); sys.exit(4)
+    print("\n".join(config.get("open", [])))
+elif sys.argv[1:3] == ["pr", "create"]:
+    if config.get("create_fail"):
+        print(config["create_fail"], file=sys.stderr); sys.exit(1)
+    print("https://github.com/acme/calc/pull/7")
+else:
+    print("unexpected gh call", file=sys.stderr); sys.exit(9)
+'''
+
+
+@pytest.fixture
+def servo(tmp_path):
+    """Fake `ready.py`, `claude` and `copilot` on a bin dir; read back what they saw."""
+    home = tmp_path / "fakes"
+    bindir = home / "bin"
+    bindir.mkdir(parents=True)
+    for name, body in (("ready.py", FAKE_SERVO), ("claude", FAKE_HOST),
+                       ("copilot", FAKE_HOST), ("gh", FAKE_GH)):
+        path = bindir / name
+        path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1))
+        path.chmod(0o755)
+    (home / "servo.json").write_text("{}")
+
+    class Servo:
+        bin = bindir
+
+        def configure(self, **rules):
+            (home / "servo.json").write_text(json.dumps(rules))
+
+        def host_exit(self, code):
+            (home / "host-exit").write_text(str(code))
+
+        def host_actions(self, *actions):
+            (home / "host-actions.json").write_text(json.dumps(list(actions)))
+
+        def gh(self, **config):
+            (home / "gh.json").write_text(json.dumps(config))
+
+        def status(self, raw, code=0):
+            data = json.loads((home / "servo.json").read_text())
+            data.update(status_raw=raw, status_exit=code)
+            (home / "servo.json").write_text(json.dumps(data))
+
+        def gh_calls(self):
+            path = home / "gh.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def calls(self):
+            path = home / "calls.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def hosts(self):
+            path = home / "host.jsonl"
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def ledger(self):
+            path = home / "ledger.json"
+            return json.loads(path.read_text()) if path.exists() else {}
+
+    return Servo()
+
+
+@pytest.fixture
+def world(repo, jig, servo):
+    """A clone with a remote, a fake jig, and fake servo and hosts on PATH."""
+    class World:
+        pass
+
+    w = World()
+    w.repo, w.jig, w.servo = repo, jig, servo
+    w.ready = lambda *ids: jig.set(jig_status(*[(i, "ready") for i in ids]))
+    return w
+
+=== tests/test_run.py
+"""Slice 001-03: hopper run --once."""
+
+import json
+import shlex
+from pathlib import Path
+
+import pytest
+
+from conftest import git, hopper, jig_status, remote_ref, remote_refs
+
+PASSES = Path(".hopper") / "passes.jsonl"
+
+
+def run_pass(w, *args, host="claude", caps=("--budget-usd", "5")):
+    host_args = ("--host", host) if host else ()
+    return hopper("run", "--once", *host_args, *caps, *args, cwd=w.repo.work,
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd})
+
+
+def all_records(w):
+    path = Path(w.repo.work) / PASSES
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def records(w):
+    """The line each pass ends with (001-04 AC 13 adds a `started` line before it)."""
+    return [r for r in all_records(w) if r["outcome"] != "started"]
+
+
+def launches(w):
+    return [c for c in w.servo.calls() if c[0] == "launch"]
+
+
+def releases(w):
+    return [c for c in w.servo.calls() if c[:2] == ["spend", "record"]]
+
+
+def claims(w):
+    return [line.split()[0] for line in remote_refs(w.repo.bare).splitlines()
+            if line.startswith("refs/heads/hopper/")]
+
+
+# AC 1: asks `ready.py launch` (never check or approve) for ready, unclaimed slices.
+def test_launch_is_asked_with_target_goal_host_and_cap(world):
+    world.ready("001-01")
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    target = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert launches(world) == [["launch", "--target", target, "--goal", "001-01",
+                                "--host", "claude", "--budget-usd", "5"]]
+    assert not [c for c in world.servo.calls() if c[0] in ("check", "approve")]
+
+
+def test_draft_done_and_claimed_slices_are_not_offered_to_servo(world):
+    world.jig.set(jig_status(("001-01", "draft"), ("001-02", "done"), ("001-03", "ready"),
+                             ("001-04", "ready")))
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-03", cwd=world.repo.seed)
+    assert run_pass(world).returncode == 0
+    assert [c[4] for c in launches(world)] == ["001-04"]
+
+
+# AC 2: a refused slice is skipped for the next; all refused -> recorded, exit 0.
+def test_a_refused_slice_moves_on_to_the_next(world):
+    world.ready("001-01", "001-02")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert [c[4] for c in launches(world)] == ["001-01", "001-02"]
+    assert claims(world) == ["refs/heads/hopper/001-02"]
+    assert [h["argv"][0] for h in world.servo.hosts()] == ["claude"]
+    assert records(world)[0]["slice"] == "001-02"
+
+
+def test_every_slice_refused_records_each_refusal(world):
+    world.ready("001-01", "001-02")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"},
+                             "001-02": {"refuse": "spend_ceiling_exhausted"}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert claims(world) == [] and world.servo.hosts() == []
+    rec = records(world)
+    assert len(rec) == 1
+    assert rec[0]["outcome"] == "launch-refused" and rec[0]["slice"] is None
+    assert len(rec[0]["reasons"]) == 2
+    assert rec[0]["reasons"][0].startswith("001-01: ready: refused (unapproved_ready)")
+    assert rec[0]["reasons"][1].startswith("001-02: ready: refused (spend_ceiling_exhausted)")
+    assert rec[0]["branch"] is rec[0]["command"] is rec[0]["run_id"] is rec[0]["exit"] is None
+
+
+def test_nothing_ready_calls_no_servo(world):
+    world.jig.set(jig_status(("001-01", "draft")))
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert world.servo.calls() == []
+    assert records(world)[0]["outcome"] == "nothing-ready"
+
+
+# AC 3: claim only after a launch command; claimed elsewhere -> nothing launched.
+def test_claim_comes_after_the_launch_command(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    run_pass(world)
+    assert claims(world) == []
+
+
+def test_claimed_elsewhere_launches_nothing(world):
+    world.ready("001-01")
+    # Another worker claims the slice while servo is preparing this pass's launch.
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert world.servo.hosts() == []
+    rec = records(world)[0]
+    assert rec["outcome"] == "claimed-elsewhere" and rec["slice"] == "001-01"
+    assert rec["command"] is None and rec["exit"] is None
+
+
+# AC 4 and AC 12: servo's command runs as-is, prefix intact, in a worktree on the claim.
+def test_the_printed_command_runs_as_is_in_a_worktree_on_the_claim_branch(world):
+    world.ready("001-01")
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (host,) = world.servo.hosts()
+    assert host["argv"] == ["claude", "-p", "objective 001-01", "--max-budget-usd", "5"]
+    assert host["env"] == {"PEGBOARD_UNATTENDED": "1", "PEGBOARD_RUN_ID": "run00101"}
+    assert host["branch"] == "hopper/001-01"
+    top = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert Path(host["cwd"]).resolve() != Path(top).resolve()
+    assert git("rev-parse", "HEAD", cwd=host["cwd"]) == remote_ref(
+        world.repo.bare, "refs/heads/hopper/001-01")
+
+
+def test_hopper_adds_no_env_of_its_own(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"no_prefix": True}})
+    assert run_pass(world).returncode == 0
+    (host,) = world.servo.hosts()
+    assert host["env"] == {}
+    assert records(world)[0]["run_id"] is None
+
+
+def test_an_outer_run_id_is_not_passed_on(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "PEGBOARD_RUN_ID": "outer"})
+    assert r.returncode == 0, r
+    assert world.servo.hosts()[0]["env"]["PEGBOARD_RUN_ID"] == "run00101"
+
+
+# AC 5 and AC 13: one JSON line per pass, with the run id from servo's prefix.
+def test_a_launched_pass_is_recorded(world):
+    world.ready("001-01")
+    world.servo.host_exit(3)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (rec,) = records(world)
+    printed = launch_line(world)
+    assert rec == {**rec, "v": 1, "slice": "001-01", "host": "claude", "outcome": "launched",
+                   "branch": "hopper/001-01", "run_id": "run00101", "command": printed,
+                   "exit": 3, "reasons": ["the run exited 3"], "publish": "not-passed",
+                   "pr": None}
+    assert rec["at"].endswith("Z") and "T" in rec["at"]
+    assert run_pass(world).returncode == 0  # a second pass appends a second line
+    assert len(records(world)) == 2
+
+
+def launch_line(world):
+    a = ["env", "PEGBOARD_UNATTENDED=1", "PEGBOARD_RUN_ID=run00101", "claude", "-p",
+         "objective 001-01", "--max-budget-usd", "5"]
+    return " ".join(shlex.quote(x) for x in a)
+
+
+# AC 6: never the default branch, never a status change.
+def test_a_pass_leaves_the_default_branch_and_slice_status_alone(world):
+    world.ready("001-01")
+    before = remote_ref(world.repo.bare, "refs/heads/main")
+    tracked = git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work)
+    assert run_pass(world).returncode == 0
+    assert remote_ref(world.repo.bare, "refs/heads/main") == before
+    assert [line.split()[0] for line in remote_refs(world.repo.bare).splitlines()] == [
+        "refs/heads/hopper/001-01", "refs/heads/main"]
+    assert git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work) == tracked
+
+
+# AC 7: at most one slice launched per invocation.
+def test_one_launch_per_pass(world):
+    world.ready("001-01", "001-02", "001-03")
+    assert run_pass(world).returncode == 0
+    assert len(launches(world)) == 1 and len(world.servo.hosts()) == 1
+    assert claims(world) == ["refs/heads/hopper/001-01"]
+
+
+# AC 8: host and cap pass through; a bad host exits 2 before servo; never --allow-codex.
+def test_copilot_and_credits_pass_through(world):
+    world.ready("001-01")
+    r = run_pass(world, host="copilot", caps=("--credits", "40"))
+    assert r.returncode == 0, r
+    assert launches(world)[0][-4:] == ["--host", "copilot", "--credits", "40"]
+    assert world.servo.hosts()[0]["argv"][0] == "copilot"
+
+
+@pytest.mark.parametrize("host", ["vscode", "Claude", ""])
+def test_unknown_host_exits_2_before_servo(world, host):
+    world.ready("001-01")
+    r = run_pass(world, "--host", host, host=None)
+    assert r.returncode == 2, r
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+def test_never_allow_codex(world):
+    world.ready("001-01")
+    run_pass(world, host="codex", caps=())
+    assert all("--allow-codex" not in c for c in world.servo.calls())
+
+
+# AC 9: servo's Codex refusal printed as-is, recorded, exit 2, no other slice tried.
+def test_codex_refusal_stops_the_pass(world):
+    world.ready("001-01", "001-02")
+    r = run_pass(world, host="codex", caps=())
+    assert r.returncode == 2, r
+    assert ("ready: refused (codex_refused): unattended Codex has no native spend cap; "
+            "pass --allow-codex only for an attended run") in r.stderr
+    assert len(launches(world)) == 1
+    assert claims(world) == [] and world.servo.hosts() == []
+    rec = records(world)[0]
+    assert rec["outcome"] == "launch-refused" and rec["slice"] == "001-01"
+    assert rec["reasons"] == ["001-01: ready: refused (codex_refused): unattended Codex "
+                              "has no native spend cap; pass --allow-codex only for an "
+                              "attended run"]
+
+
+# AC 11: a launch command not run releases its reservation.
+def test_claimed_elsewhere_releases_the_reservation(world):
+    world.ready("001-01")
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    run_pass(world)
+    target = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert releases(world) == [["spend", "record", "--target", target, "--run", "run00101",
+                                "--usd", "0"]]
+    assert world.servo.ledger()["run00101"]["settled"] == 0.0
+
+
+def test_a_copilot_release_is_in_credits(world):
+    world.ready("001-01")
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    run_pass(world, host="copilot", caps=("--credits", "40"))
+    assert releases(world)[0][-2:] == ["--credits", "0"]
+
+
+def test_a_failed_claim_push_releases_and_exits_2(world):
+    world.ready("001-01")
+    hook = world.repo.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'no hopper branches here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert world.servo.hosts() == []
+    assert [c[5] for c in releases(world)] == ["run00101"]
+    rec = records(world)[0]
+    assert rec["outcome"] == "claim-failed" and rec["slice"] == "001-01"
+    assert rec["reasons"] and rec["exit"] is None
+
+
+def test_a_launched_run_is_not_released(world):
+    world.ready("001-01")
+    assert run_pass(world).returncode == 0
+    assert releases(world) == []
+    assert world.servo.ledger()["run00101"]["settled"] is None
+
+
+# Errors before any servo call exit 2 and change nothing.
+def test_jig_failure_exits_2(world):
+    world.jig.set("EXIT:4")
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+# B-multiline-launch-command: servo v1.0.0-beta.3 puts the slice text in the prompt, so
+# its launch line spans several lines (found by a real pass, 2026-12-19).
+OBJECTIVE = ("Build jig slice 001-01 (docs/specs/001-x/slice-001-01.md). Its acceptance "
+             "criteria are the contract.\n\n# 001-01: Subtract\n\n## Acceptance Criteria"
+             "\n\n1. it's `calc.subtract(5, 3)` == 2.\n")
+
+
+def test_a_multi_line_launch_command_runs_whole(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"objective": OBJECTIVE}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (host,) = world.servo.hosts()
+    assert host["argv"] == ["claude", "-p", OBJECTIVE, "--max-budget-usd", "5"]
+    assert host["env"]["PEGBOARD_RUN_ID"] == "run00101"
+    rec = records(world)[0]
+    assert rec["outcome"] == "launched" and rec["run_id"] == "run00101"
+    assert shlex.split(rec["command"])[3:] == host["argv"]
+
+
+def test_an_unparseable_launch_command_releases_and_exits_2(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {
+        "raw": "env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=run00101 claude -p 'unclosed"}})
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert world.servo.hosts() == [] and claims(world) == []
+    assert [c[5] for c in releases(world)] == ["run00101"]
+    rec = records(world)[0]
+    assert rec["outcome"] == "launch-failed" and rec["run_id"] == "run00101"
+
+
+# B-blank-hopper-jig, the same pattern in $HOPPER_SERVO.
+def test_blank_hopper_servo_means_the_default(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "  "})
+    assert r.returncode == 0, r
+    assert len(launches(world)) == 1
+
+
+def test_malformed_hopper_servo_exits_2(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "ready.py 'x"})
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert "HOPPER_SERVO" in r.stderr
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+# The agent gets a listed set of variables, not hopper's whole environment.
+COMMON = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+          "TMPDIR", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "SERVO_LEDGER")
+BY_HOST = {"claude": ("CLAUDE_CONFIG_DIR",), "copilot": ("COPILOT_HOME", "GH_HOST")}
+UNLISTED = ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID", "PEGBOARD_OTHER", "HOPPER_JIG")
+
+
+def run_with_env(w, extra, host="claude"):
+    caps = ("--budget-usd", "5") if host == "claude" else ("--credits", "40")
+    return hopper("run", "--once", "--host", host, *caps, cwd=w.repo.work,
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd, **extra})
+
+
+def given(w):
+    """Values for every listed name (PATH and HOME stay real) and some unlisted ones."""
+    names = (*COMMON, *BY_HOST["claude"], *BY_HOST["copilot"], *UNLISTED)
+    values = {n: f"value-of-{n}" for n in names if n not in ("PATH", "HOME", "HOPPER_JIG")}
+    values.update({n: "C" for n in ("LANG", "LC_ALL", "LC_CTYPE")})
+    values["TMPDIR"] = str(w.repo.tmp)
+    return values
+
+
+@pytest.mark.parametrize("host", ["claude", "copilot"])
+def test_the_agent_gets_only_the_listed_variables(world, host):
+    world.ready("001-01")
+    values = given(world)
+    r = run_with_env(world, {**values, "HOPPER_PASS_ENV": ""}, host=host)
+    assert r.returncode == 0, r
+    env = world.servo.hosts()[0]["environ"]
+    listed = {*COMMON, *BY_HOST[host]}
+    assert set(env) <= listed | {"PEGBOARD_UNATTENDED", "PEGBOARD_RUN_ID"}
+    assert listed <= set(env)
+    assert all(env[n] == values[n] for n in listed if n in values)
+    assert env["PEGBOARD_RUN_ID"] == "run00101"
+
+
+def test_hopper_pass_env_adds_names(world):
+    world.ready("001-01")
+    r = run_with_env(world, {"ANTHROPIC_API_KEY": "k", "GH_TOKEN": "t", "EMPTY_ONE": "",
+                             "HOPPER_PASS_ENV": "  ANTHROPIC_API_KEY  EMPTY_ONE NOT_SET "})
+    assert r.returncode == 0, r
+    env = world.servo.hosts()[0]["environ"]
+    assert env["ANTHROPIC_API_KEY"] == "k" and env["EMPTY_ONE"] == ""
+    assert "GH_TOKEN" not in env and "NOT_SET" not in env
+
+
+@pytest.mark.parametrize("word", ["sk-ant-pasted-secret", "GH_TOKEN=pasted-secret",
+                                  "1PASTED", "A,B", "$PASTED", "PASTÉ"])
+def test_a_bad_word_in_hopper_pass_env_stops_before_anything(world, word):
+    world.ready("001-01")
+    r = run_with_env(world, {"HOPPER_PASS_ENV": f"GH_TOKEN {word}"})
+    assert r.returncode == 2, r
+    assert "HOPPER_PASS_ENV" in r.stderr
+    assert word not in r.stdout + r.stderr
+    assert world.servo.calls() == [] and world.servo.hosts() == [] and claims(world) == []
+    assert all_records(world) == []
+
