@@ -12,13 +12,16 @@ the browser in walls of its own, and the script says what Chrome would say: `Dev
 
 ## Acceptance Criteria
 
-1. **The setting.** `hopper.json` may have `browser`:
+1. **The setting.** `hopper.json` may have `test_environment`, with the kind `browser` in it:
 
    ```json
-   "browser": {"path": "~/browsers/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
+   "test_environment": {
+     "browser": {"path": "~/browsers/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
+   }
    ```
 
-   `env` is optional, with this value. Without `browser`, nothing more is started, and the walls are exactly as today. Refused by name, as other wrong settings are today:
+   `env` is optional, with this value. Without `test_environment`, or with an empty one, nothing more is started, and the walls are exactly as today. Refused by name, as other wrong settings are today:
+   - any other kind than `browser`;
    - `browser` without `"local_servers": true`;
    - a `path` whose file isn't named `chrome-headless-shell`, or whose folder has a name that doesn't begin with `chrome-headless-shell`. So nobody names a folder that has other things in it;
    - an `env` that isn't made of capital letters, digits and `_`, or that hopper sets itself for a worker, such as `PATH` or `HOME`.

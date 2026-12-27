@@ -30,11 +30,13 @@ before the slice changes it everywhere.
 
 ## What the owner decides
 
-- **[ADR-0007](../../decisions/adr-0007-a-browser-beside-the-worker.md):** whether there may be such an opening at all.
+- **[ADR-0007](../../decisions/adr-0007-a-test-environment-beside-the-worker.md):** whether there may be a test environment beside the worker at all, and the rules for each kind. This spec builds the first kind, a browser.
 - **The limit of 1400 lines.**
 
 ## Not in scope
 
+- Other kinds, such as an Android emulator. ADR-0007 says what each needs first.
+- SDKs in `~/Library`, which `tools` refuses. A project that needs one gets a slice for it.
 - Linux, the full Chrome, Firefox and WebKit.
 - Installing the browser. The owner does that once.
 - Pages on the internet. The browser reaches this computer only, also if `hosts` names some.
