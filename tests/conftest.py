@@ -63,6 +63,9 @@ sys.exit(code)
 '''
 
 # Keeps pull requests in github.json beside it, and merges into the remote. gh.py beside it may change `answer`, or `refuse(why)`.
+# Asked for the `statusCheckRollup` of a pull request, all its checks, it says that all is well. others.py beside it may change that `answer`, a list,
+# or `refuse(why)`: it knows the pull request `number`, its `commit`, and `asked`, how often this was asked for that commit. It is no call, as it
+# changes nothing, and stands in others.jsonl.
 GH = '''
 import fcntl, json, os, pathlib, subprocess, sys
 here = pathlib.Path(__file__).resolve().parent
@@ -80,6 +83,25 @@ def save():
     (here / "github.new").replace(state)
 data = json.loads(state.read_text()) if state.exists() else {"calls": [], "pulls": []}
 args = sys.argv[1:]
+if args[:2] == ["pr", "view"]:
+    assert args[args.index("--json") + 1] == "statusCheckRollup", args
+    number = int(next(a for a in args[2:] if a.split("/")[-1].isdigit()).split("/")[-1])
+    commit = git("rev-parse", data["pulls"][number - 1]["head"])
+    with (here / "others.jsonl").open("a+") as f:
+        f.write(json.dumps([number, commit]) + "\\n")
+        f.seek(0)
+        asked = sum(json.loads(x) == [number, commit] for x in f)
+    def check(name, how="SUCCESS", workflow="CI", minute=0):  # how it ended, or its status if it hasn't
+        ended = how not in ("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED")
+        return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": "COMPLETED" if ended else how, "conclusion": how if ended else "",
+                "startedAt": f"2026-12-26T10:{minute:02}:00Z", "completedAt": "2026-12-26T11:00:00Z", "detailsUrl": "https://github.example/job"}
+    def status(context, state="SUCCESS"):
+        return {"__typename": "StatusContext", "context": context, "state": state, "startedAt": "2026-12-26T10:00:00Z", "targetUrl": ""}
+    answer = [check("servo", workflow="servo"), check("unclaimed", "SKIPPED", "servo"), status("servo-review")]
+    if (here / "others.py").exists():
+        exec((here / "others.py").read_text())
+    print(json.dumps({"statusCheckRollup": answer}))
+    sys.exit()
 if args[:2] == ["pr", "ready"]:
     method, path, parts, sent = "READY", args[2], ["ready", args[2].split("/")[-1]], None
 else:
@@ -101,7 +123,7 @@ answer, merge = {}, False
 if path == "user":
     answer = {"login": "bob"}
 elif not parts:
-    answer = {"permissions": {"push": True}}
+    answer = {"permissions": {"push": True}, "html_url": "https://github.example/bob/shop"}
 elif parts == ["pulls"] and method == "GET":
     head = path.split("head=")[1].split("&")[0].split(":")[1]
     answer = [p for p in data["pulls"] if p["head"] == head and p["state"] == "open"]
@@ -306,6 +328,10 @@ class World:
 
     def gh(self, code):
         (self.bin / "gh.py").write_text(code)
+
+    def others(self, code):
+        """What GitHub says of the checks beside servo's: `answer.append(check("test", "FAILURE"))`, say."""
+        (self.bin / "others.py").write_text(code)
 
     def events(self, *what):
         return [e for e in self.log if e["what"] in what]
