@@ -1,0 +1,184 @@
+diff --git a/README.md b/README.md
+index ee5cde6..24f37ee 100644
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,8 @@ that time. The tests run with `pytest`.
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing stop S001` | stops the sale of it |
++| `sailing start S001` | sells it again |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -61,6 +63,9 @@ Only a booking with the status `booked` can be moved or cancelled.
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+ 
++**Stopping.** While a sailing is stopped, nobody can book it, move to it or join its waiting list, and `sailing list` shows it as `stopped`. Everything else goes on: parties
++already waiting still get places as they come free, and pay for them. An import refuses a line without `rates` for it, but still reads lines that have them.
++
+ **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..0f1b4e8 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -35,7 +35,8 @@ def cmd_sailing_list(data, now, args):
+     lines = []
+     for s in sailings.listing(data, now, args.on and base.parse_day(args.on), args.all):
+         seats, deck = bookings.room(data, s)
+-        line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {s['status']}"
++        status = "stopped" if s["status"] == "open" and s.get("stopped") else s["status"]
++        line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {status}"
+         if s["departs"] != s["advertised"]:
+             line += f"  was {show_time(s['advertised'])}"
+         lines.append(line)
+@@ -47,6 +48,16 @@ def cmd_sailing_delay(data, now, args):
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
++def cmd_sailing_stop(data, now, args):
++    sailings.set_stopped(data, now, args.sailing, True)
++    return [f"{args.sailing} stopped"]
++
++
++def cmd_sailing_start(data, now, args):
++    sailings.set_stopped(data, now, args.sailing, False)
++    return [f"{args.sailing} started"]
++
++
+ def cmd_sailing_cancel(data, now, args):
+     count, cents = desk.cancel_sailing(data, now, args.sailing)
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+@@ -191,7 +202,8 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
+-    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
++    for name, run in (("stop", cmd_sailing_stop), ("start", cmd_sailing_start), ("cancel", cmd_sailing_cancel),
++                      ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+     fare = add_group("fare")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..8d01351 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -15,6 +15,7 @@ def check_bookable(sailing, now):
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
++    sailings.check_selling(sailing)
+     if waitlist.waiting(data, sailing["id"]):
+         raise SkerryError(f"{sailing['id']} has a waiting list")
+     if not bookings.fits(data, sailing, party, vehicle):
+@@ -34,6 +35,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     sailing = store.find(data["sailings"], sid, "sailing")
+     if wait:
+         check_bookable(sailing, now)
++        sailings.check_selling(sailing)
+     else:
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..c231f8d 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, fares, sailings, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -79,6 +79,7 @@ def _booking(data, now, row):
+     elif row.get("payments") or row.get("paid"):
+         raise SkerryError("money without rates")
+     else:
++        sailings.check_selling(sailing)  # a line without rates is a new sale
+         booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+         bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+     return store.upgrade_booking(booking)
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..dc7a09c 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -23,6 +23,21 @@ def check_open(sailing):
+         raise SkerryError(f"{sailing['id']} is {sailing['status']}")
+ 
+ 
++def check_selling(sailing):
++    if sailing.get("stopped"):
++        raise SkerryError(f"{sailing['id']} is stopped")
++
++
++def set_stopped(data, now, sid, stopped):
++    """Stops the sale of a sailing, or starts it again."""
++    sailing = store.find(data["sailings"], sid, "sailing")
++    check_open(sailing)
++    if sailing.get("stopped", False) == stopped:
++        raise SkerryError(f"{sid} is {'stopped already' if stopped else 'not stopped'}")
++    sailing["stopped"] = stopped
++    store.note(data, now, "stop" if stopped else "start", sid)
++
++
+ def delay(data, now, sid, minutes):
+     sailing = store.find(data["sailings"], sid, "sailing")
+     check_open(sailing)
+diff --git b/tests/test_stop.py b/tests/test_stop.py
+new file mode 100644
+index 0000000..e4a2469
+--- /dev/null
++++ b/tests/test_stop.py
+@@ -0,0 +1,47 @@
++from tests.helpers import Case
++
++
++class Stopping(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_no_booking_moving_or_waiting(self):
++        self.book("S002", "Ada Holm")
++        self.ok("sailing", "stop", "S001")
++        for command in (("book", "S001", "--name", "Bo", "--contact", "x"),
++                        ("book", "S001", "--name", "Bo", "--contact", "x", "--wait"),
++                        ("change", "B0001", "S001")):
++            self.assertIn("S001 is stopped", self.refused(*command))
++        self.assertIn("stopped", self.ok("sailing", "list").splitlines()[0])
++        self.ok("sailing", "start", "S001")
++        self.assertIn("open", self.ok("sailing", "list").splitlines()[0])
++        self.ok("change", "B0001", "S001")
++
++    def test_the_rest_goes_on(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 2)
++        self.book("S001", "Cleo Strand", 2, "--wait")
++        self.ok("sailing", "stop", "S001")
++        self.ok("quote", "S001")
++        self.ok("sailing", "delay", "S001", 10)
++        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002"))
++        self.ok("change", "B0001", "S002")
++        self.ok("checkin", "B0003", now="2031-05-01 09:00")
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++
++    def test_stop_and_start_refusals(self):
++        self.refused("sailing", "start", "S001")
++        self.ok("sailing", "stop", "S001")
++        self.refused("sailing", "stop", "S001")
++        self.refused("sailing", "stop", "S009", code=3)
++        self.ok("sailing", "cancel", "S001")
++        self.refused("sailing", "start", "S001")
++
++    def test_import(self):
++        file = self.folder / "in.csv"
++        self.ok("sailing", "stop", "S001")
++        file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,1\n")
++        self.assertIn("stopped", self.refused("import", file))
++        file.write_text("sailing,name,contact,adults,rates\nS001,Ada Holm,x,1,adult=1250\n")
++        self.ok("import", file)
