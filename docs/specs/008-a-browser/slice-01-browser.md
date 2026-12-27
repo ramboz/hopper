@@ -1,6 +1,6 @@
 ---
 status: ready
-needs: [007-02, 007-03, 007-04]
+needs: [007-03, 007-04]
 ---
 
 # 008-01: Tests that need a browser
