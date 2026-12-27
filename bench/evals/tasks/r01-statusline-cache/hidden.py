@@ -18,6 +18,10 @@ if _by:
     _time, _ns, _real = time.time, time.time_ns, datetime.datetime
     time.time = lambda: _time() + _by
     time.time_ns = lambda: _ns() + int(_by * 1e9)
+    for _name in ("gmtime", "localtime", "ctime"):
+        setattr(time, _name, lambda t=None, _f=getattr(time, _name): _f(time.time() if t is None else t))
+    _strf = time.strftime
+    time.strftime = lambda f, t=None: _strf(f, time.localtime() if t is None else t)
     class datetime_(_real):
         @classmethod
         def now(cls, tz=None):
@@ -73,7 +77,7 @@ class Shop:
             (tmp / name).mkdir()
         self.slow(0)
         self.spent(1.5)
-        self.env = {**os.environ, "HOME": str(tmp / "home"), "XDG_CACHE_HOME": str(tmp / "cache"),
+        self.env = {**os.environ, "PATH": f"{tmp / 'py/bin'}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp / "home"), "XDG_CACHE_HOME": str(tmp / "cache"),
                     "GAUGE_CONFIG": str(tmp / "config.json"),
                     "GAUGE_COST_PY": str(self.fakes / "cost.py"), "GAUGE_JIG": "/nonexistent/jig",
                     "SERVO_LEDGER": str(tmp / "no-ledger"), "PYTHONIOENCODING": "utf-8"}
@@ -130,8 +134,11 @@ class Shop:
 
     def cached(self, age=0):
         """A line that was worked out `age` seconds ago."""
-        line = self.until(lambda x: x != EMPTY, shift=-age)
-        time.sleep(1)  # for what a refresh still tidies up
+        self.until(lambda x: x != EMPTY, shift=-age)
+        seen = -1
+        while seen != self.calls():  # until no refresh is running
+            seen = self.calls()
+            time.sleep(1.5)
         then = time.time() - age
         for top in ("cache", "home"):
             for path in (self.tmp / top).rglob("*"):
@@ -139,7 +146,7 @@ class Shop:
                     os.utime(path, (then, then))
                 except FileNotFoundError:
                     pass
-        return line
+        return self.line(shift=-age)
 
 
 EMPTY = "gauge · acme/shop · …"

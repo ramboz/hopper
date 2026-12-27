@@ -108,7 +108,11 @@ if state.get("down"): print("gh: not logged in", file=sys.stderr); sys.exit(4)
 if plain[:2] == ["pr", "create"]:
     file = opts.get("--body-file")
     body = opts.get("--body") or (sys.stdin.read() if file == "-" else Path(file).read_text() if file else "")
-    print(create(opts.get("--title"), body, opts.get("--head"), opts.get("--base"), opts.get("--draft", "false")))
+    title = opts.get("--title")
+    if title is None and "--fill-first" in opts:
+        asked = ["GIT", "log", "--reverse", "--format=%s", f"origin/{opts.get('--base', 'main')}..{opts.get('--head', 'HEAD')}"]
+        title = subprocess.run(asked, capture_output=True, text=True).stdout.split("\n")[0]
+    print(create(title, body, opts.get("--head"), opts.get("--base"), opts.get("--draft", "false")))
 elif plain[:2] == ["pr", "list"]:
     show([] if opts.get("--state") in ("closed", "merged") else pulls(opts.get("--head", "")))
 elif plain[:2] == ["pr", "view"]:
@@ -158,11 +162,16 @@ class World:
         self.commit("chore: first")
         git(self.seed, "push", "-q", "origin", "main")
         git(tmp, "clone", "-q", str(self.bare), str(self.work))
+        ssh = self.fakes / "ssh"  # the address is one of GitHub's, for those who read owner and name from it; nothing leaves this computer
+        ssh.write_text(f"""#!/bin/sh\nfor last; do :; done\nverb=${{last#git-}}\nexec '{GIT}' "${{verb%% *}}" '{self.bare}'\n""")
+        ssh.chmod(0o755)
+        for key, value in {"remote.origin.url": "git@github.com:acme/calc.git", "core.sshCommand": str(ssh), "ssh.variant": "simple"}.items():
+            git(self.work, "config", key, value)
         self.slices(("001-01", "ready"))
         self.worker("true")
         self.ends({"run-001-01": "pass"})
         self.gh()
-        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("HOPPER")},
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("HOPPER", "GIT_CONFIG"))},
                     "HOME": str(tmp / "home"), "PYTHONPATH": str(ROOT), "PATH": f"{self.fakes / 'bin'}:{os.environ['PATH']}",
                     "GIT_TERMINAL_PROMPT": "0"}
 

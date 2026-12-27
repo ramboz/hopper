@@ -34,6 +34,14 @@ Agents that hadn't seen the rules, the results or the bars wrote the tasks and t
 A third agent, just as blind, then looked for tests that a good solution of another design could fail, for likely mistakes that slip through, and for files that give the answer away. It found eight unfair spots, one start state that described the finished feature, and two whose documents spoke against the
 request. All were put right before any run. Do the same for each new task: proofs alone didn't show any of it.
 
+**That wasn't enough either.** The first counted runs showed more unfair spots: eight of eleven failures were the tests' fault. So after the first runs of a task:
+
+1. Read each run that failed: is it the work or the test?
+2. Read the runs that passed too, blind. For the six real tasks and the three that only look large, this found gaps in the tests, and faults in five of the nine solutions that `--prove` takes as right, in one of them only if the request is read strictly.
+3. Repair the tests, `--prove` again, and use `--rescore` to see what the repair does to the runs that are done. It makes no new runs and leaves the counted rows alone.
+
+How work on a real project is graded: test files that the session added count for nothing, as only the hidden tests and the project's first tests do. A first test that fails is run again with the session's version of the shared helpers, since good work may have to change those.
+
 **To add one:** take a commit that changes code and tests, whose tests fail on the code before it and pass after it. Write the request as the owner would have said it, and rewrite the tests until another design could pass them too. Of a random 52 past commits of the five projects, the tests did so in 43. In 22 of
 those, some tests failed only because of names inside the code, so they can't be used as they are.
 
@@ -47,7 +55,8 @@ python3 bench/evals/report.py --estimate    # free
 PARTS_MODEL=... python3 bench/evals/evals.py --label mid --stage pilot --tasks r01 --rounds 1 --budget 10     # paid
 PARTS_MODEL=... python3 bench/evals/evals.py --label mid --stage count --budget 60                            # paid
 python3 bench/evals/report.py
+python3 bench/evals/evals.py --rescore --label mid    # free: today's tests on the work of runs that are done
 ```
 
-The walls, the sessions and the grading are those of `bench/parts` and `bench/slim`, unchanged. `config.json` names the commit of jig that is tried. The budget is for all calls together, and a session holds its whole cap before it starts, so it can't be passed. Runs that say nothing about the setup, such as
+The walls, the sessions and the grading are those of `bench/parts` and `bench/slim`, unchanged. `config.json` names the commit of jig that is tried. A session has 40 minutes; in the first count it had 20. All counted runs of one model start from the same files, and `evals.py` refuses anything else. The budget is for all calls together, and a session holds its whole cap before it starts, so it can't be passed. Runs that say nothing about the setup, such as
 an outage, are kept and done again. A session on real work may start helpers, as in the owner's own sessions; on the small tasks it can't, as in `bench/slim`.

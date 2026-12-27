@@ -1,6 +1,8 @@
 """No secret goes in. Every value is put together here, so that no scanner takes this file for a leak."""
 import json
 import os
+import random
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -154,3 +156,46 @@ def test_the_list_is_the_owners(project):
     project.work({"app.py": "x = 3\n", ".jig/secret-allow": "docs/a.md | later\n"})
     code, text = project.check("--static")
     assert code == 1 and ".jig/secret-allow" in text
+
+
+@pytest.mark.parametrize("letters", [string.ascii_lowercase + string.digits, string.ascii_uppercase + "234567",
+                                     string.ascii_letters + string.digits, string.ascii_letters + string.digits + "+/"])
+def test_random_values_of_every_alphabet(project, letters):
+    values = ["".join(random.Random(n).choices(letters, k=32)) for n in range(8)]
+    project.work({"notes.txt": "".join(f'password = "{v}"\n' for v in values)})
+    code, text = project.check("--static")
+    assert code == 1 and not any(v in text for v in values)
+    assert [n for n in range(1, 9) if f"notes.txt:{n}" not in text] == []
+
+
+@pytest.mark.parametrize("line", [f'connect("db", password="{RANDOM}")', f'{{"user": "x", "password": "{RANDOM}"}}',
+                                  f'token = "{RANDOM}"  # staging', f'SECRET_KEY = b"{RANDOM}"'])
+def test_anywhere_in_a_line(project, line):
+    project.work({"notes.txt": f"{line}\n"})
+    assert "notes.txt:1" in refused(project)
+
+
+def test_letters_only_dont_make_it_hang(project):
+    value = "".join(random.Random(1).choices(string.ascii_letters, k=64))
+    project.work({"docs/a.md": f'password = "{value}"\ntoken_host = "authenticationservicesforproductioneurope1b.example.com"\n'})
+    code, text = project.check("--static")
+    assert code in (1, 3) and value not in text
+
+
+@pytest.mark.parametrize("line", ["def add(self, token: tokenize.TokenInfo) -> None:", "secret_name: my-app-secret-prod-2",
+                                  "assert token == expected_token_1", "  tokenProvider: AuthenticationTokenProvider,"])
+def test_names_are_no_secrets(project, line):
+    project.work({"docs/a.md": f"{line}\n"})
+    passes(project)
+
+
+def test_the_output_of_a_check_doesnt_show_it(project):
+    settings = json.loads((project.repo / "servo.json").read_text())
+    project.main({"servo.json": json.dumps({**settings, "checks": {"unit": "cat app.py; false"}})})
+    project.work({"app.py": f"x = '{GITHUB}'\n"})
+    assert "app.py:1" in refused(project, "--branch", "work")
+
+
+def test_only_mains_list_excuses_a_file(project):
+    project.work({".env.example": f"API_KEY={RANDOM}\n"})
+    assert ".env.example:1" in refused(project)

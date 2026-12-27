@@ -59,8 +59,27 @@ of w03 (`gauge spend` shows one project only, as soon as one has no name). The f
 | r01 | A cached line is made old in a way that only some designs notice | 1 of N |
 | r03, and also r01 and r04 | The scoring puts the project's first test files back (`conftest.py`, in r01 `test_statusline.py`), but still counts the agent's new tests, which need the agent's version of them | 1 of P by itself |
 
-Three things follow. The gap between 10 and 12 is a single task, and says nothing about the harness. The passed runs weren't read, so tests that are too lenient would not have been noticed. And a check by a blind agent before the runs, which found eight unfair spots, still missed these. The tasks have to be repaired before they count for anything;
+Three things follow. The gap between 10 and 12 is a single task, and says nothing about the harness. The passed runs weren't read for this, so tests that are too lenient would not have been noticed (they were: see below). And a check by a blind agent before the runs, which found eight unfair spots, still missed these. The tasks have to be repaired before they count for anything;
 that ends this count, as the files are frozen.
+
+### Repaired afterwards
+
+The tests were repaired after this count, for free, and then two more blind agents read all 33 changes, the passed ones too. So there are three verdicts on the same work. The counted one stays; `evals.py --rescore --label mid` works out the last one ([rescored-mid.json](results/rescored-mid.json)).
+
+| Right | N, real | P, real | P, only looks large |
+|---|---|---|---|
+| As counted | 6 of 12 | 8 of 12 | 8 of 9 |
+| With the unfair spots repaired; the same as after reading the failures | 10 of 12 | 12 of 12 | 8 of 9 |
+| With tests for the faults that the passed runs had, too | 7 of 12 | 8 of 12 | 8 of 9 |
+
+What the first tests let through, each made to happen by running it:
+
+- **r06**, all four changes: ordinary code taken for a secret (`token: tokenize.TokenInfo`), random values of some alphabets not seen, a key as `b"…"` not seen, and a search that hangs on 64 letters.
+- **r04**, three of four: if the session rebases onto a main that has moved, the pull request gets the title of somebody else's commit.
+
+Five of the nine solutions that proved the tests had a fault as well. Four are repaired. The fifth, in w03, is one only if the request is read strictly, and is left. **These last tests were written with these 33 changes in view**, so for them the last row is no fair score. It is one for runs still to come.
+
+N and P stay one task apart, which says nothing. What the repair does show: on real work both leave faults that nobody saw until somebody looked for them, and a model alone no longer gets nearly everything right. So these tasks now have the room that the small ones lack.
 
 ## What didn't go to plan
 

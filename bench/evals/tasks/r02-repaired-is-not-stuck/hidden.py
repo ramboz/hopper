@@ -124,3 +124,19 @@ def test_what_this_computer_spent_before_still_counts(shop):
 def test_ordinary_costs_stay_complete(shop):
     slices, total = shop.set(built("ready"), pr(7))
     assert (total["usd"], total["complete"], slices["001-01"]["tries"]) == (1.25, True, 1)
+
+
+def test_the_log_doesnt_put_a_pull_request_under_stuck(shop):
+    shop.set([*built("reviewed"), ev(60, "waits", reason="there is no job")], pr(7, draft=True))
+    assert "Stuck" not in shop.report()
+
+
+def test_a_pull_request_of_another_computer_makes_the_sum_at_least(shop):
+    slices, total = shop.set(built("ready"), pr(7), pr(9, slice_id="001-02"))
+    assert slices["001-02"]["tries"] is None and unknown(slices["001-02"]["cost"])
+    assert (total["usd"], total["complete"]) == (1.25, False)
+
+
+def test_the_tries_arent_known_either_after_this_computer_tried(shop):
+    slices, _ = shop.set([*built("stuck"), *LOST], pr(7, state="CLOSED", closedAt="2026-03-01T22:40:00Z"))
+    assert slices["001-01"]["tries"] is None
