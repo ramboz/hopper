@@ -2,7 +2,7 @@
 
 A set of tasks that stays, so that a change to jig's texts can be tried before it ships, and a new model or host can be compared with the last one. The first use is the trial of slice 162-02 in jig: its new page of rules and its skills, against no harness.
 
-No paid run has been made. `bars.md` was written before any.
+The first counted runs are in [results.md](results.md). `bars.md` was written before any paid run.
 
 ## Two kinds of tasks
 
