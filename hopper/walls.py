@@ -11,6 +11,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+# The version of Claude Code that bench/walls was last run with. Change it with the result there.
+TRIED = "2.1.339"
 TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
 # All of the owner's home is closed. These are closed by name too, in case that rule ever changes.
 SECRETS = [".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".okta", ".vault-token", ".terraform.d",

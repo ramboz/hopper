@@ -366,7 +366,8 @@ def test_the_status_as_data(busy):
     git("update-ref", "-d", "refs/heads/hopper/001-02", cwd=busy.bare)  # as the owner merges it
     data = json.loads(busy.run("status", "--json"))
     rows = {row["slice"]: row for row in data.pop("slices")}
-    assert data == {"next": "001-05", "used_today_usd": 0.85, "max_usd_per_day": 10.0, "unreadable_lines": 0, "missing": []}
+    assert data == {"next": "001-05", "used_today_usd": 0.85, "max_usd_per_day": 10.0, "unreadable_lines": 0, "missing": [],
+                    "untried": None}
     assert rows["001-02"] == {"slice": "001-02", "state": "merged", "tries": 1, "cost_usd": 0.35, "cost_known": True,
                               "pr": "https://github.example/pull/1", "reason": None, "next": None}
     assert rows["001-01"]["state"] == "stuck" and rows["001-01"]["reason"] and rows["001-01"]["pr"] is None

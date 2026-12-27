@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_02.py
 needs: 007-01
 ---
@@ -22,3 +22,11 @@ The walls around a worker are made of Claude Code's settings, so `bench/walls` h
 
 - `test_the_status_as_data` in `tests/test_all.py` holds all fields of `--json`. It gets `"untried": None`.
 - README.md, under "Honest limits", says that hopper goes on with a version that wasn't tried, and says so.
+
+## Notes
+
+- `run` says the line right after it looks at what is missing, so also when it then stops for something else, or has nothing to start. `status --json` has `untried` then too.
+- `check_claude` returns the line, and `missing()` returns the pair `(wrong, untried)`.
+- Behind the walls around a worker, `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` fails, also without this slice: `prove.py` makes a folder in `/tmp`, and the test isn't in
+  `NEEDS_MORE` of `tests/conftest.py`, which is the owner's to change.
+- Acceptance tests run in a call of their own. With `tests/` in the same call, the second load of `conftest.py` doesn't notice the walls.
