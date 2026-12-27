@@ -1,0 +1,41 @@
+---
+status: draft
+---
+
+# Spec 008: tests that need a browser
+
+## Why
+
+Many web projects test in a real browser. On macOS, no browser starts behind the walls. So a worker can't run those tests, and only GitHub sees its work in a browser. The first larger project that hopper is to be tried on is
+one of them.
+
+## Slices
+
+| # | Slice | Depends on |
+|---|---|---|
+| 01 | [Tests that need a browser](slice-01-browser.md) | 007-02, 007-03, 007-04 |
+
+One slice, as none of its parts is of use alone: without the walls it isn't safe, and without `prove.py` a project can't be set up with it. It comes after spec 007 because it says what is missing in the way of 007-01, and changes the
+same files.
+
+## Who builds it
+
+**Not a worker of hopper.** macOS doesn't let one sandbox start inside another. So a worker could neither start the browser's walls nor run `bench/walls`. A session on a Mac builds it, when the owner says so. That is why the slice
+names no `tests:`: hopper leaves such a slice alone, as it did with spec 006.
+
+## Size
+
+Spec 007 allows 1300 lines of Python in `hopper/` and will need about 1250 of them. This slice needs about 130. So the limit rises to 1400. It also stands in two tests in `acceptance/`, which belong to the owner, so a small pull request
+before the slice changes it everywhere.
+
+## What the owner decides
+
+- **[ADR-0007](../../decisions/adr-0007-a-browser-beside-the-worker.md):** whether there may be such an opening at all.
+- **The limit of 1400 lines.**
+
+## Not in scope
+
+- Linux, the full Chrome, Firefox and WebKit.
+- Installing the browser. The owner does that once.
+- Pages on the internet. The browser reaches this computer only, also if `hosts` names some.
+- Tests that talk to the browser over a pipe and not over a port, as with `pipe: true` in Puppeteer. They fail, and the script says why.
