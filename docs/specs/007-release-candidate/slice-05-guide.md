@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_05.py
 ---
 
@@ -26,3 +26,9 @@ servo's own guide gets the same names and the same option (servo's slice 056-01)
 
 - `test_no_worker_may_change_how_the_tests_run_from_a_subfolder` in `tests/test_setup.py` lists the names that the example and this repo's own `servo.json` need. It gets `pyvenv.cfg` and `.ignore`.
   This repo's `servo.json` has them already. No other test of today has to change.
+
+## Notes
+
+- Nobody has reviewed this: no agent could be started. With `servo.json` here, `servo review` after the push is the review.
+- Built in a sandbox that can't write to `/tmp`. So `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` failed, before the change too, and tests that need the walls were skipped. All other tests that were run passed.
+- Run in one call with a file of `acceptance/`, 26 tests of `tests/test_setup.py` and `tests/test_host_packages.py` fail on that `/tmp` restriction, before the change too. Run apart, as AGENTS.md says, they don't.
