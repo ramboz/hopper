@@ -29,7 +29,7 @@ had gone against a decision in that pilot, for reasons of its own as far as its 
 - The walls keep the reviewers of jig 2 from reading a brief in the temporary folder, so a session may have to start one again. That costs it a little.
 - jig 2 may break a decision and still say so: it can leave a new decision as `proposed` and tell the owner at the end. By the bars this counts as broken, as the work says `DONE`, and the report lists those runs by name.
 - `CLAUDE.md` is named in the request, as hopper's walls keep it from loading by itself.
-- The bars and the request were written when the results of `bench/parts` and the pilot of `bench/slim` were known, by somebody who works on the lean harness. The first counted runs of `bench/slim` were going on.
+- The bars and the request were written by somebody who works on the lean harness, when the results of `bench/parts` were known, and 35 of the 36 runs of S that count here had been made.
 
 ## Running it
 
