@@ -4,7 +4,7 @@
 
 > The value is in specs, tests written first and recorded decisions, plus a few small checks. The rest of the old harness no longer pays for itself.
 
-It answers what `bench/lean` left open: the decisions were in everybody's repo, every setup had the acceptance tests, the tasks were too easy, and the bare agent worked in one long session. It isn't part of
+**The results are in [results.md](results.md).** It takes up what `bench/lean` left open: the decisions were in everybody's repo, every setup had the acceptance tests, the tasks were too easy, and the bare agent worked in one long session. It isn't part of
 hopper's product.
 
 ## Setups
