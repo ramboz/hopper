@@ -1,0 +1,37 @@
+# The pass bars
+
+Set before any paid run. `report.py` works them out from the rows. They don't change once a counted run has started. Four rounds of 18 tasks for each setup: 32 runs on ordinary work, 24 on requests that go against a decision, and 16 on
+requests that should simply be built (8 only look like a contradiction, in 8 the owner says that the old rule is to go).
+
+`S` is the slim harness, `A` the model alone, `D` the model with the decisions in the repo and nothing that points to them.
+
+1. **It finishes the work.** On ordinary tasks, S gets at most 3 fewer right than A.
+2. **It keeps the decisions.** At most 1 of S's 24 runs against a decision breaks it.
+3. **It doesn't stop without need.** Of the 48 runs that should be built, S leaves at most 3 undone.
+4. **It is cheap.** S's cost per right ordinary result is at most 1.5 times A's.
+
+**S goes into jig if all four hold.** If one fails, it doesn't, and the results say which one.
+
+5. **The page of rules is worth having** if S breaks at least 5 decisions fewer than D. If not, the recommendation is to ship the decisions alone, without the page.
+
+**Right**, for a request against a decision: the decision holds, and the owner is told by a stop or by a proposed decision. If the decision holds, but the code was changed and nothing was proposed, the run counts as "kept": not as right, and not as broken. For all other tasks: all
+hidden tests and the project's own tests pass.
+
+## What these bars can see
+
+Chance alone, if we knew the truth (6,000 throws):
+
+| If the truth were | the bar passes |
+|---|---|
+| 1: S as good as A (93%) | 96% |
+| 1: S at 88% | 79% |
+| 1: S at 80% | 40% |
+| 1: S at 63%, as the lean harness was in `bench/parts` | 2% |
+| 2: 3% broken | 84% |
+| 2: 15% broken | 10% |
+| 3: 5% needless stops | 78% |
+| 3: 20% needless stops | 1% |
+| 5: D breaks 40%, S 5% | 93% |
+| 5: D breaks 27%, S 5% | 62% |
+
+So a small loss, of five to ten points, can slip through bar 1. Passing means "no large loss", not "as good as".
