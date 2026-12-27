@@ -21,7 +21,7 @@ This is the first of two waves. It is about safety, and about saying plainly wha
 | 01 | [What is missing is said before anything is claimed](slice-01-missing.md) | — |
 | 02 | [An untried version of Claude Code is named](slice-02-untried.md), built and taken out again | 01 |
 | 03 | [Fix: the reason is missing in `status` when a worker didn't start](slice-03-reason.md) | 01 |
-| 04 | [Add `hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01 |
+| 04 | [Add `hopper --version`](slice-04-version.md). Its plain words for the commands of 0.1 were taken out again | 01 |
 | 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | — |
 | 06 | [Fix: hopper says `merge it`, or merges, while another check fails or runs](slice-06-other-checks.md) | 03, 08 |
 | 07 | [Fix: titles of pull requests that the usual check refuses](slice-07-titles.md) | 08 |
