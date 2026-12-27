@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -15,7 +16,7 @@ from time import sleep
 
 from hopper import walls, worker
 from hopper.log import Log, NotStarted, Stop, is_amount, locked
-from hopper.project import CLAIMS, GitHub, Project, check_limit, last_line, run, tries
+from hopper.project import CLAIMS, GitHub, Project, check_limit, gh_command, last_line, run, tries
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
@@ -27,6 +28,7 @@ FOREIGN = "somebody else has pushed to its branch"
 AGAIN = "start it again on GitHub, then `hopper run`"
 NO_VERDICT = ("cancelled", "timed_out", "startup_failure", "stale")  # GitHub ended the job, not servo
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
+OLDEST = (2, 1, 326)  # of Claude Code: older ones had holes in the walls
 
 
 class Failed(Exception):
@@ -82,6 +84,21 @@ def judge(project, head, *more):
     raise Stop(f"`servo check` gave no clear answer (exit {done.returncode}): {why}")
 
 
+def check_claude():
+    """Claude Code is there, and new enough for the walls. What isn't known is no pass."""
+    claude = shutil.which("claude")
+    if not claude:
+        raise Stop("the command claude is not found, so put Claude Code in your PATH")
+    found = None
+    with suppress(OSError, subprocess.TimeoutExpired):
+        done = subprocess.run([claude, "--version"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        found = not done.returncode and re.match(r"([0-9]+)\.([0-9]+)\.([0-9]+)", done.stdout)
+    if not found:
+        raise Stop(f"the version of Claude Code can't be read from `{claude} --version`")
+    if tuple(map(int, found.groups())) < OLDEST:
+        raise Stop(f"Claude Code {found[0]} at {claude} is too old: hopper needs {'.'.join(map(str, OLDEST))} or later")
+
+
 class Hopper:
     """Each step ends with a line in the log, and `drive` finds the next step there. So a run goes on where a killed one was."""
 
@@ -95,8 +112,6 @@ class Hopper:
         """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
         project = self.project
         check_limit(project.settings, project.review_cap, project.rounds, project.branch)
-        if gone := self.missing():
-            raise Stop(gone[0])
         self.plugin = worker.find_plugin()
         if wrong := judge(project, project.main)[2]:
             raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")
@@ -114,6 +129,8 @@ class Hopper:
         project, seen, ended = self.project, set(), ""
         try:
             project.read()
+            if gone := self.missing():  # first: nothing on GitHub changes
+                raise Stop(gone[0])
             self.sweep()
             self.prepare()
             self.refresh()
@@ -541,12 +558,17 @@ class Hopper:
             "hopper brings it up to date when no other one waits that can be merged")
 
     def missing(self):
-        """What `run` misses on this computer, in the words that it stops with. Nothing is run for it."""
-        def command():
-            if not shutil.which(name := servo()[0]):
-                raise Stop(f"the command {name} is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO")
+        """What `run` misses on this computer, in the words that it stops with. Only `claude --version` is run for it."""
+        def system():
+            if sys.platform != "darwin":
+                raise Stop("hopper needs macOS: the walls around a worker were tried there only")
+
+        def command(line, usual, variable):
+            if not shutil.which(name := line()[0]):
+                raise Stop(f"the command {name} is not found, so put `{usual}` in your PATH, or name it in ${variable}")
         wrong = []
-        for find in (worker.find_plugin, command):
+        for find in (system, worker.find_plugin, lambda: command(servo, "servo", "HOPPER_SERVO"),
+                     lambda: command(gh_command, "gh", "HOPPER_GH"), check_claude):
             try:
                 find()
             except Stop as e:

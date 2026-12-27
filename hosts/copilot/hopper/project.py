@@ -214,6 +214,13 @@ class Project:
         return flag == "*"
 
 
+def gh_command():
+    try:
+        return shlex.split(os.environ.get("HOPPER_GH", "")) or ["gh"]
+    except ValueError as e:
+        raise Stop(f"$HOPPER_GH can't be read: {e}") from None
+
+
 class GitHub:
     """Pull requests, through the REST API with the owner's `gh`."""
     def __init__(self, url):
@@ -222,7 +229,7 @@ class GitHub:
         self.root = f"repos/{self.owner}/{name}"
 
     def gh(self, *args, **more):
-        done = run(*shlex.split(os.environ.get("HOPPER_GH") or "gh"), *args, **more)
+        done = run(*gh_command(), *args, **more)
         if done.returncode:
             raise Stop(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
         return done.stdout

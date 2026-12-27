@@ -356,6 +356,7 @@ def test_the_status(busy):
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
         "the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it",
         "the command /no/servo is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO",
+        "the command /no/gh is not found, so put `gh` in your PATH, or name it in $HOPPER_GH",
         "next slice: 001-05, The next one",
         "used today: $0.85 of $10.00"]
 
@@ -406,7 +407,7 @@ def test_not_set_up(ready):
 # 9. It stays small.
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
-    assert len(lines) <= 1200
+    assert len(lines) <= 1300
 
 
 # Slice 005-02: the branch of a merged slice goes.

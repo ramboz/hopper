@@ -17,19 +17,25 @@ from hopper.project import git, last_line, run
 
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PLUGIN = "jig-lean"  # jig may be renamed later
 
 
 def find_plugin():
-    """The folder of jig-lean: $HOPPER_JIG, or the one that Claude Code installed last."""
+    """The folder of the plugin jig-lean: $HOPPER_JIG, or the one that Claude Code installed last."""
     folder = os.environ.get("HOPPER_JIG")
     if not folder:
         with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
             plugins = json.loads((config / "plugins/installed_plugins.json").read_text())["plugins"]
-            found = [x for name, entries in plugins.items() if name.startswith("jig-lean@") for x in entries]
+            found = [x for name, entries in plugins.items() if name.startswith(f"{PLUGIN}@") for x in entries]
             folder = max(found, key=lambda x: x["lastUpdated"])["installPath"]
-    if not folder or not Path(folder, ".claude-plugin/plugin.json").is_file():
-        raise Stop("the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
+    name = None
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        name = folder and json.loads(Path(folder, ".claude-plugin/plugin.json").read_text())["name"]
+    if not name:
+        raise Stop(f"the plugin {PLUGIN} is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
+    if name != PLUGIN:
+        raise Stop(f"the plugin that was found is {name!r}, and hopper needs {PLUGIN}")
     return Path(folder).resolve()
 
 
