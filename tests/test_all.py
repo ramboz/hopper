@@ -352,7 +352,7 @@ def test_the_status(busy):
         "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1",
         "  next: merge it; to have it tried again, delete the branch hopper/001-02",
         "001-03: not started. waits for 001-01",
-        "001-04: claimed by another computer",
+        "001-04: claimed by another computer. hopper 0.1 may also have claimed it",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
         "the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it",
         "the command /no/servo is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO",
