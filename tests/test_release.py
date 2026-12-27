@@ -82,7 +82,7 @@ def zip_files(path):
 def package_files(host):
     root = ROOT / "hosts" / host
     return {p.relative_to(root).as_posix(): (p.read_bytes(), os.access(p, os.X_OK))
-            for p in sorted(root.rglob("*")) if p.is_file()}
+            for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}  # a package may have been run here
 
 
 @pytest.mark.parametrize("host", HOSTS)

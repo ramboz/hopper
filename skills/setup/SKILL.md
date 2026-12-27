@@ -54,11 +54,11 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
   "setup": "python3 -I -m venv .venv && .venv/bin/python -I -m pip install -q -e '.[dev]'",
   "checks": {
     "unit": ".venv/bin/pytest -q tests",
-    "lint": ".venv/bin/ruff check . --extend-exclude acceptance"
+    "lint": ".venv/bin/ruff check --no-respect-gitignore . --extend-exclude acceptance"
   },
   "run_tests": ".venv/bin/pytest -q --junitxml={report} {files}",
-  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "**/pyproject.toml", "**/conftest.py", "**/pytest.ini",
-    "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/setup.cfg", "**/tox.ini", "**/ruff.toml", "**/.ruff.toml", "setup.py", ".venv", "pytest.py", "pytest/**",
+  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "**/pyproject.toml", "**/conftest.py", "**/pyvenv.cfg", "**/pytest.ini",
+    "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/setup.cfg", "**/tox.ini", "**/ruff.toml", "**/.ruff.toml", "**/.ignore", "setup.py", ".venv", "pytest.py", "pytest/**",
     "**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"],
   "docs": ["docs/**", "*.md"],
   "tests": ["tests/**"],
@@ -83,6 +83,10 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
   stop code that is written to deceive it. The review and the owner are there for that.
 - **`owner_files`** is all that can change how the tests run or what counts, such as `pyproject.toml`, which holds `pythonpath`. No worker may change these,
   and nobody together with code.
+  A file `pyvenv.cfg` has pytest leave its folder out, and a file `.ignore` has ruff leave out what it names, in any folder. A `.gitignore` does that to ruff too,
+  but workers change it for good reasons, so it isn't in the list: `lint` has `--no-respect-gitignore`, with which ruff goes by neither file. `.ignore` stays in the list for projects that call
+  ruff without the option. The cost: ruff then also reads Python files that git ignores, such as generated ones. `.venv`, `venv`, `dist` and `node_modules` it leaves out
+  anyway, and other folders can go into `extend-exclude` of ruff's settings, which are the owner's.
   **Whatever `setup` runs belongs here too**: scripts, `setup.py`, a `Makefile`, the lockfile, `requirements.txt`, `uv.toml`, a build backend in the project, and `.venv`,
   as a committed one would be run. So do the project's scripts that `checks` call, or a worker could have them say that all is well.
   hopper runs `setup` on the user's Mac, as the user and outside the walls, on what main holds, the merged work of earlier workers included.
