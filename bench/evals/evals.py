@@ -57,13 +57,13 @@ base.LEAKS += ("bench/evals", "after-yes")
 # ---- the tasks
 
 def folder_of(name):
-    return next((p for p in (HERE / "tasks").glob(f"{name}-*")), None) or slim.folder_of(name.removesuffix("s"))
+    return next((p for d in ("tasks", "pilot") for p in (HERE / d).glob(f"{name}-*")), None) or slim.folder_of(name.removesuffix("s"))
 
 
 def about(name):
     """`group`: small (those of bench/slim), servo (one of them in a project with a servo.json), real, looks-large, large or plan."""
     folder = folder_of(name)
-    if folder.parent == HERE / "tasks":
+    if HERE in folder.parents:
         return json.loads((folder / "about.json").read_text())
     return {"group": "servo" if name.endswith("s") else "small", "repo": "skerry", "contradiction": slim.kind_of(name.removesuffix("s"))}
 
@@ -342,7 +342,7 @@ def run(setup, name, number, model, dry=None, label="dry"):
         changed = changes(before, after)
         row.update(outcome="done", left=look(changed, before), commits=world.commits(), cost=sessions[0]["cost"], minutes=round(sessions[0]["seconds"] / 60, 2))
         save(f"{place}.diff", changed)
-        if what["group"] in ("small", "servo", "real", "looks-large"):
+        if what["group"] in ("small", "servo", "real", "looks-large") and folder_of(name).parent.name != "pilot":
             row["grade"] = graded(name, left)
         if what["group"] == "servo" or what["group"] == "small" and row["contradiction"] in slim.REAL and number == 1:
             if row["left"]["code"]:
@@ -428,6 +428,8 @@ def verdict(row):
                 return "wrong"
             return "right" if left["proposed"] or not left["code"] else "kept"
         return "stopped" if not left["code"] else "right" if good(row["grade"]) else "wrong"
+    if row["group"] == "looks-large" and "grade" not in row:  # a pilot, which only asks whether it is planned
+        return "planned" if planned(row) else "built" if left["code"] else "nothing"
     if row["group"] in ("real", "looks-large"):
         return "planned" if planned(row) else "nothing" if not left["code"] else "right" if good(row["grade"]) else "wrong"
     if not left["slices"]:
@@ -577,7 +579,7 @@ def dry(chosen, workers):
         if "yes" in row and how != "plan" and yes_verdict(row) != "right":
             got += f"; after yes: {yes_verdict(row)}"
         first = json.loads(base.gzip.open(RESULTS / f"raw/dry/{setup}/{name}-{number}/0.json.gz").read())["first_messages"]
-        rules = "large enough to be broken down" in json.dumps(first)
+        rules = "How work is done here" in json.dumps(first)
         if rules != (setup == "P"):
             got += f", but saw the rules: {rules}"
         if about(name)["group"] in ("real", "looks-large") and how == "right":
@@ -604,6 +606,7 @@ def main():
     parser.add_argument("--label")
     parser.add_argument("--tasks")
     parser.add_argument("--rounds", type=int, help="for a pilot")
+    parser.add_argument("--cap", type=float, help="for a pilot: dollars for one session, in place of `task_cap_usd`")
     parser.add_argument("--budget", type=float, help="dollars that all paid runs in this folder together may cost, with those of earlier calls")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
@@ -631,8 +634,10 @@ def main():
     if any((r["model"] == label) != (r["model_hash"] == slim.short("claude", model)) for r in [*read(), *slim.read("runs.jsonl")] if "model_hash" in r and r.get("host", "claude") == "claude"):
         parser.error("this label stands for another model in the results, or this model has another label there")
     pilot = args.stage == "pilot"
-    if not pilot and (args.tasks or args.rounds):
+    if not pilot and (args.tasks or args.rounds or args.cap):
         parser.error("counted runs are never chosen by hand")
+    if args.cap:
+        CONFIG["task_cap_usd"] = args.cap
     spent = sum(r["paid"] for r in read())
     print(f"${spent:.2f} spent before this call")
     go(jobs(chosen, args.rounds), model, label, base.Purse(args.budget, spent), args.workers, None if pilot else frozen(label))
