@@ -25,8 +25,8 @@ names no `tests:`: hopper leaves such a slice alone, as it did with spec 006.
 
 ## Size
 
-Spec 007 allows 1300 lines of Python in `hopper/` and will need about 1250 of them. This slice needs about 130. So the limit rises to 1400. It also stands in two tests in `acceptance/`, which belong to the owner, so a small pull request
-before the slice changes it everywhere.
+When this was planned, spec 007 was to need about 1250 lines of Python in `hopper/`, and this slice needs about 130. So the limit rose to 1400. Since then spec 007 got three more slices, and by a trial it ends with about 1336. So this
+slice needs 1500, which the owner hasn't decided yet. The limit also stands in two tests in `acceptance/`, which belong to the owner, so a small pull request before the slice changes it everywhere.
 
 ## What the owner decided on 2026-12-27
 
