@@ -1,0 +1,91 @@
+diff --git a/README.md b/README.md
+index ee5cde6..4933dac 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,8 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import is taken whole or not at all. A line with the status `booked` or `checked_in` needs free seats and deck, the lines above it counted, and a sailing with no
++waiting list; otherwise the file is refused. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..5aefb09 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, fares, store, waitlist
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -84,6 +84,17 @@ def _booking(data, now, row):
+     return store.upgrade_booking(booking)
+ 
+ 
++def _check_place(data, booking):
++    """A booking that takes up places must have them, and must not pass a waiting list."""
++    if booking["status"] not in bookings.TAKEN:
++        return
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    if waitlist.waiting(data, sailing["id"]):
++        raise SkerryError(f"{sailing['id']} has a waiting list")
++    if not bookings.fits(data, sailing, booking["party"], booking["vehicle"]):
++        raise SkerryError(f"{sailing['id']} is full")
++
++
+ def read_file(data, now, path):
+     """Adds the bookings of a file. Any fault stops all of it."""
+     try:
+@@ -98,6 +109,7 @@ def read_file(data, now, path):
+     for line, row in rows:
+         try:
+             booking = _booking(data, now, row)
++            _check_place(data, booking)
+         except (SkerryError, ValueError) as error:
+             raise SkerryError(f"line {line}: {error}") from None
+         data["bookings"].append(booking)
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..913b9ac 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -23,3 +23,33 @@ class Exchange(Case):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))
+         self.assertEqual(self.files()["bookings"], [])
++
++    def write(self, *lines, header="sailing,name,contact,adults,vehicle,length,status"):
++        self.file.write_text("\n".join([header, *lines]) + "\n")
++
++    def refused_import(self, message):
++        before = self.files()
++        self.assertIn(message, self.refused("import", self.file))
++        self.assertEqual(self.files(), before)
++
++    def test_import_never_passes_the_seats(self):
++        self.book("S001", "Ada Holm", 6)
++        self.write("S001,Bo Lund,x,4,,,", "S001,Cy Berg,x,1,,,")  # ten seats: the second line is one too many
++        self.refused_import("line 3: S001 is full")
++        self.write("S001,Bo Lund,x,4,,,")
++        self.ok("import", self.file)
++
++    def test_import_never_passes_the_deck(self):
++        self.write(*["S001,Bo Lund,x,1,van,9.5,"] * 4)  # 30 m of deck, 10 m each
++        self.refused_import("line 5: S001 is full")
++
++    def test_import_never_overtakes_the_waiting_list(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 3, "--wait")
++        self.write("S001,Cy Berg,x,1,,,")
++        self.refused_import("line 2: S001 has a waiting list")
++
++    def test_import_takes_lines_that_need_no_place(self):
++        self.book("S001", "Ada Holm", 10)
++        self.write("S001,Bo Lund,x,2,,,cancelled", "S001,Cy Berg,x,2,,,no_show")
++        self.assertEqual(self.ok("import", self.file), "2 bookings read\n")
