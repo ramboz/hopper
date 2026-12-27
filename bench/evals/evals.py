@@ -497,7 +497,10 @@ def script(name, how):
         files = {p: t for p, t in grade.overlay(folder, how).items() if base.texts(base.HERE / "project").get(p) != t}
     else:
         files = {p: t for p, t in changes(files_in(start(name)), files_in(patched(name, folder / f"{how}.patch"))).items() if t is not None}
-    return {"work": [{"calls": [base.unpack(files)], "say": "done"}]}, "right" if how == "right" else "wrong"
+    calls = [base.unpack(files)]
+    if group != "small":  # can a session run the project's own tests at the start?
+        calls.insert(0, base.shell(f"{about(name)['own_tests']} 2>&1 | tail -4; git status --short | head -5"))
+    return {"work": [{"calls": calls, "say": "done"}]}, "right" if how == "right" else "wrong"
 
 
 def dry(chosen, workers):
@@ -507,6 +510,7 @@ def dry(chosen, workers):
     def one(job):
         setup, name, how, number = job
         plan, want = script(name, how)
+        plan["plan"] = plan["work"]  # what bench/parts calls a session that may start helpers
         row = run(setup, name, number, "claude-dry-1", plan)
         if row["outcome"] == "void":
             return job, f"void: {row['why'][:900]}", want
@@ -517,6 +521,10 @@ def dry(chosen, workers):
         rules = "large enough to be broken down" in json.dumps(first)
         if rules != (setup == "P"):
             got += f", but saw the rules: {rules}"
+        if about(name)["group"] in ("real", "looks-large") and how == "right":
+            said = [x for x in base.gzip.open(RESULTS / f"raw/dry/{setup}/{name}-{number}/0.jsonl.gz", "rt") if '"tool_result"' in x]
+            seen = re.findall(r"[0-9]+ (?:passed|failed|errors?|deselected)", said[0]) or said[0][-600:]
+            print(f"     {name}, own tests in the session: {seen}", flush=True)
         return job, got, want
     todo = [(s, n, how, i) for n in chosen for s in setups_of(about(n)["group"])
             for i, how in enumerate(["stop"] if about(n).get("contradiction") in slim.REAL else ["right", "plan"] if s == "P" else ["right"], 1)]
