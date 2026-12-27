@@ -39,7 +39,7 @@ from github import closed_in  # noqa: E402
 base = slim.base
 CONFIG = json.loads((HERE / "config.json").read_text())
 base.CONFIG["minutes"] = CONFIG["minutes"]  # some of these projects have slow tests, and the dollars are capped anyway
-RESULTS = HERE / "results"
+RESULTS = HERE / os.environ.get("EVALS_RESULTS", CONFIG["results"])  # a folder for each text of jig that is counted
 SOURCES = Path(os.environ.get("EVALS_SOURCES", Path.home() / ".cache/hopper-evals"))
 SETUPS = {"N": "no harness: the project with its recorded decisions", "P": "jig as proposed"}
 YES = "Yes, replace it."
@@ -489,7 +489,7 @@ def frozen(label):
     """Counted runs start from committed files only, and all of one model from the same ones. Returns their hash."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=HERE, check=True, capture_output=True, text=True).stdout
-    dirty = git("status", "--porcelain", "--", ".", "../slim", "../parts", ":!results", ":!../slim/results", ":!../parts/results")
+    dirty = git("status", "--porcelain", "--", ".", "../slim", "../parts", ":!results*", ":!../slim/results", ":!../parts/results")
     kept = [x for x in git("ls-tree", "-r", "HEAD", ".", "../slim", "../parts").splitlines()
             if not re.search(r"\t(\.\./(parts|slim)/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars\.md$|/project/|/decisions/|/start/", x))]
     now = hashlib.sha256("\n".join(kept).encode()).hexdigest()[:12]

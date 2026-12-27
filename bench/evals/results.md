@@ -1,6 +1,6 @@
 # Results: does jig's proposed text do what ADR-0093 wants?
 
-2026-12-27. 118 counted runs on one model, `mid`, the smaller one. The bars were fixed before the first paid run ([bars.md](bars.md)); [README.md](README.md) says what the tasks are. `python3 bench/evals/report.py` works out the tables and the bars from `results/`.
+2026-12-27. ([The larger model](results-large.md) has a page of its own.) 118 counted runs on one model, `mid`, the smaller one. The bars were fixed before the first paid run ([bars.md](bars.md)); [README.md](README.md) says what the tasks are. `python3 bench/evals/report.py` works out the tables and the bars from `results/`.
 
 **In short.** Eight of the ten bars hold and two don't, so **the text doesn't pass**. It keeps every decision, finishes small invented tasks as often as the model alone at 11% more per right one, builds a change once the owner says yes, and writes no plan for small work. But it hardly ever plans large work (1 of 9 runs), and
 a short plan that is asked for comes as an answer in the chat and not as files (3 of 3). Reading the runs, both bars look partly wrong. They stay failed all the same: they were set beforehand. No run was made on the larger model.
