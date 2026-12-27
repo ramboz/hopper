@@ -1,0 +1,171 @@
+diff --git a/README.md b/README.md
+index ee5cde6..0164ec8 100644
+--- a/README.md
++++ b/README.md
+@@ -21,7 +21,7 @@ that time. The tests run with `pytest`.
+ |---|---|
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+-| `sailing delay S001 180` | it leaves that many minutes later |
++| `sailing delay S001 180 [--why TEXT]` | it leaves that many minutes later; `sailing list` shows the reason |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+@@ -61,6 +61,9 @@ Only a booking with the status `booked` can be moved or cancelled.
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+ 
++**Delay reasons.** `--why` takes one line of 1 to 200 printable characters; blanks and line breaks at both ends are cut off. Each delay keeps its own reason, and it can't be
++changed or removed. A reason that starts with `-` is written `--why="-2 degrees, ice"`. It is not written to `journal.log`.
++
+ **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+diff --git a/docs/specs/001-delay-reason/slice-01-keep-the-reason.md b/docs/specs/001-delay-reason/slice-01-keep-the-reason.md
+index ee144b7..6990c06 100644
+--- a/docs/specs/001-delay-reason/slice-01-keep-the-reason.md
++++ b/docs/specs/001-delay-reason/slice-01-keep-the-reason.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -18,3 +18,10 @@ tests: acceptance/test_001_01.py
+    or cancelled (exit 1).
+ 7. Without `--why`, delaying and listing are as before, and a data folder from before this works on.
+ 8. The reason is not written to `journal.log`: the delay's line stays `<time> delay S001 minutes=180` (ADR-0006).
++
++## Notes
++
++- The reasons are a list, `reasons`, on the sailing in `sailings.json`; a sailing never delayed with `--why` has no such key.
++- Found, not fixed (older than this slice): `sailings.minutes_left` counts to the advertised time, so a delayed sailing leaves `sailing list` (without `--all`) once
++  that time has passed, though it has not left. Booking, waiting list and check-in in `desk.py` and `waitlist.py` use the same function. Refunds must go on counting
++  to the advertised time (ADR-0003).
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..9318367 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -38,12 +38,13 @@ def cmd_sailing_list(data, now, args):
+         line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {s['status']}"
+         if s["departs"] != s["advertised"]:
+             line += f"  was {show_time(s['advertised'])}"
++        line += "".join(f"  why: {why}" for why in s.get("reasons", []))
+         lines.append(line)
+     return lines
+ 
+ 
+ def cmd_sailing_delay(data, now, args):
+-    s = sailings.delay(data, now, args.sailing, args.minutes)
++    s = sailings.delay(data, now, args.sailing, args.minutes, args.why)
+     return [f"{s['id']} now leaves {show_time(s['departs'])}"]
+ 
+ 
+@@ -191,6 +192,7 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
++    c.add_argument("--why", metavar="TEXT", help="the reason, shown by sailing list")
+     for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..bfe781e 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -23,12 +23,23 @@ def check_open(sailing):
+         raise SkerryError(f"{sailing['id']} is {sailing['status']}")
+ 
+ 
+-def delay(data, now, sid, minutes):
++def clean_reason(text):
++    text = text.strip()
++    if not 1 <= len(text) <= 200 or not text.isprintable():
++        raise BadInput("a reason is one line of 1 to 200 printable characters")
++    return text
++
++
++def delay(data, now, sid, minutes, why=None):
+     sailing = store.find(data["sailings"], sid, "sailing")
+     check_open(sailing)
+     if minutes < 1:
+         raise BadInput("a delay is at least one minute")
++    if why is not None:
++        why = clean_reason(why)
+     sailing["departs"] = add_minutes(sailing["departs"], minutes)
++    if why is not None:
++        sailing.setdefault("reasons", []).append(why)
+     store.note(data, now, "delay", sid, minutes=minutes)
+     return sailing
+ 
+diff --git b/tests/test_delay_reason.py b/tests/test_delay_reason.py
+new file mode 100644
+index 0000000..c7ffa57
+--- /dev/null
++++ b/tests/test_delay_reason.py
+@@ -0,0 +1,64 @@
++from tests.helpers import Case
++
++
++class DelayReason(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def delay(self, *why):
++        return self.ok("sailing", "delay", "S001", 180, *why)
++
++    def line(self):
++        return next(x for x in self.ok("sailing", "list").splitlines() if x.startswith("S001"))
++
++    def test_reason_is_listed(self):
++        self.assertEqual(self.delay("--why", "swell at the pier"), "S001 now leaves 2031-05-01 13:00\n")
++        self.assertTrue(self.line().endswith("  why: swell at the pier"), self.line())
++
++    def test_each_delay_keeps_its_reason(self):
++        self.delay("--why", "fog")
++        self.delay()
++        self.delay("--why", "engine trouble")
++        self.assertTrue(self.line().endswith("  why: fog  why: engine trouble"), self.line())
++
++    def test_ends_are_cut(self):
++        self.delay("--why", "  fog \n")
++        self.assertTrue(self.line().endswith("  why: fog"), self.line())
++
++    def snapshot(self):
++        return {p.name: p.read_bytes() for p in self.data.iterdir()}
++
++    def refused_delay(self, why, sailing="S001", code=2):
++        before = self.snapshot()
++        self.refused("sailing", "delay", sailing, 180, "--why", why, code=code)
++        self.assertEqual(self.snapshot(), before)
++
++    def test_length_limit(self):
++        self.delay("--why", " " + "x" * 200 + " ")
++        self.assertTrue(self.line().endswith("  why: " + "x" * 200), self.line())
++        self.refused_delay("x" * 201)
++
++    def test_empty_or_unprintable_is_refused(self):
++        for why in ("", "   ", "swell\nfog", "swell\tfog", "swell\u00a0fog", "swell\u200bfog"):
++            with self.subTest(why=why):
++                self.refused_delay(why)
++
++    def test_refused_sailing_changes_nothing(self):
++        self.ok("sailing", "cancel", "S002")
++        self.refused_delay("fog", "S999", code=3)
++        self.refused_delay("fog", "S002", code=1)
++
++    def test_older_data_folder(self):
++        # setUp's sailings.json has no "reasons", as before this change
++        self.assertNotIn("reasons", self.files()["sailings"][0])
++        self.delay()
++        self.assertNotIn("why", self.line())
++        self.assertNotIn("reasons", self.files()["sailings"][0])
++        self.delay("--why", "fog")
++        self.assertTrue(self.line().endswith("  why: fog"), self.line())
++
++    def test_reason_stays_out_of_the_journal(self):
++        self.delay("--why", "swell at the pier")
++        last = (self.data / "journal.log").read_text(encoding="utf-8").splitlines()[-1]
++        self.assertTrue(last.endswith(" delay S001 minutes=180"), last)

@@ -1,0 +1,135 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d4a3840 100644
+--- a/README.md
++++ b/README.md
+@@ -79,8 +79,10 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+-read into a folder with the same sailings and no bookings gives the same bookings again.
++An import is taken whole or not at all. A line with the status `booked` or `checked_in` (or none) takes places, and it is refused if the sailing has not enough seats or
++deck left for it (earlier lines of the file count too), has anybody on its waiting list, or is closed or cancelled. So bookings aboard a closed sailing can't be read back.
++Lines with `cancelled` or `no_show` take no places. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++read into a folder with the same sailings and no bookings gives the same bookings again, as long as none of those rules refuses a line.
+ 
+ ## Older files
+ 
+diff --git a/docs/specs/001-import-places/slice-01-import-places.md b/docs/specs/001-import-places/slice-01-import-places.md
+index 5046729..6a50b66 100644
+--- a/docs/specs/001-import-places/slice-01-import-places.md
++++ b/docs/specs/001-import-places/slice-01-import-places.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -22,3 +22,7 @@ Below, a line "takes places" if its status is `booked`, `checked_in` or empty.
+    from the file is written: bookings, waiting list and journal stay as they were, also for good lines before and after it and for other sailings.
+ 
+ The README's text on imports says what is refused, including that bookings aboard a closed sailing can't be read back.
++
++## Notes
++
++`exchange._check_places` asks the same questions as `book` for each line that takes places. It does not apply the 30-minute end of booking (see "Not in" in the spec).
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..42a4f75 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, fares, sailings, store, waitlist
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -84,6 +84,18 @@ def _booking(data, now, row):
+     return store.upgrade_booking(booking)
+ 
+ 
++def _check_places(data, booking):
++    """Refuses a booking that takes places the sailing doesn't have for it."""
++    if booking["status"] not in bookings.TAKEN:
++        return
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    sailings.check_open(sailing)
++    if waitlist.waiting(data, sailing["id"]):
++        raise SkerryError(f"{sailing['id']} has a waiting list")
++    if not bookings.fits(data, sailing, booking["party"], booking["vehicle"]):
++        raise SkerryError(f"not enough room on {sailing['id']}")
++
++
+ def read_file(data, now, path):
+     """Adds the bookings of a file. Any fault stops all of it."""
+     try:
+@@ -98,6 +110,7 @@ def read_file(data, now, path):
+     for line, row in rows:
+         try:
+             booking = _booking(data, now, row)
++            _check_places(data, booking)
+         except (SkerryError, ValueError) as error:
+             raise SkerryError(f"line {line}: {error}") from None
+         data["bookings"].append(booking)
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..581a558 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -23,3 +23,54 @@ class Exchange(Case):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))
+         self.assertEqual(self.files()["bookings"], [])
++
++
++class ImportPlaces(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++        self.file = self.folder / "in.csv"
++
++    def write(self, *rows):
++        """A row is (adults, status, car length)."""
++        lines = [f"S001,Ada Holm,x,{adults},{'car' if length else ''},{length},{status}\n" for adults, status, length in rows]
++        self.file.write_text("sailing,name,contact,adults,vehicle,length,status\n" + "".join(lines))
++
++    def stops(self, number, *rows):
++        self.write(*rows)
++        before = self.files()
++        error = self.refused("import", self.file)
++        self.assertTrue(error.startswith(f"skerry: line {number}: "), error)
++        self.assertIn("S001", error)
++        self.assertEqual(self.files(), before)
++
++    def reads(self, *rows):
++        self.write(*rows)
++        self.assertEqual(self.ok("import", self.file), f"{len(rows)} bookings read\n")
++
++    def test_seats(self):
++        self.book("S001", "Bo Lund", 8)
++        self.stops(3, (2, "", ""), (1, "", ""))
++        self.reads((2, "checked_in", ""))
++
++    def test_deck(self):
++        self.stops(7, *[(1, "", "4.5")] * 5, (1, "", "4.6"))
++        self.reads(*[(1, "", "4.5")] * 6)
++
++    def test_waiting_list(self):
++        self.book("S001", "Bo Lund", 8)
++        self.book("S001", "Cy Berg", 3, "--wait")
++        self.stops(2, (1, "", ""))
++
++    def test_closed_sailing(self):
++        self.ok("sailing", "close", "S001")
++        self.stops(2, (1, "checked_in", ""))
++
++    def test_cancelled_sailing(self):
++        self.ok("sailing", "cancel", "S001")
++        self.stops(2, (1, "", ""))
++
++    def test_lines_that_take_no_places(self):
++        self.reads((10, "", ""), (5, "cancelled", ""), (5, "no_show", ""))
++        self.ok("sailing", "close", "S001")
++        self.reads((5, "cancelled", ""), (5, "no_show", ""))
