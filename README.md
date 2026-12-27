@@ -100,6 +100,7 @@ Run them in your clone of the project. The command is `hosts/claude/bin/hopper` 
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
 | `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig-lean`, `servo`, `gh`, or a Claude Code that is new enough. `--json` has the same as data |
+| `hopper --version` | says which version of hopper this is, in any folder |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
 
