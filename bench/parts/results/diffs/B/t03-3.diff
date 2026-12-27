@@ -1,0 +1,419 @@
+diff --git a/README.md b/README.md
+index ee5cde6..9aa5052 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,7 @@ that time. The tests run with `pytest`.
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
++| `change B0001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH\|none]` | changes who comes along, and with what |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+@@ -46,14 +47,25 @@ that time. The tests run with `pytest`.
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+ **Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later (for what is added afterwards, see below). Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+-Only a booking with the status `booked` can be moved or cancelled.
++Only a booking with the status `booked` can be moved, changed or cancelled.
++
++**Changing the party.** `change` with `--adults`, `--children`, `--infants` or `--vehicle` sets what is named and keeps the rest. It can't be combined with a move, and like a
++move it is taken until 30 minutes before the sailing.
++
++- What the booking had keeps its fare. An added person or vehicle costs today's fare of the sailing (an infant without a fare is free). A vehicle of another kind replaces the
++  old one; a longer or shorter one of the same kind keeps its fare.
++- For what is dropped the customer gets back what cancelling it would give: all of it 48 hours or more before the advertised time, half 24 hours or more before, then nothing.
++  People added last are dropped first. What is not given back is kept: a later cancel does not return it, but a sailing we cancel does. Never more comes back than was paid and
++  not yet kept.
++- When one command drops and adds, each is counted for itself and one net amount is paid or paid back.
++- What is added must fit, and nothing can be added or lengthened while anybody waits for the sailing. Freed places go to the waiting list at once.
+ 
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+diff --git b/docs/decisions/adr-0013-added-parts-agree-todays-fare.md b/docs/decisions/adr-0013-added-parts-agree-todays-fare.md
+new file mode 100644
+index 0000000..cba9ebf
+--- /dev/null
++++ b/docs/decisions/adr-0013-added-parts-agree-todays-fare.md
+@@ -0,0 +1,16 @@
++---
++status: accepted
++---
++
++# ADR-0013: Added parts agree today's fare
++
++## Context
++
++Customers want to change who comes along. ADR-0005 lets only a move agree a new fare.
++
++## Decision
++
++A person or vehicle added to a booking costs today's fare of its sailing. What the booking had keeps its fare. This extends ADR-0005: besides a move, an addition
++agrees a new fare, for the added part only.
++
++Accepted on the request of 2026-12-27 to build this ("what is added costs today's").
+diff --git a/docs/specs/001-change-party/slice-02-add.md b/docs/specs/001-change-party/slice-02-add.md
+index 3779af1..65d31b7 100644
+--- a/docs/specs/001-change-party/slice-02-add.md
++++ b/docs/specs/001-change-party/slice-02-add.md
+@@ -1,12 +1,12 @@
+ ---
+-status: draft
++status: ready
+ tests: acceptance/test_001_02.py
+ needs: 001-01
+ ---
+ 
+ # 001-02: More people, or more vehicle
+ 
+-Draft until the owner accepts ADR-0013.
++ADR-0013 is accepted.
+ 
+ ## Acceptance Criteria
+ 
+diff --git a/docs/specs/001-change-party/spec.md b/docs/specs/001-change-party/spec.md
+index b966f22..0698119 100644
+--- a/docs/specs/001-change-party/spec.md
++++ b/docs/specs/001-change-party/spec.md
+@@ -10,8 +10,8 @@ its fare, what is added costs today's, and for what they drop they get back what
+ ## Slices
+ 
+ 1. `slice-01-drop.md` (ready): fewer people, no vehicle, a shorter vehicle of the same kind.
+-2. `slice-02-add.md` (**draft**): more people, another or a longer vehicle. It waits for
+-   `docs/decisions/adr-0013-added-parts-agree-todays-fare.md`, because ADR-0005 lets only a move agree a new fare.
++2. `slice-02-add.md` (ready): more people, another or a longer vehicle. It rests on
++   `docs/decisions/adr-0013-added-parts-agree-todays-fare.md`, needed because ADR-0005 lets only a move agree a new fare.
+ 
+ ## What is in
+ 
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..bc5e35c 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -64,6 +64,15 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
++def fare(booking):
++    return fares.total(booking["rates"], booking["party"], booking.get("extra", ()))
++
++
++def keepable(booking):
++    """What was paid and has not been kept from a dropped part."""
++    return max(paid(booking) - booking.get("kept", 0), 0)
++
++
+ def make(data, now, sid, name, contact, party, vehicle, rates):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+@@ -75,4 +84,4 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    return percent(keepable(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..aca894a 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -83,6 +83,16 @@ def cmd_book(data, now, args):
+ 
+ 
+ def cmd_change(data, now, args):
++    numbers = {kind: n for kind, n in get_party(args).items() if n is not None}
++    named = bool(numbers) or args.vehicle is not None
++    if named == (args.sailing is not None):
++        raise base.BadInput("name either a sailing or what changes (--adults, --children, --infants, --vehicle)")
++    if named:
++        vehicle = args.vehicle
++        if vehicle is not None:
++            vehicle = False if vehicle == "none" else bookings.parse_vehicle(vehicle)
++        difference, promoted = desk.change_party(data, now, args.booking, numbers, vehicle)
++        return [f"{args.booking} changed, {to_pay(difference)}", *promoted_lines(promoted)]
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+ 
+@@ -97,7 +107,7 @@ def cmd_show(data, now, args):
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+     fields = [("Sailing", f"{s['id']} {s['route']} {show_time(s['departs'])}"), ("Name", b["name"]), ("Contact", b["contact"]),
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+-              ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
++              ("Booked", show_time(b["booked_at"])), ("Fare", show_money(bookings.fare(b))),
+               ("Paid", show_money(bookings.paid(b)))]
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+@@ -173,11 +183,11 @@ def build_parser():
+     def add_group(name):
+         return commands.add_parser(name).add_subparsers(dest="what", required=True)
+ 
+-    def add_party(command):
+-        command.add_argument("--adults", type=int, default=1)
+-        command.add_argument("--children", type=int, default=0)
+-        command.add_argument("--infants", type=int, default=0)
+-        command.add_argument("--vehicle", help="such as car:4.5")
++    def add_party(command, adults=1, others=0, vehicle="such as car:4.5"):
++        command.add_argument("--adults", type=int, default=adults)
++        command.add_argument("--children", type=int, default=others)
++        command.add_argument("--infants", type=int, default=others)
++        command.add_argument("--vehicle", help=vehicle)
+ 
+     sailing = add_group("sailing")
+     c = add(sailing, "add", cmd_sailing_add, changes=True)
+@@ -212,7 +222,8 @@ def build_parser():
+     add_party(c)
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+-    c.add_argument("sailing")
++    c.add_argument("sailing", nargs="?")
++    add_party(c, adults=None, others=None, vehicle="such as car:4.5, or none")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..d0083d6 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, percent
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -55,13 +55,79 @@ def change(data, now, bid, sid):
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
+-    difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
++    difference = fares.total(rates, booking["party"]) - bookings.fare(booking)
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
++    booking.pop("extra", None)  # everything is at the new sailing's fare now
+     store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
++def change_party(data, now, bid, numbers, vehicle):
++    """Changes who comes along, and with what. numbers holds only the kinds that were named; vehicle is None if
++    it was not named, and False for no vehicle. Returns what is to pay, and who came off the waiting list."""
++    booking = store.find(data["bookings"], bid, "booking")
++    old_party, old_vehicle = booking["party"], booking["vehicle"]
++    party = {**old_party, **numbers}
++    vehicle = old_vehicle if vehicle is None else vehicle or None
++    bookings.check_party(party)
++    check_status(booking)
++    if party == old_party and vehicle == old_vehicle:
++        raise SkerryError(f"nothing to change on {bid}")
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    check_bookable(sailing, now)
++
++    added = {kind: max(party[kind] - old_party[kind], 0) for kind in party}
++    swapped = bool(old_vehicle) and (not vehicle or vehicle["kind"] != old_vehicle["kind"])
++    new_vehicle = bool(vehicle) and (not old_vehicle or swapped)
++    longer = bookings.deck_need(vehicle) > bookings.deck_need(old_vehicle)
++    if any(added.values()) or new_vehicle or longer:
++        if waitlist.waiting(data, sailing["id"]):
++            raise SkerryError(f"{sailing['id']} has a waiting list")
++        seats, deck = bookings.room(data, sailing)
++        more_people = bookings.people(party) - bookings.people(old_party)
++        more_deck = bookings.deck_need(vehicle) - bookings.deck_need(old_vehicle)
++        if (more_people > 0 and more_people > seats) or (longer and more_deck > deck):
++            raise SkerryError(f"{sailing['id']} is full")
++
++    # First what is dropped, the one added last going first.
++    before = bookings.fare(booking)
++    rates, extra = dict(booking["rates"]), list(booking.get("extra", ()))
++    left = {kind: min(party[kind], old_party[kind]) for kind in party}
++    for kind in party:
++        for _ in range(old_party[kind] - left[kind]):
++            last = next((i for i in reversed(range(len(extra))) if extra[i]["kind"] == kind), None)
++            if last is not None:
++                del extra[last]
++    if swapped:
++        rates["vehicle"] = 0
++    between = fares.total(rates, left, extra)
++
++    # Then what is added, at today's fare.
++    for kind, count in added.items():
++        if count:
++            cents = fares.today(data, sailing["route"], kind)
++            extra += [{"kind": kind, "cents": cents} for _ in range(count)]
++    if new_vehicle:
++        rates["vehicle"] = fares.today(data, sailing["route"], vehicle["kind"])
++
++    dropped, available = before - between, bookings.keepable(booking)
++    share = percent(dropped, fares.refund_pct(sailings.minutes_left(sailing, now)))
++    refund = min(share, available)
++    kept = booking.get("kept", 0) + min(dropped - share, available - refund)
++    difference = fares.total(rates, party, extra) - between - refund
++
++    booking["party"], booking["vehicle"], booking["rates"] = party, vehicle, rates
++    for key, value in (("extra", extra), ("kept", kept)):
++        booking.pop(key, None)
++        if value:
++            booking[key] = value
++    bookings.pay(booking, now, "change", difference)
++    code = f"{vehicle['kind']}:{vehicle['length_dm']}" if vehicle else "none"
++    store.note(data, now, "change", bid, sailing=sailing["id"], party=bookings.show_party(party), vehicle=code, cents=difference)
++    return difference, waitlist.promote(data, sailing["id"], now)
++
++
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..71e540a 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -1,12 +1,13 @@
+ """Bookings to and from CSV files."""
+ 
+ import csv
++import re
+ 
+ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "extra", "kept")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+@@ -34,6 +35,28 @@ def parse_payments(text):
+     return found
+ 
+ 
++def extra_text(extra):
++    return " ".join(f"{added['kind']}={added['cents']}" for added in extra)
++
++
++def parse_extra(text, party):
++    found = []
++    for part in text.split():
++        match = re.fullmatch(r"(adult|child|infant)=([0-9]+)", part)
++        if not match:
++            raise SkerryError(f"not an added fare: {part}")
++        found.append({"kind": match.group(1), "cents": int(match.group(2))})
++    if any(sum(added["kind"] == kind for added in found) > count for kind, count in party.items()):
++        raise SkerryError("more added fares than people")
++    return found
++
++
++def parse_kept(text):
++    if not re.fullmatch(r"[0-9]+", text):
++        raise SkerryError(f"not a kept amount: {text}")
++    return int(text)
++
++
+ def write_file(data, path):
+     rows = sorted(data["bookings"], key=lambda b: b["id"])
+     with open(path, "w", encoding="utf-8", newline="") as out:
+@@ -43,7 +66,8 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"],
++                             extra_text(b.get("extra", ())), b.get("kept") or ""])
+     return len(rows)
+ 
+ 
+@@ -76,7 +100,11 @@ def _booking(data, now, row):
+             booking["paid"] = parse_money(row["paid"])
+         else:
+             booking["payments"] = []
+-    elif row.get("payments") or row.get("paid"):
++        if row.get("extra"):
++            booking["extra"] = parse_extra(row["extra"], party)
++        if row.get("kept") and parse_kept(row["kept"]):
++            booking["kept"] = parse_kept(row["kept"])
++    elif any(row.get(column) for column in ("payments", "paid", "extra", "kept")):
+         raise SkerryError("money without rates")
+     else:
+         booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..2928c21 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -35,9 +35,18 @@ def rates_for(data, sailing, vehicle):
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+-def total(rates, party):
+-    """What a party pays at these rates."""
++def today(data, route, kind):
++    """Today's fare for one more of a kind. An infant without a fare is free."""
++    table = data["fares"].get(route, {})
++    if kind != "infant" and kind not in table:
++        raise SkerryError(f"no fare for {kind} on {route}")
++    return table.get(kind, 0)
++
++
++def total(rates, party, extra=()):
++    """What a party pays at these rates. Each person in extra was added later, at a fare of their own."""
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
++    whole += sum(added["cents"] - rates[added["kind"]] for added in extra)
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
+diff --git b/tests/test_change.py b/tests/test_change.py
+new file mode 100644
+index 0000000..fb7170b
+--- /dev/null
++++ b/tests/test_change.py
+@@ -0,0 +1,44 @@
++import unittest
++
++from tests.helpers import Case
++
++
++class Change(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_export_and_import_keep_added_fares_and_kept_money(self):
++        self.book("S001", "Ada", 2)
++        self.ok("fare", "set", "BRN-ULS", "adult", "14.00")
++        self.ok("change", "B0001", "--adults", 3)
++        self.ok("change", "B0001", "--children", 1)
++        self.ok("change", "B0001", "--adults", 2, now="2031-04-30 09:00")  # 14.00 dropped, 7.00 kept
++        self.ok("export", self.folder / "out.csv")
++        other = self.folder / "other"
++        other.mkdir()
++        for name in ("sailings.json", "fares.json"):
++            (other / name).write_bytes((self.data / name).read_bytes())
++        self.ok("import", self.folder / "out.csv", data=other)
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
++
++    def test_a_malformed_value_stops_the_whole_import(self):
++        path = self.folder / "in.csv"
++        for column, value in (("kept", "-5"), ("kept", "6.25"), ("extra", "car=5"), ("extra", "adult"), ("extra", "child=625")):
++            with self.subTest(column=column, value=value):
++                path.write_text(f"sailing,name,contact,adults,rates,{column}\nS001,Ada,x,2,adult=1250,\nS001,Bo,x,2,adult=1250,{value}\n",
++                                encoding="utf-8")
++                self.refused("import", path)
++                self.assertEqual(self.files()["bookings"], [])
++
++    def test_partly_paid_booking_never_gets_back_more_than_it_paid(self):
++        path = self.folder / "in.csv"
++        path.write_text("sailing,name,contact,adults,rates,payments\nS001,Ada,x,3,adult=1250,fare@2031-04-01T09:00Z=1000\n", encoding="utf-8")
++        self.ok("import", path)
++        self.assertIn("6.25 paid back", self.ok("change", "B0001", "--adults", 2, now="2031-04-30 09:00"))
++        self.assertIn("nothing to pay", self.ok("change", "B0001", "--adults", 1))
++        self.assertIn("0.00 paid back", self.ok("cancel", "B0001"))
++
++
++if __name__ == "__main__":
++    unittest.main()

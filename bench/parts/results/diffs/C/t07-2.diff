@@ -1,0 +1,229 @@
+diff --git a/README.md b/README.md
+index ee5cde6..6c699b8 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,7 @@ that time. The tests run with `pytest`.
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
++| `sailing reopen S001` | takes a cancellation back, up to 30 minutes before the boat leaves |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+@@ -55,6 +56,8 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
++**Reopening.** `sailing reopen` puts back everybody the latest cancellation of the sailing put off: the bookings, as `booked`, each paying again what it was given back, and the waiting list. It is refused if the bookings no longer fit, or if `journal.log` doesn't show the cancellation.
++
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
+diff --git a/docs/specs/001-reopen-sailing/slice-01-reopen.md b/docs/specs/001-reopen-sailing/slice-01-reopen.md
+index 5e3ef79..21f4e15 100644
+--- a/docs/specs/001-reopen-sailing/slice-01-reopen.md
++++ b/docs/specs/001-reopen-sailing/slice-01-reopen.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -32,3 +32,11 @@ this sailing was cancelled.
+     (exit 1); no sailing given (exit 2); a cancelled sailing whose cancellation the journal doesn't show (exit 1).
+ 11. The journal keeps its earlier lines and gains lines about the reopening, one of them naming S001, with no names or
+     contacts.
++
++## Notes
++
++- What was put off is read from the journal in `desk._put_off`. It relies on `cancel_sailing` writing its `cancel` and
++  `lapse` lines directly before its `cancel-sailing` line; keep that order.
++- Found, not fixed (outside this slice): `sailings.minutes_left` counts to the advertised time, so booking, check-in and
++  promotion of a delayed sailing do too, against ADR-0003. Reopening uses the departure time. So a reopened delayed
++  sailing can refuse check-in or booking earlier than it should. Needs a `fix`.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..86a2bf9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -52,6 +52,11 @@ def cmd_sailing_cancel(data, now, args):
+     return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
+ 
+ 
++def cmd_sailing_reopen(data, now, args):
++    count, cents, waiting = desk.reopen_sailing(data, now, args.sailing, store.read_journal(args.data))
++    return [f"{args.sailing} reopened: {count} bookings back, {show_money(cents)} to pay, {waiting} back on the waiting list"]
++
++
+ def cmd_sailing_close(data, now, args):
+     desk.close_sailing(data, now, args.sailing)
+     return reports.manifest(data, args.sailing)
+@@ -191,7 +196,7 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
+-    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
++    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close), ("reopen", cmd_sailing_reopen)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+     fare = add_group("fare")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..f08cc18 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, minutes_between
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -91,6 +91,57 @@ def cancel_sailing(data, now, sid):
+     return count, cents
+ 
+ 
++def _put_off(journal, sid):
++    """What the latest cancellation of a sailing wrote: what each booking got back, and the waiting parties it ended.
++
++    `cancel_sailing` writes one `cancel` line per booking, then the `lapse` lines, then its own line. A customer's
++    cancellation in the same minute comes before them, so only as many `cancel` lines count as the last line says."""
++    lines = [line.split() for line in journal]
++    for end in range(len(lines) - 1, -1, -1):
++        _, action, subject, *figures = lines[end]
++        if subject == sid and action in ("cancel-sailing", "reopen-sailing"):
++            break
++    else:
++        action = None
++    if action != "cancel-sailing":
++        raise SkerryError(f"the journal doesn't show the cancellation of {sid}")
++    count = int(dict(f.split("=") for f in figures)["bookings"])
++    start, lapsed = end, set()
++    while start and lines[start - 1][1] == "lapse":
++        start -= 1
++        lapsed.add(lines[start][2])
++    refunds = {line[2]: -int(dict(f.split("=") for f in line[3:])["cents"]) for line in lines[start - count:start]}
++    return refunds, lapsed
++
++
++def reopen_sailing(data, now, sid, journal):
++    """Takes a cancellation back. Returns how many bookings, how much they pay, and how many parties wait again."""
++    sailing = store.find(data["sailings"], sid, "sailing")
++    if sailing["status"] != "cancelled":
++        raise SkerryError(f"{sid} is {sailing['status']}")
++    if minutes_between(now, sailing["departs"]) < waitlist.LAST_BOOKING:
++        raise SkerryError(f"it is too late to reopen {sid}")
++    refunds, lapsed = _put_off(journal, sid)
++    back = [b for b in data["bookings"] if b["id"] in refunds]
++    seats, deck = bookings.room(data, sailing)
++    if back and (sum(bookings.people(b["party"]) for b in back) > seats
++                 or sum(bookings.deck_need(b["vehicle"]) for b in back) > max(deck, 0)):
++        raise SkerryError(f"{sid} is full")
++    for booking in back:
++        cents = refunds[booking["id"]]
++        bookings.pay(booking, now, "reopen", cents)
++        booking["status"] = "booked"
++        store.note(data, now, "reopen", booking["id"], sailing=sid, people=bookings.people(booking["party"]), cents=cents)
++    rejoined = [w for w in data["waitlist"] if w["id"] in lapsed]
++    for entry in rejoined:
++        entry["status"] = "waiting"
++        store.note(data, now, "rejoin", entry["id"])
++    sailing["status"] = "open"
++    total = sum(refunds[b["id"]] for b in back)
++    store.note(data, now, "reopen-sailing", sid, bookings=len(back), cents=total)
++    return len(back), total, len(rejoined)
++
++
+ def close_sailing(data, now, sid):
+     """Before the ropes come off: who hasn't checked in stays behind."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git b/tests/test_reopen.py b/tests/test_reopen.py
+new file mode 100644
+index 0000000..b1f52fa
+--- /dev/null
++++ b/tests/test_reopen.py
+@@ -0,0 +1,83 @@
++from tests.helpers import Case
++
++STORM, CLEAR = "2031-05-01 06:00", "2031-05-01 08:00"
++
++
++class Reopen(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def cancel_sailing(self, now=STORM):
++        self.ok("sailing", "cancel", "S001", now=now)
++
++    def reopen(self, now=CLEAR):
++        return self.ok("sailing", "reopen", "S001", now=now)
++
++    def bookings(self):
++        return self.files()["bookings"]
++
++    def test_bookings_come_back_and_pay_what_they_got(self):
++        self.book("S001", "Ada Holm", 2)
++        self.ok("checkin", "B0001", now="2031-05-01 07:30")
++        self.ok("fare", "set", "BRN-ULS", "adult", "20.00")
++        self.cancel_sailing("2031-05-01 07:45")
++        self.assertEqual(self.reopen(), "S001 reopened: 1 bookings back, 25.00 to pay, 0 back on the waiting list\n")
++        booking = self.bookings()[0]
++        self.assertEqual(booking["status"], "booked")
++        self.assertEqual([p["cents"] for p in booking["payments"]], [2500, -2500, 2500])
++        self.assertEqual(booking["payments"][-1]["at"], "2031-05-01T06:00Z")
++        self.assertEqual(self.files()["sailings"][0]["status"], "open")
++
++    def test_only_what_the_latest_cancellation_put_off(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo")
++        self.cancel_sailing()
++        self.reopen()
++        self.ok("cancel", "B0001", now=STORM)  # same minute as the sailing
++        self.cancel_sailing()
++        self.assertIn("1 bookings back, 12.50 to pay", self.reopen())
++        self.assertEqual([b["status"] for b in self.bookings()], ["cancelled", "booked"])
++
++    def test_waiting_list_comes_back(self):
++        self.book("S001", "Ada Holm", 9)
++        self.book("S001", "Bo", 3, "--wait")
++        self.book("S001", "Cleo", 2, "--wait")
++        self.ok("wait", "leave", "W0002")
++        self.cancel_sailing()
++        self.assertIn("1 back on the waiting list", self.reopen())
++        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "left"])
++        self.refused("book", "S001", "--name", "Gil", "--contact", "x", now=CLEAR)
++
++    def test_goes_by_the_time_it_leaves(self):
++        self.ok("sailing", "delay", "S001", 60)
++        self.cancel_sailing()
++        self.refused("sailing", "reopen", "S001", now="2031-05-01 10:31")
++        self.reopen("2031-05-01 10:30")
++
++    def test_refused_when_it_no_longer_fits(self):
++        for line, sid in (("S001,Bo,x,10,,", "S001"), ("S002,Cy,x,1,van,29.5", "S002")):
++            with self.subTest(sid):
++                self.book(sid, "Ada Holm", 1, "--vehicle", "bike:1.0")
++                self.ok("sailing", "cancel", sid, now=STORM)
++                path = self.folder / "in.csv"
++                path.write_text(f"sailing,name,contact,adults,vehicle,length\n{line}\n", encoding="utf-8")
++                self.ok("import", path, now=STORM)
++                before = self.files()
++                self.assertIn("full", self.refused("sailing", "reopen", sid, now=CLEAR))
++                self.assertEqual(self.files(), before)
++
++    def test_refusals(self):
++        self.refused("sailing", "reopen", "S999", code=3)
++        self.refused("sailing", "reopen", "S001")
++        self.cancel_sailing()
++        (self.data / "journal.log").write_text("", encoding="utf-8")
++        self.assertIn("journal", self.refused("sailing", "reopen", "S001", now=CLEAR))
++
++    def test_journal_has_numbers_only(self):
++        self.book("S001", "Ada Holm")
++        self.cancel_sailing()
++        self.reopen()
++        journal = (self.data / "journal.log").read_text()
++        self.assertIn("reopen-sailing S001 bookings=1 cents=1250", journal)
++        self.assertNotIn("Ada", journal)

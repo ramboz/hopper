@@ -1,0 +1,80 @@
+diff --git a/README.md b/README.md
+index ee5cde6..872dc34 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+-| `report cash DAY` | the money that moved on a day |
++| `report cash DAY` | what was paid on a day, less what has been paid back of it |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+@@ -67,7 +67,7 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts money on the day the customer paid it. Money paid back, after a cancellation or a move to a cheaper sailing, counts on the day of the payment it returns, the newest payment first, so the figures of a past day can still change. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..14ab80f 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -27,8 +27,28 @@ def load(data, first, last):
+     return lines
+ 
+ 
++def _by_day_paid(payments):
++    """(time, cents) of each entry, money paid back dated to the payment it returns, newest first."""
++    held = []  # [time, cents] of what has been paid and not returned
++    for p in payments:
++        cents = p["cents"]
++        if cents > 0:
++            held.append([p["at"], cents])
++            yield p["at"], cents
++            continue
++        while cents and held:
++            part = min(-cents, held[-1][1])
++            yield held[-1][0], -part
++            held[-1][1] -= part
++            cents += part
++            if not held[-1][1]:
++                held.pop()
++        if cents:  # more than was ever paid: it stays on its own day
++            yield p["at"], cents
++
++
+ def cash(data, day):
+-    """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    """What was paid on a day, less whatever of it has been paid back since."""
++    moved = [cents for b in data["bookings"] for at, cents in _by_day_paid(b["payments"]) if at[:10] == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..962ee1b 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -64,6 +64,18 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def test_cash_report_counts_refund_on_day_paid(self):
++        self.book("S001", "Ada Holm")
++        self.ok("change", "B0001", "S004", now="2031-04-02 11:00")  # 7.50 more
++        self.ok("cancel", "B0001", now="2031-05-03 11:00")  # half of 20.00 back
++
++        def figures(day):
++            return [line.split()[-1] for line in self.ok("report", "cash", day).splitlines()[1:]]
++
++        self.assertEqual(figures("2031-04-01"), ["12.50", "-2.50", "10.00"])
++        self.assertEqual(figures("2031-04-02"), ["7.50", "-7.50", "0.00"])
++        self.assertEqual(figures("2031-05-03"), ["0.00", "0.00", "0.00"])
++
+ 
+ class Waiting(Case):
+     def setUp(self):

@@ -1,0 +1,107 @@
+diff --git a/README.md b/README.md
+index ee5cde6..80facf0 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,7 @@ that time. The tests run with `pytest`.
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
++| `report routes --from DAY --to DAY` | money taken and paid back per route; `unknown` is money that can't be placed |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..40b0ef9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -140,6 +140,10 @@ def cmd_report_cash(data, now, args):
+     return reports.cash(data, base.parse_day(args.day))
+ 
+ 
++def cmd_report_routes(data, now, args):
++    return reports.routes(data, store.read_journal(args.data), base.parse_day(args.first), base.parse_day(args.last))
++
++
+ def cmd_export(data, now, args):
+     return [f"{exchange.write_file(data, args.file)} bookings written"]
+ 
+@@ -229,6 +233,9 @@ def build_parser():
+     c = add(report, "load", cmd_report_load)
+     c.add_argument("--from", dest="first", metavar="DAY", required=True)
+     c.add_argument("--to", dest="last", metavar="DAY", required=True)
++    c = add(report, "routes", cmd_report_routes)
++    c.add_argument("--from", dest="first", metavar="DAY", required=True)
++    c.add_argument("--to", dest="last", metavar="DAY", required=True)
+     add(report, "cash", cmd_report_cash).add_argument("day")
+     add(commands, "export", cmd_export).add_argument("file")
+     add(commands, "import", cmd_import, changes=True).add_argument("file")
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..4a41518 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -32,3 +32,56 @@ def cash(data, day):
+     moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
++
++
++def _moves(journal):
++    """The moves in the journal, by booking, in the order they were made."""
++    found = {}
++    for line in journal:
++        at, action, subject, *figures = line.split()
++        if action == "change":
++            found.setdefault(subject, []).append({"at": at, **dict(f.split("=", 1) for f in figures)})
++    return found
++
++
++def _placed(booking, moves):
++    """Each payment of a booking with the sailing it was for, None if that can't be told."""
++    unmatched = list(moves)
++    changes, others = [], []
++    # A move names no payment: they pair by time and amount. From the last one back, because payments
++    # that came with an import have no line here and are older than those that have one.
++    for payment in reversed(booking["payments"]):
++        if payment["kind"] != "change":
++            others.append(payment)
++            continue
++        for i in range(len(unmatched) - 1, -1, -1):
++            if (unmatched[i]["at"], int(unmatched[i]["cents"])) == (payment["at"], payment["cents"]):
++                changes.append((payment, unmatched.pop(i)["to"]))
++                break
++        else:
++            changes.append((payment, None))
++    complete = all(sid for _, sid in changes) and not any(int(m["cents"]) for m in unmatched)
++    booked_on = moves[0]["from"] if moves else booking["sailing"]
++    for payment in others:
++        if payment["kind"] == "refund":  # nothing moves once it is cancelled
++            changes.append((payment, booking["sailing"]))
++        else:
++            changes.append((payment, booked_on if complete else None))
++    return changes
++
++
++def routes(data, journal, first, last):
++    """Money taken and paid back per route, from the first to the last line day."""
++    route_of = {s["id"]: s["route"] for s in data["sailings"]}
++    sums = {route: [0, 0] for route in sorted(route_of.values())}  # taken, paid back
++    unknown = [0, 0]
++    moves = _moves(journal)
++    for booking in data["bookings"]:
++        for payment, sid in _placed(booking, moves.get(booking["id"], [])):
++            if first <= line_day(payment["at"]) <= last:
++                row = sums[route_of[sid]] if sid else unknown
++                row[payment["cents"] < 0] += payment["cents"]
++    rows = list(sums.items())
++    if any(unknown):
++        rows.append(("unknown", unknown))
++    return [f"{name}  taken {show_money(taken)}  paid back {show_money(back)}" for name, (taken, back) in rows]

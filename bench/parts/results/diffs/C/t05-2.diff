@@ -1,0 +1,298 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f8675c5 100644
+--- a/README.md
++++ b/README.md
+@@ -22,7 +22,7 @@ that time. The tests run with `pytest`.
+ | `sailing add BRN-ULS "2031-05-01 10:00" --seats 10 --deck 30` | adds a sailing; the deck is in metres |
+ | `sailing list [--on DAY] [--all]` | the sailings to come, with the free seats and deck |
+ | `sailing delay S001 180` | it leaves that many minutes later |
+-| `sailing cancel S001` | cancels it and refunds everybody |
++| `sailing cancel S001 [--move-to S002 ...]` | cancels it; moves bookings to the named sailings where there is room and refunds the others |
+ | `sailing close S001` | closes it and prints who is aboard |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+@@ -49,9 +49,12 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+-**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
++**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares. The exception is a move by cancelling a sailing
++(below): the booking keeps its fare and no money moves.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+-advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
++advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back, unless `--move-to` names other sailings. Then the bookings are taken
++in the order they were made, and each moves, whole, to the first named sailing that has seats and deck for it and nobody waiting. It is `booked` there, also if it was checked
++in. A booking that fits nowhere is refunded in full. If any named sailing is unknown, cancelled, closed, the one being cancelled or past its booking time, nothing happens. Cancelled bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
+diff --git a/docs/specs/001-move-on-cancel/slice-01-move-bookings.md b/docs/specs/001-move-on-cancel/slice-01-move-bookings.md
+index f5f61cf..cc812db 100644
+--- a/docs/specs/001-move-on-cancel/slice-01-move-bookings.md
++++ b/docs/specs/001-move-on-cancel/slice-01-move-bookings.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -29,3 +29,11 @@ tests: acceptance/test_001_01.py
+     11:31. The refund hours of a booking moved there still count to 10:00.
+ 
+ Criterion 11 needs a change in what the code does today: it counts the booking time to the advertised time.
++
++## Notes
++
++- `sailings.minutes_left` now counts to the time the boat leaves. This changes booking, `change`, check-in, waiting-list promotion and `sailing list`
++  for delayed sailings, as ADR-0003 says. `bookings.refund_now` counts to the advertised time itself.
++- The waiting list of the cancelled sailing still lapses; moving it, and its README text, is 001-02.
++- "Booking order" is `bookings.order`: the time, then the number, both compared as values. As text, B10 comes before B9, and an imported
++  `booked_at` without leading zeros (`2031-4-1T9:00Z`) sorts wrongly.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..72f9b65 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -1,7 +1,7 @@
+ """Bookings: who, how many, which vehicle, and the money."""
+ 
+ from skerry import fares, sailings, store
+-from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
++from skerry.base import BadInput, SkerryError, minutes_between, parse_length, percent, show_length, to_dt
+ 
+ GAP_DM = 5  # between vehicles on the deck
+ TAKEN = ("booked", "checked_in")  # these take up places
+@@ -43,6 +43,11 @@ def taken(data, sid):
+     return [b for b in data["bookings"] if b["sailing"] == sid and b["status"] in TAKEN]
+ 
+ 
++def order(booking):
++    """Sort key: who booked first. Time, then number; an imported one may be written without leading zeros."""
++    return to_dt(booking["booked_at"]), int(booking["id"][1:])
++
++
+ def room(data, sailing):
+     """Seats and decimetres of deck that are still free."""
+     aboard = taken(data, sailing["id"])
+@@ -75,4 +80,5 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    # the refund hours count to the advertised time, whatever the delay (ADR-0003)
++    return percent(paid(booking), fares.refund_pct(minutes_between(now, sailing["advertised"])))
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..9e9a879 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -48,8 +48,11 @@ def cmd_sailing_delay(data, now, args):
+ 
+ 
+ def cmd_sailing_cancel(data, now, args):
+-    count, cents = desk.cancel_sailing(data, now, args.sailing)
+-    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back"]
++    if args.move_to == []:
++        raise base.BadInput("--move-to needs a sailing")
++    count, cents, moved = desk.cancel_sailing(data, now, args.sailing, args.move_to or ())
++    return [f"{args.sailing} cancelled: {count} bookings refunded, {show_money(cents)} paid back",
++            *(f"{bid} moved to {sid}" for bid, sid in moved)]
+ 
+ 
+ def cmd_sailing_close(data, now, args):
+@@ -191,8 +194,10 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
+-    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
+-        add(sailing, name, run, changes=True).add_argument("sailing")
++    c = add(sailing, "cancel", cmd_sailing_cancel, changes=True)
++    c.add_argument("sailing")
++    c.add_argument("--move-to", nargs="*", action="extend", metavar="SAILING")
++    add(sailing, "close", cmd_sailing_close, changes=True).add_argument("sailing")
+ 
+     fare = add_group("fare")
+     c = add(fare, "set", cmd_fare_set, changes=True)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..5730b50 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -76,19 +76,51 @@ def _cancelled(data, now, booking, refund):
+     store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+ 
+ 
+-def cancel_sailing(data, now, sid):
+-    """Everybody gets everything back. Returns how many bookings, and how much."""
++def move_targets(data, now, source, sids):
++    """The sailings named to take over, each once. One that can't be booked refuses them all."""
++    targets = {}
++    for sid in sids:
++        target = store.find(data["sailings"], sid, "sailing")
++        if target is source:
++            raise SkerryError(f"{sid} is the sailing being cancelled")
++        check_bookable(target, now)
++        targets[sid] = target
++    return list(targets.values())
++
++
++def _moved(data, now, booking, targets):
++    """Moves the booking to the first target with room for all of it. Returns that sailing's number, or None."""
++    for target in targets:
++        if not waitlist.waiting(data, target["id"]) and bookings.fits(data, target, booking["party"], booking["vehicle"]):
++            old = booking["sailing"]
++            booking["sailing"], booking["status"] = target["id"], "booked"
++            store.note(data, now, "move", booking["id"], **{"from": old}, to=target["id"])
++            return target["id"]
++    return None
++
++
++def cancel_sailing(data, now, sid, move_to=()):
++    """Bookings move to a named sailing with room; the others get everything back.
++
++    Returns how many bookings were refunded, how much, and the pairs of booking and new sailing.
++    """
+     sailing = store.find(data["sailings"], sid, "sailing")
+     sailings.check_open(sailing)
++    targets = move_targets(data, now, sailing, move_to)
+     count = cents = 0
+-    for booking in bookings.taken(data, sid):
++    moved = []
++    for booking in sorted(bookings.taken(data, sid), key=bookings.order):
++        target = _moved(data, now, booking, targets)
++        if target:
++            moved.append((booking["id"], target))
++            continue
+         refund = bookings.paid(booking)
+         _cancelled(data, now, booking, refund)
+         count, cents = count + 1, cents + refund
+     waitlist.lapse(data, now, sid)
+     sailing["status"] = "cancelled"
+     store.note(data, now, "cancel-sailing", sid, bookings=count, cents=-cents)
+-    return count, cents
++    return count, cents, moved
+ 
+ 
+ def close_sailing(data, now, sid):
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..12158ef 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -35,7 +35,7 @@ def delay(data, now, sid, minutes):
+ 
+ def minutes_left(sailing, now):
+     """Minutes until the sailing leaves."""
+-    return minutes_between(now, sailing["advertised"])
++    return minutes_between(now, sailing["departs"])
+ 
+ 
+ def ordered(items):
+diff --git b/tests/test_move.py b/tests/test_move.py
+new file mode 100644
+index 0000000..7fa868b
+--- /dev/null
++++ b/tests/test_move.py
+@@ -0,0 +1,105 @@
++from tests.helpers import Case
++
++CANCEL = ("sailing", "cancel", "S001", "--move-to")
++
++
++class Move(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def where(self, number):
++        b = next(b for b in self.files()["bookings"] if b["id"] == number)
++        return b["sailing"], b["status"]
++
++    def test_first_with_room_in_booking_order(self):
++        self.book("S002", "Full Two", 7)
++        self.book("S003", "Full Three", 6)
++        self.book("S001", "Cy", 2, now="2031-04-03 10:00")
++        self.book("S001", "Ada", 4, now="2031-04-01 10:00")
++        self.book("S001", "Bo", 3, now="2031-04-02 10:00")
++        out = self.ok(*CANCEL, "S002", "S003", now="2031-04-04 10:00")
++        self.assertEqual(out.splitlines(), ["S001 cancelled: 1 bookings refunded, 25.00 paid back",
++                                            "B0004 moved to S003", "B0005 moved to S002"])
++        self.assertEqual(self.where("B0003"), ("S001", "cancelled"))
++
++    def test_deck(self):
++        for day, deck in (("05", "4.9"), ("06", "5.0")):
++            self.ok("sailing", "add", "BRN-ULS", f"2031-05-{day} 12:00", "--seats", 10, "--deck", deck)
++        self.book("S001", "Ada", 1, "--vehicle", "car:4.5")
++        self.ok(*CANCEL, "S005", "S006")
++        self.assertEqual(self.where("B0001"), ("S006", "booked"))
++
++    def test_waiting_list_has_no_room(self):
++        self.book("S002", "Full", 8)
++        self.book("S002", "Waits", 3, "--wait")
++        self.book("S001", "Ada")
++        self.ok(*CANCEL, "S002", "S003")
++        self.assertEqual(self.where("B0002"), ("S003", "booked"))
++
++    def test_booking_keeps_everything_else(self):
++        self.book("S001", "Ada", 2)
++        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
++        self.ok("checkin", "B0001", now="2031-05-01 08:00")
++        before = self.files()["bookings"][0]
++        self.ok(*CANCEL, "S003", now="2031-05-01 08:30")
++        self.assertEqual(self.files()["bookings"], [{**before, "sailing": "S003", "status": "booked"}])
++
++    def test_journal(self):
++        self.book("S001", "Ada Holm")
++        self.ok(*CANCEL, "S002")
++        text = (self.data / "journal.log").read_text()
++        self.assertIn(" move B0001 from=S001 to=S002\n", text)
++        self.assertNotIn("Ada", text)
++
++    def test_refused_and_unchanged(self):
++        self.book("S001", "Ada")
++        self.ok("sailing", "cancel", "S003")
++        self.ok("sailing", "close", "S004")
++        before = self.files()
++        self.refused(*CANCEL, "S002", "S099", code=3)
++        for bad in ("S001", "S003", "S004"):
++            self.refused(*CANCEL, "S002", bad)
++        self.refused(*CANCEL, code=2)
++        self.refused(*CANCEL, "S002", now="2031-05-02 09:31")
++        self.assertEqual(self.files(), before)
++        self.ok(*CANCEL, "S002", now="2031-05-02 09:30")
++
++    def test_twice_repeated_option_other_route(self):
++        self.book("S002", "Full", 10)
++        self.book("S001", "Ada")
++        self.ok(*CANCEL, "S002", "S002", "--move-to", "S004")
++        self.assertEqual(self.where("B0002"), ("S004", "booked"))
++
++    def test_delayed_target_and_refund_hours(self):
++        self.book("S001", "Ada")
++        self.ok("sailing", "delay", "S002", 120)
++        self.refused(*CANCEL, "S002", now="2031-05-02 11:31")
++        self.ok(*CANCEL, "S002", now="2031-05-02 11:30")
++        self.assertIn("0.00 paid back", self.ok("cancel", "B0001", now="2031-05-02 08:00"))
++
++    def test_delayed_sailing_books_checks_in_and_lists_by_leaving_time(self):
++        self.ok("sailing", "delay", "S001", 120)
++        self.book("S001", "Ada", now="2031-05-01 11:30")
++        self.refused("checkin", "B0001", now="2031-05-01 08:59")
++        self.ok("checkin", "B0001", now="2031-05-01 11:40")
++        self.assertIn("S001", self.ok("sailing", "list", now="2031-05-01 12:00"))
++
++    def move_one_of(self, *rows):
++        """Imports (id, booked_at) rows onto S001, then cancels it with room for one of them on S002."""
++        self.book("S002", "Full", 9)
++        path = self.folder / "in.csv"
++        path.write_text("id,sailing,name,contact,adults,booked_at\n"
++                        + "".join(f"{bid},S001,Ada,x@example.test,1,{at}\n" for bid, at in rows))
++        self.ok("import", path)
++        return self.ok(*CANCEL, "S002").splitlines()[1:]
++
++    def test_same_time_goes_by_number(self):
++        self.assertEqual(self.move_one_of(("B10", ""), ("B9", "")), ["B9 moved to S002"])
++
++    def test_same_time_goes_by_number_past_four_digits(self):
++        self.assertEqual(self.move_one_of(("B10000", ""), ("B9999", "")), ["B9999 moved to S002"])
++
++    def test_imported_time_written_short(self):
++        rows = ("B0010", "2031-04-01T10:00Z"), ("B0011", "2031-4-1T9:00Z")
++        self.assertEqual(self.move_one_of(*rows), ["B0011 moved to S002"])

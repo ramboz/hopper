@@ -1,0 +1,84 @@
+diff --git a/README.md b/README.md
+index ee5cde6..5847bc0 100644
+--- a/README.md
++++ b/README.md
+@@ -59,13 +59,13 @@ Only a booking with the status `booked` can be moved or cancelled.
+ 0.5 m. A booking needs at least one adult.
+ 
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+-the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
++the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. A booking that says `no_show` can still be checked in until the boat leaves, if there is room for it and nobody is waiting. `sailing list` shows the sailings that have not left yet.
+ 
+ **Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
+-**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
++**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes, except that a `no_show` who turns up before the boat leaves can be checked in.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..397be28 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, minutes_between
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -105,13 +105,21 @@ def close_sailing(data, now, sid):
+ 
+ def checkin(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+-    check_status(booking)
++    late = booking["status"] == "no_show"  # taken as long as the boat is still there
++    if not late:
++        check_status(booking)
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    sailings.check_open(sailing)
+-    left = sailings.minutes_left(sailing, now)
++    if not (late and sailing["status"] == "closed"):
++        sailings.check_open(sailing)
++    left = minutes_between(now, sailing["departs"]) if late else sailings.minutes_left(sailing, now)
+     if left > CHECKIN_FROM:
+         raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+-    if left < CHECKIN_UNTIL:
++    if left < (0 if late else CHECKIN_UNTIL):
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
++    if late:  # a no_show holds no place, so there has to be one again
++        if waitlist.waiting(data, sailing["id"]):
++            raise SkerryError(f"{sailing['id']} has a waiting list")
++        if not bookings.fits(data, sailing, booking["party"], booking["vehicle"]):
++            raise SkerryError(f"{sailing['id']} is full")
+     booking["status"] = "checked_in"
+     store.note(data, now, "checkin", bid, sailing=sailing["id"])
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..9c36a27 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -52,6 +52,20 @@ class Booking(Case):
+         self.assertEqual(out.splitlines()[1:], ["B0001  bo Lund  2+0+0  -  checked_in", "1 bookings, 2 people, 0 vehicles"])
+         self.assertEqual(self.booking("B0002")["status"], "no_show")
+ 
++    def test_no_show_checks_in_until_the_boat_leaves(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund")
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        self.ok("checkin", "B0001", now="2031-05-01 10:00")
++        self.assertEqual(self.booking("B0001")["status"], "checked_in")
++        self.refused("checkin", "B0002", now="2031-05-01 10:01")
++
++    def test_no_show_on_delayed_sailing(self):
++        self.book("S001", "Ada Holm")
++        self.ok("sailing", "delay", "S001", 60)
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        self.ok("checkin", "B0001", now="2031-05-01 10:50")
++
+     def test_sailing_cancel_refunds_everything(self):
+         self.book("S001", "Ada Holm", 2)
+         out = self.ok("sailing", "cancel", "S001", now="2031-05-01 08:00")

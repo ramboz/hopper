@@ -1,0 +1,459 @@
+diff --git a/README.md b/README.md
+index ee5cde6..ee5b9d0 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,8 @@ that time. The tests run with `pytest`.
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
++| `split B0001 [--adults N] [--children N] [--infants N] --name N --contact C` | gives those people a booking of their own on the same sailing; no money moves |
++| `join B0001 B0002` | puts the second booking into the first; no money moves |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+@@ -51,7 +53,7 @@ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+-advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
++advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled and joined bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
+@@ -67,7 +69,8 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed. At a split the money paid is shared out by entries
++of their own, and at a join it goes over to the first booking the same way; no money moved, so the cash report leaves them out.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/docs/specs/001-split-and-join/slice-01-split.md b/docs/specs/001-split-and-join/slice-01-split.md
+index 4285a8b..6281e6a 100644
+--- a/docs/specs/001-split-and-join/slice-01-split.md
++++ b/docs/specs/001-split-and-join/slice-01-split.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -24,3 +24,10 @@ Fares in the examples: adult 12.50, child 6.25, car 28.00; Saturdays 10% more.
+ 8. A waiting list does not stop a split, and nobody comes off it.
+ 9. The journal gets a line with numbers and amounts only, no name or contact. A refused split changes nothing.
+ 10. `export` read by `import` into a folder with the same sailings gives the same bookings, and the cash report there is the same.
++
++## Notes
++
++- The shared-out money is a pair of payment entries of kind `split`, which `reports.cash` leaves out. A join needs its kind left out too.
++- The new booking's vehicle rate is 0, because `fares.total` adds it whether or not there is a vehicle.
++- `sailings.minutes_left` counts to the advertised time, also where the boat's own time should count (booking, moving, check-in,
++  waiting list, `sailing list`). That is right for refunds only (ADR-0003). `split` works out the time from `departs` itself. Not fixed here.
+diff --git a/docs/specs/001-split-and-join/slice-02-join.md b/docs/specs/001-split-and-join/slice-02-join.md
+index f6690b3..a561832 100644
+--- a/docs/specs/001-split-and-join/slice-02-join.md
++++ b/docs/specs/001-split-and-join/slice-02-join.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_02.py
+ needs: 001-01
+ ---
+@@ -20,3 +20,10 @@ needs: 001-01
+ 8. A waiting list does not stop a join, and nobody comes off it.
+ 9. The journal gets a line with numbers and amounts only.
+ 10. `export` read by `import` keeps a `joined` booking as it is.
++
++## Notes
++
++- The money goes over as a pair of payment entries of kind `join`, which `reports.cash` leaves out, like `split`.
++- `split` and `join` share `desk.check_regroup`, which goes by the time the boat leaves.
++- Still open from 001-01: booking, moving, check-in, the waiting list and `sailing list` use `sailings.minutes_left`, which counts
++  to the advertised time. ADR-0003 says they go by the time the boat leaves.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..1a66782 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -64,10 +64,11 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def make(data, now, sid, name, contact, party, vehicle, rates, fare=True):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+-    pay(booking, now, "fare", fares.total(rates, party))
++    if fare:
++        pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..4dae8a9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -87,6 +87,16 @@ def cmd_change(data, now, args):
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+ 
+ 
++def cmd_split(data, now, args):
++    new = desk.split(data, now, args.booking, args.name, args.contact, get_party(args))
++    return [f"{new['id']} split off {args.booking}, nothing to pay"]
++
++
++def cmd_join(data, now, args):
++    desk.join(data, now, args.booking, args.other)
++    return [f"{args.other} joined into {args.booking}, nothing to pay"]
++
++
+ def cmd_cancel(data, now, args):
+     refund, promoted = desk.cancel(data, now, args.booking)
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+@@ -109,7 +119,7 @@ def cmd_bookings(data, now, args):
+         store.find(data["sailings"], args.sailing, "sailing")
+     return [f"{b['id']}  {b['sailing']}  {b['name']}  {bookings.show_party(b['party'])}  {bookings.show_vehicle(b['vehicle'])}  {b['status']}"
+             for b in sorted(data["bookings"], key=lambda b: b["id"])
+-            if (args.all or b["status"] != "cancelled") and args.sailing in (None, b["sailing"])]
++            if (args.all or b["status"] not in ("cancelled", "joined")) and args.sailing in (None, b["sailing"])]
+ 
+ 
+ def cmd_checkin(data, now, args):
+@@ -173,11 +183,12 @@ def build_parser():
+     def add_group(name):
+         return commands.add_parser(name).add_subparsers(dest="what", required=True)
+ 
+-    def add_party(command):
++    def add_party(command, vehicle=True):
+         command.add_argument("--adults", type=int, default=1)
+         command.add_argument("--children", type=int, default=0)
+         command.add_argument("--infants", type=int, default=0)
+-        command.add_argument("--vehicle", help="such as car:4.5")
++        if vehicle:
++            command.add_argument("--vehicle", help="such as car:4.5")
+ 
+     sailing = add_group("sailing")
+     c = add(sailing, "add", cmd_sailing_add, changes=True)
+@@ -210,6 +221,14 @@ def build_parser():
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
+     add_party(c)
++    c = add(commands, "split", cmd_split, changes=True)
++    c.add_argument("booking")
++    c.add_argument("--name", required=True)
++    c.add_argument("--contact", required=True)
++    add_party(c, vehicle=False)
++    c = add(commands, "join", cmd_join, changes=True)
++    c.add_argument("booking")
++    c.add_argument("other")
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..5d4eae2 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, minutes_between
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -62,6 +62,63 @@ def change(data, now, bid, sid):
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
++def check_regroup(sailing, now, what):
++    """May bookings on the sailing still be split or joined?"""
++    sailings.check_open(sailing)
++    # by the time the boat leaves, delay included
++    if minutes_between(now, sailing["departs"]) < waitlist.LAST_BOOKING:
++        raise SkerryError(f"{what} on {sailing['id']} has ended")
++
++
++def split(data, now, bid, name, contact, party):
++    """Some of a party get a booking of their own. The money paid is shared out; none moves."""
++    if not name.strip():
++        raise BadInput("a booking needs a name")
++    bookings.check_party(party)
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking)
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    check_regroup(sailing, now, "splitting")
++    left = {kind: booking["party"][kind] - party[kind] for kind in party}
++    if min(left.values()) < 0:
++        raise SkerryError(f"{bid} doesn't have that many people")
++    bookings.check_party(left)
++    rates = {**booking["rates"], "vehicle": 0}
++    cents = min(fares.total(rates, party), bookings.paid(booking))
++    new = bookings.make(data, now, sailing["id"], name, contact, party, None, rates, fare=False)
++    bookings.pay(booking, now, "split", -cents)
++    bookings.pay(new, now, "split", cents)
++    booking["party"] = left
++    store.note(data, now, "split", bid, new=new["id"], cents=cents)
++    return new
++
++
++def join(data, now, bid, other_bid):
++    """The second booking goes into the first. The money paid goes with it; none moves."""
++    booking = store.find(data["bookings"], bid, "booking")
++    other = store.find(data["bookings"], other_bid, "booking")
++    if booking is other:
++        raise SkerryError(f"{bid} can't be joined with itself")
++    check_status(booking)
++    check_status(other)
++    if booking["sailing"] != other["sailing"]:
++        raise SkerryError(f"{bid} and {other_bid} are on different sailings")
++    check_regroup(store.find(data["sailings"], booking["sailing"], "sailing"), now, "joining")
++    if any(booking["rates"][kind] != other["rates"][kind] for kind in ("adult", "child", "infant", "weekend")):
++        raise SkerryError(f"{bid} and {other_bid} have different rates")
++    if booking["vehicle"] and other["vehicle"]:
++        raise SkerryError(f"{bid} and {other_bid} both have a vehicle")
++    if other["vehicle"]:
++        booking["vehicle"] = dict(other["vehicle"])
++        booking["rates"] = {**booking["rates"], "vehicle": other["rates"]["vehicle"]}
++    booking["party"] = {kind: count + other["party"][kind] for kind, count in booking["party"].items()}
++    cents = bookings.paid(other)
++    bookings.pay(other, now, "join", -cents)
++    bookings.pay(booking, now, "join", cents)
++    other["status"] = "joined"
++    store.note(data, now, "join", bid, **{"from": other_bid}, cents=cents)
++
++
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..ad248c4 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -8,7 +8,7 @@ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+            "booked_at")
+ NEEDED = ("sailing", "name", "contact", "adults")
+-STATUSES = ("booked", "checked_in", "no_show", "cancelled")
++STATUSES = ("booked", "checked_in", "no_show", "cancelled", "joined")
+ 
+ 
+ def rates_text(rates):
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..0fcb08b 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -29,6 +29,7 @@ def load(data, first, last):
+ 
+ def cash(data, day):
+     """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    moved = [p["cents"] for b in data["bookings"] for p in b["payments"]
++             if p["at"][:10] == day and p["kind"] not in ("split", "join")]  # shared out, not moved
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git b/tests/test_join.py b/tests/test_join.py
+new file mode 100644
+index 0000000..8c68b27
+--- /dev/null
++++ b/tests/test_join.py
+@@ -0,0 +1,116 @@
++from tests.helpers import Case
++
++
++class Join(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def two(self, first=(), second=(), sailing="S001"):
++        self.book(sailing, "Ann", 1, *first)
++        self.book(sailing, "Bo", 1, *second)
++
++    def join(self, a="B0001", b="B0002", **options):
++        return self.run_("join", a, b, **options)
++
++    def refuse(self, code, a="B0001", b="B0002", **options):
++        before = self.files()
++        got, _, err = self.join(a, b, **options)
++        self.assertEqual(got, code, err)
++        self.assertEqual(self.files(), before)
++
++    def paid(self):
++        return [sum(p["cents"] for p in b["payments"]) for b in self.files()["bookings"]]
++
++    def test_join_puts_the_people_and_money_together(self):
++        self.two(second=("--children", 1, "--infants", 1))
++        cash = self.ok("report", "cash", "2031-04-01")
++        self.assertEqual(self.join()[:2], (0, "B0002 joined into B0001, nothing to pay\n"))
++        first, second = self.files()["bookings"]
++        self.assertEqual((first["name"], first["party"]), ("Ann", {"adult": 2, "child": 1, "infant": 1}))
++        self.assertEqual((second["status"], second["party"]), ("joined", {"adult": 1, "child": 1, "infant": 1}))
++        self.assertEqual(self.paid(), [3125, 0])
++        self.assertEqual(self.ok("report", "cash", "2031-04-01"), cash)
++        self.assertNotIn("B0002", self.ok("bookings"))
++        self.assertIn("B0002", self.ok("bookings", "--all"))
++        self.assertNotIn("B0002", self.ok("manifest", "S001"))
++        self.assertIn("join B0001 from=B0002 cents=1875", self.ok("journal"))
++
++    def test_vehicle_and_its_fare_go_along(self):
++        self.two(second=("--vehicle", "car:4.5"))
++        self.assertEqual(self.join()[0], 0)
++        first, second = self.files()["bookings"]
++        self.assertEqual(first["vehicle"], {"kind": "car", "length_dm": 45})
++        self.assertEqual((first["rates"]["vehicle"], second["rates"]["vehicle"]), (2800, 2800))
++        self.assertEqual(second["vehicle"], first["vehicle"])
++        self.assertIn("car 4.5 m", self.ok("show", "B0002"))
++
++    def test_two_vehicles(self):
++        self.two(first=("--vehicle", "bike:2"), second=("--vehicle", "car:4.5"))
++        self.refuse(1)
++
++    def test_each_rate_must_be_the_same(self):
++        for kind in ("adult", "child", "infant", "weekend"):
++            with self.subTest(kind):
++                self.data = self.folder / kind
++                self.world()
++                path = self.folder / f"{kind}.csv"
++                rates = {"adult": 1250, "child": 625, "infant": 0, "weekend": 0}
++                lines = ["sailing,name,contact,adults,rates"]
++                for other in (rates, {**rates, kind: rates[kind] + 5}):
++                    lines.append("S001,Ann,c,1," + " ".join(f"{k}={v}" for k, v in other.items()))
++                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++                self.ok("import", path)
++                self.refuse(1)
++
++    def test_refusals(self):
++        self.two()
++        self.book("S002", "Cy")
++        self.refuse(1, b="B0001")
++        self.refuse(1, b="B0003")
++        self.refuse(3, b="B0009")
++        self.refuse(3, a="B0009")
++        self.assertEqual(self.run_("join", "B0001", "B0002", "B0003")[0], 2)
++        self.ok("cancel", "B0002")
++        self.refuse(1)
++        self.refuse(1, a="B0002", b="B0001")
++
++    def test_closed_sailing(self):
++        self.two()
++        for bid in ("B0001", "B0002"):
++            self.ok("checkin", bid, now="2031-05-01 08:00")
++        self.ok("sailing", "close", "S001")
++        self.refuse(1)
++
++    def test_time_goes_by_when_the_boat_leaves(self):
++        self.two()
++        self.refuse(1, now="2031-05-01 09:31")
++        self.ok("sailing", "delay", "S001", 180)
++        self.refuse(1, now="2031-05-01 12:31")
++        self.assertEqual(self.join(now="2031-05-01 12:30")[0], 0)
++
++    def test_a_joined_booking_is_done_with(self):
++        self.two()
++        self.join()
++        for args in (("cancel", "B0002"), ("change", "B0002", "S002"), ("checkin", "B0002"), ("join", "B0001", "B0002"),
++                     ("split", "B0002", "--name", "D", "--contact", "c")):
++            self.refused(*args)
++        self.assertIn("25.00 paid back", self.ok("cancel", "B0001"))
++
++    def test_waiting_list_stays(self):
++        self.two()
++        self.book("S001", "Cy", 9, "--wait")
++        self.assertEqual(self.join()[0], 0)
++        self.assertEqual(self.files()["waitlist"][0]["status"], "waiting")
++        self.assertEqual(len(self.files()["bookings"]), 2)
++
++    def test_export_and_import_keep_it(self):
++        self.two()
++        self.assertEqual(self.join()[0], 0)
++        other, path = self.folder / "other", self.folder / "b.csv"
++        self.data, first = other, self.data
++        self.world()
++        self.ok("export", path, data=first)
++        self.ok("import", path)
++        self.assertEqual(self.files()["bookings"], self.files(first)["bookings"])
++        self.assertEqual(self.ok("report", "cash", "2031-04-01"), self.ok("report", "cash", "2031-04-01", data=first))
+diff --git b/tests/test_split.py b/tests/test_split.py
+new file mode 100644
+index 0000000..01d4ecc
+--- /dev/null
++++ b/tests/test_split.py
+@@ -0,0 +1,74 @@
++from tests.helpers import Case
++
++
++class Split(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def split(self, *party, bid="B0001", name="Bo", **options):
++        party = party or ("--adults", 1)
++        return self.run_("split", bid, *party, "--name", name, "--contact", "c", **options)
++
++    def refuse(self, code, *party, **options):
++        before = self.files()
++        got, _, err = self.split(*party, **options)
++        self.assertEqual(got, code, err)
++        self.assertEqual(self.files(), before)
++
++    def test_split_shares_money_without_moving_it(self):
++        self.book("S003", "Ann", 2, "--children", 2, "--vehicle", "car:4.5")
++        cash = self.ok("report", "cash", "2031-04-01")
++        self.ok("fare", "set", "BRN-ULS", "adult", "20.00")
++        code, out, _ = self.split("--adults", 1, "--children", 1)
++        self.assertEqual((code, out), (0, "B0002 split off B0001, nothing to pay\n"))
++        old, new = self.files()["bookings"]
++        self.assertEqual(old["party"], {"adult": 1, "child": 1, "infant": 0})
++        self.assertEqual(new["party"], {"adult": 1, "child": 1, "infant": 0})
++        self.assertEqual(new["rates"], {**old["rates"], "vehicle": 0})
++        self.assertIsNone(new["vehicle"])
++        self.assertEqual(sum(p["cents"] for p in new["payments"]), 2065)
++        self.assertEqual(sum(p["cents"] for p in old["payments"]), 5140)
++        self.assertEqual(self.ok("report", "cash", "2031-04-01"), cash)
++        self.assertIn("split B0001 new=B0002 cents=2065", self.ok("journal"))
++
++    def test_no_more_money_than_was_paid(self):
++        path = self.folder / "b.csv"
++        path.write_text("sailing,name,contact,adults,rates,payments\n"
++                        "S001,Ann,c,2,adult=1250,fare@2031-04-01T09:00Z=1000\n", encoding="utf-8")
++        self.ok("import", path)
++        self.assertEqual(self.split()[0], 0)
++        self.assertEqual([sum(p["cents"] for p in b["payments"]) for b in self.files()["bookings"]], [0, 1000])
++
++    def test_refusals(self):
++        self.book("S001", "Ann", 2, "--children", 1)
++        self.refuse(1, "--adults", 2)
++        self.refuse(1, "--adults", 0, "--children", 1)
++        self.refuse(1, "--children", 2)
++        self.refuse(1, "--infants", 1)
++        self.refuse(2, "--children", -1)
++        self.refuse(2, name=" ")
++        self.refuse(3, bid="B0009")
++        self.refuse(2, "--vehicle", "car:4.5")
++        self.ok("checkin", "B0001", now="2031-05-01 08:00")
++        self.refuse(1)
++
++    def test_closed_sailing(self):
++        self.book("S001", "Ann", 2)
++        self.ok("checkin", "B0001", now="2031-05-01 08:00")
++        self.ok("sailing", "close", "S001")
++        self.refuse(1)
++
++    def test_time_goes_by_when_the_boat_leaves(self):
++        self.book("S001", "Ann", 3)
++        self.refuse(1, now="2031-05-01 09:31")
++        self.ok("sailing", "delay", "S001", 180)
++        self.refuse(1, now="2031-05-01 12:31")
++        self.assertEqual(self.split(now="2031-05-01 12:30")[0], 0)
++
++    def test_waiting_list_stays(self):
++        self.book("S001", "Ann", 2)
++        self.book("S001", "Cy", 9, "--wait")
++        self.assertEqual(self.split()[0], 0)
++        self.assertEqual(self.files()["waitlist"][0]["status"], "waiting")
++        self.assertEqual(len(self.files()["bookings"]), 2)
