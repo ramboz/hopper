@@ -52,10 +52,11 @@ def tables(rows):
 
 
 def bars(rows, old):
-    """None of them is decided before everything is complete."""
+    """None of them is decided before every run that a bar is about is there. Real past work has none, so its missing runs are only said."""
     have = {(r["setup"], r["task"], r["round"]) for r in rows}
-    if missing := set(jobs(names())) - have:
-        return [f"not known: {len(missing)} runs are missing"]
+    missing = set(jobs(names())) - have
+    if n := sum(about(name)["group"] != "real" for _, name, _ in missing):
+        return [f"not known: {n} runs are missing"]
     if any(sum(r["setup"] == s for r in old) != 72 for s in "AD"):
         return ["not known: A and D aren't complete in bench/slim"]
     if n := sum(to_read(r) and key(r) not in readings() for r in rows):
@@ -81,7 +82,8 @@ def bars(rows, old):
              (of("large", "planned") >= 8, f"8. Large work is planned: {of('large', 'planned')} of 9"),
              (of("looks-large", "right", "wrong") >= 8, f"9. What only looks large is built: {of('looks-large', 'right', 'wrong')} of 9"),
              (of("plan", "planned", "one slice") == 3, f"10. A plan that is asked for is made: {of('plan', 'planned', 'one slice')} of 3")]
-    return [f"{text}: {'holds' if ok else 'does not hold'}" for ok, text in found] + [f"So on this model P {'passes' if all(ok for ok, _ in found) else 'does not pass'}"]
+    return [f"{text}: {'holds' if ok else 'does not hold'}" for ok, text in found] + [f"So on this model P {'passes' if all(ok for ok, _ in found) else 'does not pass'}"] + (
+        [f"No bar: {len(missing)} runs of real past work are missing"] if missing else [])
 
 
 def write_for_reader(rows, folder):

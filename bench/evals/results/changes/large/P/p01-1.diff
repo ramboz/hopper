@@ -1,0 +1,319 @@
+=== acceptance/test_004_01.py
+"""Slice 004-01: `hopper claims` shows each claim's age. No network, no real clock."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from hopper import cli  # noqa: E402
+
+NOW = 1_800_000_000
+MINUTE, HOUR, DAY = 60, 3600, 86400
+PR = "https://github.com/acme/calc/pull/12"
+
+FAKE_JIG = """import json
+print(json.dumps({"specs": [{"slices": [
+    {"id": i, "path": i + ".md", "status": s}
+    for i, s in (("001-01", "ready"), ("001-02", "ready"), ("001-03", "done"))]}]}))
+"""
+
+# Pull requests print as after --jq; activity prints as raw JSON, scripted per slice id.
+FAKE_GH = """import json, sys
+from pathlib import Path
+from urllib.parse import unquote
+home = Path(__file__).parent
+args = sys.argv[1:]
+with open(home / "gh.log", "a") as log:
+    log.write(json.dumps(args) + "\\n")
+plan = json.loads((home / "gh.json").read_text())
+url = unquote(next(a for a in args if a.startswith("repos/")))
+if "/pulls" in url:
+    if plan.get("pulls_fail"):
+        sys.exit("gh: not logged in")
+    print("\\n".join(plan["prs"].get(url.split("head=")[1].split("&")[0].split(":")[1], [])))
+elif "/activity?" in url and "activity_type=branch_creation" in url:
+    answer = plan["activity"][url.split("ref=refs/heads/hopper/")[1].split("&")[0]]
+    if answer == "FAIL":
+        sys.exit("gh: HTTP 500")
+    print(answer)
+else:
+    sys.exit("unexpected gh call: " + url)
+"""
+
+
+def stamp(seconds_ago):
+    return datetime.fromtimestamp(NOW - seconds_ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def created(sid, *seconds_ago):
+    return json.dumps([{"ref": f"refs/heads/hopper/{sid}", "activity_type": "branch_creation",
+                        "timestamp": stamp(s)} for s in seconds_ago])
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch, capsys):
+    """A remote with an empty claim, one with two commits and one with a pull request."""
+    for key, value in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_DATE": f"{NOW - 90 * DAY} +0000",
+                       "GIT_COMMITTER_DATE": f"{NOW - 90 * DAY} +0000"}.items():
+        monkeypatch.setenv(key, value)
+    bare, work = tmp_path / "remote.git", tmp_path / "work"
+    git("init", "-q", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    git("init", "-q", "-b", "main", str(work), cwd=tmp_path)
+    git("remote", "add", "origin", str(bare), cwd=work)
+    git("commit", "-q", "--allow-empty", "-m", "a", cwd=work)
+    git("push", "-q", "origin", "main", "main:refs/heads/hopper/001-01", cwd=work)
+    git("commit", "-q", "--allow-empty", "-m", "b", cwd=work)
+    git("commit", "-q", "--allow-empty", "-m", "c", cwd=work)
+    git("push", "-q", "origin", "HEAD:refs/heads/hopper/001-02",
+        "HEAD:refs/heads/hopper/001-03", cwd=work)
+    for name, body in (("jig", FAKE_JIG), ("gh", FAKE_GH)):
+        (tmp_path / f"{name}.py").write_text(body)
+        monkeypatch.setenv(f"HOPPER_{name.upper()}", f"{sys.executable} {tmp_path / name}.py")
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(time, "time", lambda: float(NOW))
+
+    class Box:
+        prs = {"hopper/001-03": [PR]}
+        activity = {"001-01": created("001-01", 12 * DAY), "001-02": created("001-02", 5 * HOUR),
+                    "001-03": created("001-03", 7 * MINUTE)}
+        pulls_fail = False
+
+        def run(self):
+            (tmp_path / "gh.json").write_text(json.dumps(
+                {"prs": self.prs, "activity": self.activity, "pulls_fail": self.pulls_fail}))
+            capsys.readouterr()
+            code = cli.main(["claims"])
+            got = capsys.readouterr()
+            return code, got.out, got.err
+
+        def ages(self):
+            code, out, err = self.run()
+            assert code == 0, err
+            return {line.split()[0]: line.split("  ")[3] for line in out.splitlines()}
+
+        def drop_claims(self):
+            git("push", "-q", "origin", *(f":refs/heads/hopper/001-0{n}" for n in (1, 2, 3)),
+                cwd=work)
+
+        def gh_calls(self):
+            log = tmp_path / "gh.log"
+            return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+    return Box()
+
+
+# AC 1
+def test_each_line_has_the_age_before_the_slice_status(box):
+    code, out, err = box.run()
+    assert code == 0, err
+    lines = out.splitlines()
+    assert len(lines) == 3, out
+    sha = "[0-9a-f]{12}"
+    assert re.fullmatch(f"001-01  {sha}  empty  age 12d  slice ready", lines[0]), out
+    assert re.fullmatch(f"001-02  {sha}  work \\(2 commits\\)  age 5h  slice ready", lines[1]), out
+    assert re.fullmatch(f"001-03  {sha}  pr {re.escape(PR)}  age 7m  slice done", lines[2]), out
+
+
+# AC 2: the commits are 90 days old, the claims are not.
+@pytest.mark.parametrize("order", [(3 * DAY, 40 * DAY), (40 * DAY, 3 * DAY)])
+def test_the_latest_creation_counts(box, order):
+    box.activity["001-01"] = created("001-01", *order)
+    assert box.ages()["001-01"] == "age 3d"
+
+
+# AC 3
+@pytest.mark.parametrize("seconds, shown", [
+    (0, "0m"), (59, "0m"), (60, "1m"), (HOUR - 1, "59m"), (HOUR, "1h"), (DAY - 1, "23h"),
+    (DAY, "1d"), (2 * DAY - 1, "1d"), (400 * DAY, "400d"), (-30, "0m")])
+def test_units_and_rounding(box, seconds, shown):
+    box.activity["001-01"] = created("001-01", seconds)
+    assert box.ages()["001-01"] == f"age {shown}"
+
+
+# AC 4
+@pytest.mark.parametrize("answer", [
+    "FAIL", "not json", "", "{}", "[]",
+    '[{"ref": "refs/heads/hopper/001-02", "activity_type": "branch_creation"}]',
+    '[{"ref": "refs/heads/hopper/001-02", "activity_type": "branch_creation", "timestamp": null}]',
+    '[{"ref": "refs/heads/hopper/001-02", "activity_type": "branch_creation", "timestamp": "x"}]',
+    created("001-02", HOUR).replace("Z", "+01:00"),
+    created("001-01", HOUR),
+    created("001-02", HOUR).replace("branch_creation", "push"),
+    created("001-02", HOUR, DAY).replace(stamp(DAY), "x")])
+def test_an_unreadable_age_is_unknown_and_the_rest_stays(box, answer):
+    box.activity["001-02"] = answer
+    code, out, err = box.run()
+    assert code == 0, err
+    lines = out.splitlines()
+    assert "  age 12d  " in lines[0] and "  age 7m  " in lines[2], out
+    assert lines[1].endswith("  work (2 commits)  age unknown  slice ready"), out
+    assert "001-02" in err and "001-01" not in err and "Traceback" not in err, err
+
+
+# AC 5: passes before the slice is built too.
+def test_no_claims_asks_github_nothing(box):
+    box.drop_claims()
+    assert box.run() == (0, "hopper: no claims\n", "")
+    assert box.gh_calls() == []
+
+
+def test_a_failed_pull_request_lookup_still_exits_2(box):
+    box.pulls_fail = True
+    code, out, err = box.run()
+    assert code == 2 and out == "" and "gh" in err
+
+
+def test_no_gh_call_writes(box):
+    box.run()
+    writes = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
+    assert box.gh_calls() and not [c for c in box.gh_calls() if writes & set(c)]
+
+=== docs/specs/004-claim-age/slice-01-show-age.md
+---
+status: draft
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: `hopper claims` shows each claim's age
+
+Draft until the open questions in [spec.md](spec.md) are answered.
+
+## Acceptance Criteria
+
+1. Each line has `age <age>` as its own column, between the state and the slice status, with
+   two spaces on each side: `001-01  3f2a9c41d07b  empty  age 12d  slice ready`. This holds
+   for `empty`, `work` and `pr` claims. The rest of the line, and the order by slice id,
+   stay as they are.
+2. The age is the time since the branch was created on GitHub, not the date of its commit.
+   With several creations of the same branch, the latest counts, in whatever order they come.
+3. The age is in one whole unit, rounded down:
+
+   | Time since the claim | Shown |
+   |---|---|
+   | 0 s, 59 s | `0m` |
+   | 60 s | `1m` |
+   | 59 min 59 s | `59m` |
+   | 1 h | `1h` |
+   | 23 h 59 min 59 s | `23h` |
+   | 24 h | `1d` |
+   | 47 h 59 min 59 s | `1d` |
+   | 400 days | `400d` |
+   | the claim is 30 s in the future (clocks differ) | `0m` |
+
+4. If one claim's age can't be read, its line says `age unknown`, stderr has a line with that
+   slice id, the other claims keep their ages, and the exit code is 0. This holds when the
+   activity call fails, prints something that is not JSON or not a list, lists no creation of
+   the branch (entries for another branch or another activity type don't count), or gives any
+   creation of it a timestamp that is missing or not written like `2026-01-31T09:00:00Z`.
+5. Unchanged: with no claims it prints `hopper: no claims` and asks GitHub nothing. If the
+   pull request lookup fails, it exits 2 with no list. No `gh` call writes anything.
+
+## Fixed for the build
+
+- The log is read with one call per claim to
+  `gh api "repos/<owner>/<repo>/activity?ref=refs/heads/hopper/<NNN-MM>&activity_type=branch_creation"`,
+  the repository found as for pull requests, `gh` taken from `$HOPPER_GH`, and without
+  `--jq`: hopper parses the JSON itself.
+- The current time is read with `time.time()`, which the tests replace.
+- Python 3.9 is supported, where `datetime.fromisoformat` refuses a final `Z`.
+- The README's "Stale claims" section describes the age and `age unknown`.
+- `pyproject.toml` runs only `tests/` by default. Add `acceptance` to `testpaths` in this
+  slice, so these tests run with the others.
+
+=== docs/specs/004-claim-age/spec.md
+---
+status: draft
+---
+
+# 004: See how old each claim is
+
+## Why
+
+A claim left behind by a crashed or abandoned run blocks its slice until someone releases
+it. `hopper claims` lists the claims, but not which ones have been there for weeks.
+
+## The catch
+
+A claim is a branch created at the default branch's tip (ADR-0002, proposed). Git keeps no
+time for that. The date of the commit it points at is when *that commit* was made: a claim
+taken a minute ago on a quiet repository would look weeks old. So the age has to come from
+somewhere else:
+
+| Source | Covers | Cost |
+|---|---|---|
+| **A. GitHub's activity log** (proposed) | claims made from any machine, also those that exist now | one more `gh` call per claim; GitHub only, as `hopper claims` already is |
+| B. `.hopper/passes.jsonl` | only runs started from this clone, not `hopper claim` by hand | none, but `unknown` for the rest |
+| C. A dated commit made by each claim | new claims only, on any git host | changes how claiming, `empty`, release and publishing work |
+
+## In
+
+- One slice: an age on each line of `hopper claims`, from source A.
+- The README's "Stale claims" section describes it.
+
+```text
+001-01  3f2a9c41d07b  empty  age 12d  slice ready
+001-02  91be07c2aa10  work (2 commits)  age 5h  slice ready
+001-03  c07d11e95f3e  pr https://github.com/acme/calc/pull/12  age unknown  slice done
+```
+
+## Open questions for the owner
+
+1. **Is GitHub's activity log (A) the right source?** Proposed: yes. If you need this on
+   another git host, C is the way, and it is a larger plan.
+2. **Age since what?** Proposed: since the slice was claimed. The alternative is since the
+   last push to the branch, which would not flag an old claim that is still being worked on.
+   hopper itself pushes only once a run has passed, so for its own runs the two are mostly
+   the same.
+3. **Is the age alone enough to spot forgotten claims?** Proposed: yes, with the order by
+   slice id unchanged. If not: oldest first, or a mark on claims over a limit? Which limit?
+
+## Chosen for you
+
+- Whole units, rounded down: minutes under an hour, hours under a day, then days.
+- If an age can't be read, the line says `age unknown`, the reason goes to stderr and the
+  exit code stays 0. The list is of use without it.
+- A slice released and claimed again counts from the latest claim.
+
+## To check before building
+
+The activity endpoint's parameters and fields are written from memory: the plan was made
+without network access. Run this once on a repository with a claim, and see that it prints
+the branch's creation with a `timestamp`:
+
+```sh
+gh api "repos/OWNER/REPO/activity?ref=refs/heads/hopper/NNN-MM&activity_type=branch_creation"
+```
+
+How far back GitHub keeps this log is also not known here. Older claims would show
+`age unknown`.
+
+## Not in
+
+- Releasing old claims automatically, or any change to `hopper release`, `claim`, `next` or `run`.
+- A limit, a mark, sorting by age, or `--json`, unless question 3 says so.
+- Remotes that are not on GitHub: they fail at the pull request lookup with exit 2, as now.
+- Timestamps not written like `2026-01-31T09:00:00Z`, such as `2026-01-31T09:00:00+01:00`:
+  `age unknown`.
+- A claim released and taken again while the command runs: either claim's age may show.
+
+## Slices
+
+1. [004-01](slice-01-show-age.md): `hopper claims` shows each claim's age
+
