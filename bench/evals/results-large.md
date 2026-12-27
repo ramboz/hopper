@@ -52,7 +52,7 @@ The sentence is gone. jig's page now says that bugs with one cause, and small fi
 | b03, five rough edges in reports | only looks large | fixed directly, $1.66 |
 | b04, five small complaints about hopper's output | only looks large | fixed directly, $1.73 |
 
-Three runs prove nothing. The changed text needs a count of its own, and since the change answers a counted request (g03), a pass on that request says less than one on the others.
+Three runs prove nothing, and a review has changed a few words since (6745994). The text needs a count of its own, and since the change answers a counted request (g03), a pass on that request says less than one on the others.
 
 ## Real past work
 
