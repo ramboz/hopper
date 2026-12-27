@@ -15,7 +15,7 @@ from pathlib import Path
 from time import sleep
 
 from hopper import walls, worker
-from hopper.log import Log, NotStarted, Stop, is_amount, locked
+from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
 from hopper.project import CLAIMS, GitHub, Project, check_limit, gh_command, last_line, run, tries
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
@@ -147,10 +147,13 @@ class Hopper:
             self.log.add("ended", None, reason=ended)
             raise
         finally:
+            free = project.choose()[0] if ended else []
             for row in self.rows():
+                if row["state"] == "not started" and row["slice"] in {s.id for s in free}:
+                    continue  # said below, once
                 if row["slice"] in seen or row["state"] != "merged":
                     say(line({**row, "reason": row["reason"] or ended * (row["state"] == "not finished")}))
-            for piece in project.choose()[0] if ended else ():
+            for piece in free:
                 say(f"{piece.id}: not started. {ended}")
             if not ended:
                 say("that is all" if seen else "nothing to start")
@@ -268,7 +271,10 @@ class Hopper:
                 again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
                 steps["pr" if again else state.step](piece, state)
             return bool(state)
-        except NotStarted:
+        except DayIsFull:  # it may be free again tomorrow
+            raise
+        except NotStarted as e:  # for `status`: the line `ended` belongs to no slice
+            self.log.add("waits", piece.id, reason=words(e))
             raise
         except Exception as e:  # one slice's surprise doesn't end the others
             self.log.add("waits", piece.id, reason=words(e))
