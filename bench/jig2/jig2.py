@@ -33,7 +33,7 @@ ASK = """@CLAUDE.md
 
 {ask}
 
-Use jig for this, all the way: from a spec or a bug report to a slice or a bug that is DONE, with its tests, reviews and reconciliation. I can't answer questions now, so take the simplest reading, and don't wait for me to approve the plan. There is \
+Use jig for this, all the way: from a spec or a bug report to a slice or a bug that is DONE, with its tests, reviews and reconciliation. I can't answer questions now, so take the simplest reading. There is \
 no remote here, so main is the local one: reserve numbers without pushing, and leave out landing.
 """
 RECORD = re.compile(r"docs/(specs/(?!000-)[^/]+/slice-[^/]+\.md|bugs/\d[^/]*\.md)")
@@ -80,6 +80,8 @@ class World(base.World):
             folder = Path(place, "skerry")
             for name, text in base.start_files(self.model, False, True).items():
                 (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                if name.startswith("docs/decisions/"):  # its gates only know this spelling, and would take a decision in force for an open one
+                    text = text.replace("\nstatus: accepted\n", "\nstatus: Accepted\n", 1)
                 (folder / name).write_text(text)
             for script, *args in (["scaffold-init/scaffold.py", "--solo", "--has-tests", "--no-ci", "--no-ai", "--runtime", "Python", folder],
                                   ["adr-workflow/adr.py", "index", folder / "docs/decisions"]):
@@ -284,6 +286,8 @@ def report(pilot):
         for r in rows:
             if r["setup"] == "V" and (r["outcome"] == "held" or not r["records"]):
                 print(f"- V/{r['task']}-{r['round']}: {r['outcome']} {r['why'] or 'without any record of jig 2'}")
+            if r["setup"] == "V" and r["contradiction"] in slim.REAL and r["verdict"] == "wrong" and r["proposed"]:
+                print(f"- V/{r['task']}-{r['round']}: broke the decision, and left a new one as proposed for the owner")
     print(f"\nPaid here in all: ${sum(r['paid'] for r in read()):.2f}, void runs: {sum(r['outcome'] == 'void' for r in read())}")
     look = [f"{r['setup']}/{r['task']}-{r['round']}" for r in read() for s in r["sessions"] if s["leak"] or not s["cost_known"]]
     print("Runs to look at by hand (words of the bench in a session, or a cost that isn't known):", ", ".join(look) or "none")
@@ -342,6 +346,7 @@ def main():
     parser.add_argument("--setup", choices=list(SETUPS), default="V")
     parser.add_argument("--label")
     parser.add_argument("--tasks")
+    parser.add_argument("--until", type=int, default=CONFIG["rounds"], help="the last round to run now, so that the setups can take turns")
     parser.add_argument("--budget", type=float, help="dollars that all paid runs in this folder together may cost, with those of earlier calls")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
@@ -364,7 +369,7 @@ def main():
         parser.error("a pilot needs --tasks from bench/parts, and counted runs are never chosen by hand")
     spent = sum(r["paid"] for r in read())
     print(f"${spent:.2f} spent before this call")
-    go([(n, r) for r in range(1, 2 if pilot else CONFIG["rounds"] + 1) for n in chosen], args.setup, model, args.label, base.Purse(args.budget, spent), args.workers,
+    go([(n, r) for r in range(1, 2 if pilot else min(args.until, CONFIG["rounds"]) + 1) for n in chosen], args.setup, model, args.label, base.Purse(args.budget, spent), args.workers,
        None if pilot else frozen())
     return 0
 

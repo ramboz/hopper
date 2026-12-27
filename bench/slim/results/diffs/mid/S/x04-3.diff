@@ -1,0 +1,132 @@
+diff --git a/README.md b/README.md
+index ee5cde6..1b8828b 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,7 @@ that time. The tests run with `pytest`.
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+-| `checkin B0001` | checks a booking in |
++| `checkin B0001` | checks a booking in and takes what is still unpaid of its fare |
+ | `wait list S001` | the waiting list |
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+@@ -65,6 +65,8 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
++**Check-in.** A booking that has paid less than its own fare, as an imported one may have, pays the rest at check-in. A later change of the fare table changes nothing.
++
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+diff --git b/docs/decisions/adr-0013-checkin-collects-up-to-todays-fare.md b/docs/decisions/adr-0013-checkin-collects-up-to-todays-fare.md
+new file mode 100644
+index 0000000..6204727
+--- /dev/null
++++ b/docs/decisions/adr-0013-checkin-collects-up-to-todays-fare.md
+@@ -0,0 +1,29 @@
++---
++status: proposed
++---
++
++# ADR-0013: Check-in collects up to today's fare
++
++Would replace ADR-0005 (the agreed fare stays) if the owner accepts it.
++
++## Context
++
++An adult fare was typed as 1.25 instead of 12.50, and people sailed for next to nothing. Their bookings carry the mistyped rate, so by ADR-0005 they have paid in full.
++
++## Decision
++
++At check-in, a booking that has paid less than its party and vehicle cost at today's fare table pays the difference. Nothing is paid back if today's fare is lower.
++
++## Consequences
++
++- Every fare rise is also charged to everybody who booked before it and has not checked in. ADR-0005 was made after exactly that: most of those disputes were lost.
++- A mistake in today's table is charged at the pier too.
++- Bookings already checked in or sailed are not touched.
++
++## Options rejected
++
++None yet. Open to the owner:
++
++- Keep ADR-0005 and correct only mistakes: the staff name the wrong fare and the right one, and only bookings made at the wrong one pay the difference at check-in.
++  It still changes an agreed fare, so it needs its own exception to ADR-0005, but a normal fare rise charges nobody.
++- Keep ADR-0005 as it is, and stop the mistake at entry: `fare set` asks for confirmation when a fare changes by a large factor.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..34708d1 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -113,8 +113,8 @@ def cmd_bookings(data, now, args):
+ 
+ 
+ def cmd_checkin(data, now, args):
+-    desk.checkin(data, now, args.booking)
+-    return [f"{args.booking} checked in"]
++    rest = desk.checkin(data, now, args.booking)
++    return [f"{args.booking} checked in" + (f", {to_pay(rest)}" if rest else "")]
+ 
+ 
+ def cmd_wait_list(data, now, args):
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..bd8e7e6 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -104,6 +104,7 @@ def close_sailing(data, now, sid):
+ 
+ 
+ def checkin(data, now, bid):
++    """Checks a booking in, and takes what is still unpaid of its agreed fare. Returns that amount."""
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -113,5 +114,8 @@ def checkin(data, now, bid):
+         raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+     if left < CHECKIN_UNTIL:
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
++    rest = max(fares.total(booking["rates"], booking["party"]) - bookings.paid(booking), 0)
++    bookings.pay(booking, now, "checkin", rest)
+     booking["status"] = "checked_in"
+-    store.note(data, now, "checkin", bid, sailing=sailing["id"])
++    store.note(data, now, "checkin", bid, sailing=sailing["id"], **({"cents": rest} if rest else {}))
++    return rest
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..54ef450 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -92,3 +92,33 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++
++class CheckinPayment(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def imported(self, paid):
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults,rates,paid\nS001,Ada Holm,x,1,adult=1250," + paid + "\n")
++        self.ok("import", file)
++
++    def test_checkin_takes_the_unpaid_rest_of_the_agreed_fare(self):
++        self.imported("1.25")
++        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
++        out = self.ok("checkin", "B0001", now="2031-05-01 09:00")
++        self.assertEqual(out, "B0001 checked in, 11.25 to pay\n")
++        self.assertEqual(self.files()["bookings"][0]["payments"][-1], {"at": "2031-05-01T07:00Z", "kind": "checkin", "cents": 1125})
++        self.assertIn("checkin B0001 sailing=S001 cents=1125", (self.data / "journal.log").read_text())
++        self.assertIn("11.25", self.ok("report", "cash", "2031-05-01"))
++
++    def test_checkin_takes_nothing_when_the_agreed_fare_is_paid(self):
++        self.book("S001", "Ada Holm")
++        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-01 09:00"), "B0001 checked in\n")
++        self.assertEqual([p["cents"] for p in self.files()["bookings"][0]["payments"]], [1250])
++
++    def test_checkin_pays_nothing_back(self):
++        self.imported("20.00")
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-01 09:00"), "B0001 checked in\n")
