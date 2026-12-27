@@ -21,7 +21,7 @@ GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITT
        "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
 # What the stand-in for Claude Code answers when hopper asks for its version.
-CLAUDE = "2.1.339"
+VERSION = "2.1.339"
 
 # Runs act.py beside it, which plays the worker: `cost`, `subtype` and `code` may be set, or `build()` called. Asked for its version, it says
 # what version.json beside it has, and that is no call.
@@ -242,7 +242,7 @@ class World:
         if WALLED:
             (self.bin / "ps").symlink_to("/usr/bin/true")
         self.act("build()")
-        self.version(f"{CLAUDE} (Claude Code)")
+        self.version(f"{VERSION} (Claude Code)")
         self.plugin = tmp / "plugin"
         (self.plugin / ".claude-plugin").mkdir(parents=True)
         (self.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-lean"}')
