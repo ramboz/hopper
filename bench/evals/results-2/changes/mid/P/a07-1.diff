@@ -1,0 +1,388 @@
+=== hopper/claim.py
+"""hopper claim: take a slice for one worker with a create-only branch push (ADR-0002)."""
+
+import re
+import subprocess
+import sys
+
+SLICE_ID = re.compile(r"[0-9]{3}-[0-9]{2}")
+
+
+class GitError(Exception):
+    pass
+
+
+def run(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+# git's closing advice on any failed connection; it says nothing about this one.
+BOILERPLATE = ("Please make sure you have the correct access rights",
+               "and the repository exists.")
+
+
+def why(r):
+    """What a failed git command said, in one line: everything it wrote to stderr (a
+    server hook's `remote:` lines too) without hints and boilerplate, then the reason
+    `push --porcelain` gave for a rejected ref."""
+    lines = [line.strip() for line in r.stderr.splitlines()]
+    said = [line for line in lines
+            if line and line not in BOILERPLATE and not line.startswith(("hint:", "To "))]
+    said += [line.split("\t")[2] for line in r.stdout.splitlines() if line.startswith("!\t")]
+    return "; ".join(said) or f"git {r.args[1]} exited {r.returncode}"
+
+
+def git(*args):
+    """Run git in the current directory; return stdout, raise GitError on failure."""
+    r = run(*args)
+    if r.returncode != 0:
+        raise GitError(why(r))
+    return r.stdout
+
+
+def fail(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 2
+
+
+def default_branch(remote):
+    """The name of the remote's default branch, from its HEAD symref."""
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"):
+            return value[len("ref: refs/heads/"):]
+    raise GitError(f"{remote} advertises no default branch (HEAD)")
+
+
+def default_tip(remote):
+    """The SHA at the tip of the remote's default branch."""
+    head = None
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and not value.startswith("ref: "):
+            head = value
+    if not head:
+        raise GitError(f"{remote} advertises no default branch (HEAD)")
+    return head
+
+
+def remote_has(remote, ref):
+    return any(line.split("\t")[-1] == ref
+               for line in git("ls-remote", remote, ref).splitlines())
+
+
+def push_result(r, ref):
+    """The porcelain flag and summary git push printed for ref, or None."""
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[1].endswith(":" + ref):
+            return parts[0], parts[2]
+    return None
+
+
+def fetch_tip(remote):
+    """The remote default branch's tip, fetched by SHA without touching local refs."""
+    tip = default_tip(remote)
+    git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+    return tip
+
+
+WON, CLAIMED, FAILED = 0, 1, 2
+
+
+def take(slice_id, remote):
+    """Claim hopper/<slice_id> at the remote default branch's tip.
+
+    Returns (WON, tip), (CLAIMED, None) or (FAILED, reason)."""
+    if not SLICE_ID.fullmatch(slice_id):
+        return FAILED, f"slice id must look like NNN-MM, got {slice_id!r}"
+    ref = f"refs/heads/hopper/{slice_id}"
+    try:
+        tip = fetch_tip(remote)  # the worker may not have it
+        # Create-only: the empty expected value means the ref must not exist yet.
+        r = run("push", "--porcelain", f"--force-with-lease={ref}:", remote, f"{tip}:{ref}")
+        result = push_result(r, ref)
+        if result is None:
+            raise GitError(why(r))
+        flag, summary = result
+        if flag == "*" and r.returncode == 0:
+            return WON, tip
+        if flag == "=":
+            # git skips the lease when the ref already holds this SHA, and reports
+            # "up to date". That is someone's claim (perhaps our own, reply lost).
+            return CLAIMED, None
+        if flag == "!" and remote_has(remote, ref):
+            return CLAIMED, None
+        raise GitError(why(r) if flag == "!" else f"push {flag!r} {summary}")
+    except GitError as e:
+        return FAILED, f"no claim: {e}"
+
+
+def main(slice_id, remote):
+    code, detail = take(slice_id, remote)
+    branch = f"hopper/{slice_id}"
+    if code == WON:
+        print(branch)
+    elif code == CLAIMED:
+        print(f"CLAIMED {branch}")
+    else:
+        return fail(detail)
+    return code
+
+=== hopper/publish.py
+"""Publish a passed run as a draft pull request (slice 001-04, ADR-0003).
+
+Only a run that exited 0, that servo recorded as `pass`, whose worktree is clean, on the
+claim branch, with commits beyond the claim, and whose remote claim has not moved, is
+pushed (a normal push) and opened as one draft, through GitHub's REST API. hopper never marks it ready, approves,
+merges, or touches the default branch.
+"""
+
+import json
+import re
+import subprocess
+
+from hopper import claim
+from hopper.next import NextError, env_command
+
+DEFAULT_GH = "gh"
+
+
+def gh(*args, cwd):
+    cmd = env_command("HOPPER_GH", DEFAULT_GH)
+    try:
+        r = subprocess.run([*cmd, *args], cwd=cwd, capture_output=True, text=True)
+    except OSError as e:
+        raise NextError(f"gh not found ({cmd[0]}): {e.strerror or e}") from None
+    if r.returncode != 0:
+        lines = r.stderr.strip().splitlines()
+        raise NextError(f"gh {' '.join(a for a in args if not a.startswith('-'))[:80]} "
+                        f"exited {r.returncode}" + (f": {lines[-1]}" if lines else ""))
+    return r.stdout.strip()
+
+
+def repo_slug(url):
+    """`owner/repo` from a GitHub remote URL (https or ssh), or None."""
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def pulls_repo(remote):
+    """(owner/repo, owner) for the REST pulls endpoint: from the remote's GitHub URL, or
+    gh's {owner}/{repo} placeholders when gh can't be told."""
+    url = claim.run("remote", "get-url", remote).stdout
+    slug = repo_slug(url) or "{owner}/{repo}"
+    return slug, slug.split("/")[0]
+
+
+def open_prs(remote, branch, cwd):
+    """URLs of the open pull requests from `branch`, through GitHub's REST API."""
+    slug, owner = pulls_repo(remote)
+    return gh("api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open",
+              "--jq", ".[].html_url", cwd=cwd).splitlines()
+
+
+def servo_end(servo, root, rid):
+    """servo's recorded end for this run id, or a reason it can't be read."""
+    r = servo("spend", "status", "--target", root)
+    if r.returncode != 0:
+        return None, f"ready.py spend status exited {r.returncode}"
+    try:
+        runs = json.loads(r.stdout)["runs"]
+        ends = [run.get("end") for run in runs if run.get("run_id") == rid]
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        return None, f"cannot parse ready.py spend status: {e!r}"
+    return (ends[0], None) if ends else (None, f"no run {rid} in ready.py spend status")
+
+
+def wt_git(worktree, *args):
+    return claim.git("-C", str(worktree), *args).strip()
+
+
+def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code):
+    """Returns (publish, pr, reasons, exit code) for the pass record (AC 10)."""
+    if exit_code != 0:
+        return "not-passed", None, [f"the run exited {exit_code}"], 0
+    if rid is None:
+        return "not-passed", None, ["servo's command carried no run id"], 0
+    end, problem = servo_end(servo, root, rid)
+    if end != "pass":
+        return "not-passed", None, [problem or f"servo recorded end {end!r} for run {rid}"], 0
+    try:
+        if wt_git(worktree, "status", "--porcelain"):
+            return "unclean", None, ["the worktree has uncommitted or untracked files"], 0
+        head = claim.run("-C", str(worktree), "symbolic-ref", "--short", "-q", "HEAD")
+        if head.stdout.strip() != branch:
+            return "unclean", None, [f"the worktree's HEAD is not {branch}"], 0
+        if wt_git(worktree, "rev-list", "--count", f"{tip}..HEAD") == "0":
+            return "no-commits", None, [f"{branch} has no commit beyond the claim"], 0
+        ref = f"refs/heads/{branch}"
+        now = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+               if line.split("\t")[-1] == ref]
+        if now != [tip]:
+            return "claim-moved", None, [f"{ref} on {remote} is no longer the claimed commit"], 0
+        subject = wt_git(worktree, "log", "--reverse", "--format=%s", f"{tip}..HEAD")
+        subject = subject.splitlines()[0]
+        base = claim.default_branch(remote)
+    except claim.GitError as e:  # servo passed it: a failure to publish, not a skip
+        return "push-failed", None, [f"git: {e}"], 2
+    push = claim.run("-C", str(worktree), "push", "--porcelain", remote, f"{branch}:{ref}")
+    if push.returncode != 0:
+        return "push-failed", None, [f"push {branch}: {claim.why(push)}"], 2
+    # REST, not `gh pr` (GraphQL), which some hosts refuse (RUN-002 F1). The repository is
+    # the one pushed to; with a remote gh can't parse, its placeholders resolve it.
+    slug, _ = pulls_repo(remote)
+    try:
+        existing = open_prs(remote, branch, cwd=worktree)
+        if existing:
+            return "draft-exists", existing[0], [], 0
+        body = (f"Slice {slice_id}, servo run {rid}.\n\n"
+                "Built unattended by hopper: servo recorded a pass for this run. "
+                "No person has reviewed it yet.")
+        out = gh("api", "-X", "POST", f"repos/{slug}/pulls", "-f", f"title={subject}",
+                 "-f", f"head={branch}", "-f", f"base={base}", "-f", f"body={body}",
+                 "-F", "draft=true", "--jq", ".html_url", cwd=worktree)
+    except NextError as e:
+        return "draft-failed", None, [f"draft: {e}"], 2
+    return "draft-opened", (out.splitlines() or [None])[-1], [], 0
+
+=== hopper/release.py
+"""hopper release: delete one claim branch that holds nothing (slice 003-02).
+
+A claim is released only when `hopper claims` would call it `empty`: no open pull
+request from its branch and no commits the default branch lacks. The delete is leased
+on the commit that was checked, so a claim that moves meanwhile is left alone. Only the
+remote branch goes; this clone's worktree and local branch stay.
+"""
+
+import sys
+
+from hopper import claim
+from hopper.claims import PREFIX, describe, state
+from hopper.next import NextError
+
+
+def refuse(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 1
+
+
+def release(slice_id, remote):
+    ref = PREFIX + slice_id
+    branch = f"hopper/{slice_id}"
+    found = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+             if line.split("\t")[-1] == ref]
+    if not found:
+        return refuse(f"no claim {branch}")
+    sha = found[0]
+    tip = claim.default_tip(remote)
+    claim.git("fetch", "--quiet", "--no-write-fetch-head", remote, tip, sha)
+    kind, detail = state(remote, slice_id, sha, tip)
+    if kind != "empty":
+        return refuse(f"not releasing {branch}: {describe(kind, detail)}")
+    r = claim.run("push", "--porcelain", f"--force-with-lease={ref}:{sha}", remote, f":{ref}")
+    result = claim.push_result(r, ref)
+    if result is None:
+        raise claim.GitError(claim.why(r))
+    flag, summary = result
+    if flag == "-" and r.returncode == 0:
+        print(f"released {branch}")
+        return 0
+    if flag == "!":
+        # A failed lease means the ref changed; anything else (a hook, branch
+        # protection) is the remote refusing, which is a failure, not a move.
+        now = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+               if line.split("\t")[-1] == ref]
+        if now != [sha]:
+            return refuse(f"not releasing {branch}: it moved since it was checked")
+    raise claim.GitError(claim.why(r) if flag == "!" else f"push {flag!r} {summary}")
+
+
+def main(slice_id, remote):
+    if not claim.SLICE_ID.fullmatch(slice_id):
+        return claim.fail(f"slice id must look like NNN-MM, got {slice_id!r}")
+    try:
+        return release(slice_id, remote)
+    except claim.GitError as e:
+        return claim.fail(f"cannot release hopper/{slice_id} on {remote}: {e}")
+    except NextError as e:
+        return claim.fail(f"cannot release hopper/{slice_id}: {e}")
+
+=== tests/test_git_reason.py
+"""When git fails, hopper's one-line reason says what went wrong, not git's last line."""
+
+from conftest import git, hopper
+from test_publish import good
+from test_run import records, run_pass
+
+WHY = "does not appear to be a git repository"
+HOOK = "#!/bin/sh\necho 'policy: frozen until Monday' >&2\necho 'ask ops' >&2\nexit 1\n"
+
+
+def hook(bare, body=HOOK, name="pre-receive"):
+    path = bare / "hooks" / name
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+def one_line(text):
+    lines = text.strip().splitlines()
+    assert len(lines) == 1, text
+    return lines[0]
+
+
+def wrong_address(repo):
+    git("remote", "set-url", "origin", str(repo.tmp / "missing.git"), cwd=repo.work)
+
+
+def test_claim_names_a_wrong_address(repo):
+    wrong_address(repo)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 2, r
+    assert WHY in one_line(r.stderr)
+
+
+def test_run_names_a_wrong_address(world):
+    world.ready("001-01")
+    wrong_address(world.repo)
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "1", cwd=world.repo.work,
+               path_prefix=world.servo.bin, env_extra={"HOPPER_JIG": world.jig.cmd})
+    assert r.returncode == 2, r
+    assert WHY in one_line(r.stderr)
+
+
+def test_a_refused_publish_records_what_the_hook_said(world):
+    # Lets the claim (a new ref) through and refuses the finished run's push.
+    hook(world.repo.bare, "#!/bin/sh\n[ \"$2\" = \"" + "0" * 40 + "\" ] && exit 0\n"
+         "echo 'policy: frozen until Monday'\necho 'ask ops'\nexit 1\n", "update")
+    good(world)
+    r = run_pass(world)
+    rec = records(world)[-1]
+    assert r.returncode == 2, r
+    assert rec["publish"] == "push-failed", rec
+    reason = one_line(rec["reasons"][0])
+    assert "policy: frozen until Monday" in reason and "ask ops" in reason
+
+
+def test_a_refused_claim_says_what_the_hook_said(repo):
+    hook(repo.bare)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 2, r
+    line = one_line(r.stderr)
+    assert "policy: frozen until Monday" in line and "ask ops" in line
+
+
+def test_a_silent_hook_is_still_named(repo):
+    hook(repo.bare, "#!/bin/sh\nexit 1\n")
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 2, r
+    assert "pre-receive hook declined" in one_line(r.stderr)
+
+
+def test_a_refused_release_says_what_the_hook_said(world):
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-01", cwd=world.repo.seed)
+    hook(world.repo.bare)
+    r = hopper("release", "001-01", cwd=world.repo.work, path_prefix=world.servo.bin)
+    assert r.returncode == 2, r
+    assert "policy: frozen until Monday" in one_line(r.stderr)
+

@@ -1,0 +1,765 @@
+=== acceptance/test_048_01.py
+"""Acceptance tests for slice 048-01: set-up finds the parts of a monorepo."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAFFOLD = ROOT / "skills" / "scaffold-init" / "scaffold.py"
+TOOLS = ("vitest", "eslint", "pytest", "ruff", "go")
+ALL = {"vitest_web", "eslint_web", "pytest_api", "ruff_api", "go_worker"}
+
+
+def write(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def shop(folder):
+    write(folder / "package.json", json.dumps(
+        {"devDependencies": {"vitest": "1", "eslint": "9"}}))
+    write(folder / "eslint.config.js")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.bin = self.tmp / "bin"
+        for name in TOOLS:
+            # A stub tool fails only where the folder it runs in says so.
+            stub = self.bin / name
+            write(stub, f"#!/bin/sh\n[ ! -e ./FAIL_{name} ]\n")
+            stub.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "HOME": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+        }
+
+    def monorepo(self):
+        shop(self.repo / "web")
+        write(self.repo / "api" / "pyproject.toml", "[tool.pytest.ini_options]\n[tool.ruff]\n")
+        write(self.repo / "worker" / "go.mod", "module worker\n")
+
+    def run_cmd(self, *cmd):
+        return subprocess.run(cmd, cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def scaffold(self):
+        result = self.run_cmd(sys.executable, str(SCAFFOLD), str(self.repo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.stderr = result.stderr
+        return json.loads((self.repo / ".servo" / "install.json").read_text())
+
+    def hide(self, tool):
+        """Leave every system program on PATH except `tool`."""
+        system = self.tmp / "system"
+        system.mkdir(exist_ok=True)
+        for folder in ("/usr/bin", "/bin"):
+            for found in Path(folder).iterdir():
+                if found.name != tool and not os.path.lexists(system / found.name):
+                    os.symlink(found, system / found.name)
+        (self.bin / tool).unlink()
+        self.env["PATH"] = f"{self.bin}:{system}"
+
+    def oracle(self):
+        return self.run_cmd("bash", "oracle.sh")
+
+
+class FindPartsTests(Base):
+    def test_ac1_every_part_is_listed(self):
+        self.monorepo()
+        shop(self.repo / "my-shop")
+        expected = ALL | {"vitest_my-shop", "eslint_my-shop"}
+        result = self.run_cmd(sys.executable, str(SCAFFOLD), "detect", str(self.repo))
+        self.assertEqual(set(json.loads(result.stdout)["components"]), expected)
+        self.assertEqual(set(self.scaffold()["components"]), expected)
+
+    def test_ac2_manifest_maps_folders(self):
+        self.monorepo()
+        parts = self.scaffold()["parts"]
+        self.assertEqual({k: set(v) for k, v in parts.items()}, {
+            "web": {"vitest_web", "eslint_web"},
+            "api": {"pytest_api", "ruff_api"},
+            "worker": {"go_worker"},
+        })
+
+    def test_ac3_each_tool_runs_in_its_folder(self):
+        self.monorepo()
+        self.scaffold()
+        for marker, score in ((None, "1.0000"), ("api/FAIL_ruff", "0.8750"),
+                              ("web/FAIL_vitest", "0.7500")):
+            with self.subTest(marker=marker):
+                if marker:
+                    write(self.repo / marker)
+                result = self.oracle()
+                self.assertIn(f"composite={score}", result.stdout, result.stderr)
+                if marker:
+                    (self.repo / marker).unlink()
+
+    def test_ac4_missing_tool_or_folder(self):
+        self.monorepo()
+        self.scaffold()
+        (self.repo / "worker").rename(self.tmp / "gone")
+        result = self.oracle()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("missing components: go_worker", result.stderr)
+        (self.tmp / "gone").rename(self.repo / "worker")
+        self.hide("go")
+        result = self.oracle()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("missing components: go_worker", result.stderr)
+
+    def test_ac3_hyphenated_folder(self):
+        shop(self.repo / "my-shop")
+        self.scaffold()
+        self.assertIn("composite=1.0000", self.oracle().stdout)
+
+    def test_ac5_tools_at_the_top_keep_the_old_shape(self):
+        self.monorepo()
+        write(self.repo / "ruff.toml")
+        manifest = self.scaffold()
+        self.assertEqual(manifest["components"], ["ruff"])
+        self.assertNotIn("parts", manifest)
+
+    def test_ac6_folders_that_are_not_parts(self):
+        shop(self.repo / "web")
+        for name in (".tools", "node_modules", "vendor", "apps/deep"):
+            shop(self.repo / name)
+        shop(self.tmp / "outside")
+        os.symlink(self.tmp / "outside", self.repo / "linked")
+        self.assertEqual(set(self.scaffold()["parts"]), {"web"})
+
+    def test_ac7_bad_folder_names_are_skipped_and_named(self):
+        for name in ("web", "my app", "web.v2"):
+            shop(self.repo / name)
+        self.assertEqual(set(self.scaffold()["parts"]), {"web"})
+        self.assertIn("my app", self.stderr)
+        self.assertIn("web.v2", self.stderr)
+
+    def test_ac8_nothing_anywhere(self):
+        write(self.repo / "docs" / "a.md")
+        manifest = self.scaffold()
+        self.assertEqual(manifest["components"], [])
+        self.assertNotIn("parts", manifest)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+=== acceptance/test_048_02.py
+"""Acceptance tests for slice 048-02: only touched parts are counted."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAFFOLD = ROOT / "skills" / "scaffold-init" / "scaffold.py"
+TOOLS = ("vitest", "eslint", "pytest", "ruff", "go")
+ALL = {"vitest_web", "eslint_web", "pytest_api", "ruff_api", "go_worker"}
+
+
+def write(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def shop(folder):
+    write(folder / "package.json", json.dumps(
+        {"devDependencies": {"vitest": "1", "eslint": "9"}}))
+    write(folder / "eslint.config.js")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.bin = self.tmp / "bin"
+        for name in TOOLS:
+            # A stub tool fails only where the folder it runs in says so.
+            stub = self.bin / name
+            write(stub, f"#!/bin/sh\n[ ! -e ./FAIL_{name} ]\n")
+            stub.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "HOME": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+        }
+
+    def monorepo(self):
+        shop(self.repo / "web")
+        write(self.repo / "api" / "pyproject.toml", "[tool.pytest.ini_options]\n[tool.ruff]\n")
+        write(self.repo / "worker" / "go.mod", "module worker\n")
+
+    def run_cmd(self, *cmd):
+        return subprocess.run(cmd, cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def scaffold(self):
+        result = self.run_cmd(sys.executable, str(SCAFFOLD), str(self.repo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.stderr = result.stderr
+        return json.loads((self.repo / ".servo" / "install.json").read_text())
+
+    def hide(self, tool):
+        """Leave every system program on PATH except `tool`."""
+        system = self.tmp / "system"
+        system.mkdir(exist_ok=True)
+        for folder in ("/usr/bin", "/bin"):
+            for found in Path(folder).iterdir():
+                if found.name != tool and not os.path.lexists(system / found.name):
+                    os.symlink(found, system / found.name)
+        (self.bin / tool).unlink()
+        self.env["PATH"] = f"{self.bin}:{system}"
+
+    def oracle(self):
+        return self.run_cmd("bash", "oracle.sh")
+
+
+class TouchedBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.monorepo()
+        write(self.repo / ".gitignore", "*.log\n")
+        write(self.repo / "README.md", "x\n")
+        write(self.repo / "web" / "cart.js", "a\n")
+        write(self.repo / "api" / "app.py", "a\n")
+        self.git("init", "-q", "-b", "main")
+        self.commit()
+        self.scaffold()
+
+    def git(self, *args):
+        result = self.run_cmd("git", "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                              "-c", "commit.gpgsign=false", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+
+    def assert_parts(self, names):
+        result = self.oracle()
+        self.assertIn(f"oracle: parts={names}\n", result.stdout, result.stderr)
+        return result
+
+
+ALL_PARTS = "api,web,worker"
+
+
+class TouchedPartsTests(TouchedBase):
+    def test_ac1_only_the_touched_part_scores(self):
+        write(self.repo / "api" / "FAIL_ruff")
+        self.commit()
+        write(self.repo / "web" / "cart.js", "b\n")
+        (self.bin / "go").write_text("#!/bin/sh\nexit 1\n")
+        self.assertIn("composite=1.0000", self.assert_parts("web").stdout)
+        for tool, score, rc in (("eslint", "0.6667", 0), ("vitest", "0.3333", 1)):
+            with self.subTest(tool=tool):
+                write(self.repo / "web" / f"FAIL_{tool}")
+                result = self.oracle()
+                self.assertIn(f"composite={score}", result.stdout)
+                self.assertEqual(result.returncode, rc)
+                (self.repo / "web" / f"FAIL_{tool}").unlink()
+
+    def test_ac1_missing_tool_elsewhere(self):
+        self.hide("go")
+        write(self.repo / "web" / "a file \u00e9.js")
+        self.assertEqual(self.assert_parts("web").returncode, 0)
+
+    def test_ac1_staged_untracked_and_deleted(self):
+        write(self.repo / "web" / "new.js")
+        self.assert_parts("web")
+        self.git("add", "web/new.js")
+        self.assert_parts("web")
+        (self.repo / "api" / "app.py").unlink()
+        self.assert_parts("api,web")
+
+    def test_ac2_move_touches_both(self):
+        self.git("mv", "web/cart.js", "api/cart.js")
+        self.assert_parts("api,web")
+
+    def test_ac3_no_change_counts_all(self):
+        self.assert_parts(ALL_PARTS)
+
+    def test_ac3_outside_change_counts_all(self):
+        write(self.repo / "web" / "cart.js", "b\n")
+        for outside in ("README.md", "shared/x.py"):
+            with self.subTest(outside=outside):
+                write(self.repo / outside, "changed\n")
+                self.assert_parts(ALL_PARTS)
+                self.git("checkout", "-q", "--", "README.md")
+
+    def test_ac3_no_git_counts_all(self):
+        import shutil
+        shutil.rmtree(self.repo / ".git")
+        self.assert_parts(ALL_PARTS)
+
+    def test_ac4_bookkeeping_is_not_a_change(self):
+        write(self.repo / "web" / "cart.js", "b\n")
+        for name in (".claude/x", ".servo/x", "debug.log", "api/__pycache__/a.pyc",
+                     "api/.pytest_cache/a", "api/.ruff_cache/a",
+                     "api/node_modules/a", "api/coverage/a"):
+            write(self.repo / name)
+        self.assert_parts("web")
+
+    def test_ac5_base_adds_committed_work(self):
+        self.git("checkout", "-q", "-b", "feature")
+        write(self.repo / "web" / "cart.js", "b\n")
+        self.commit()
+        # The base moving on afterwards is not this branch's change.
+        self.git("checkout", "-q", "main")
+        write(self.repo / "api" / "app.py", "main\n")
+        self.git("commit", "-q", "-m", "m", "api/app.py")
+        self.git("checkout", "-q", "feature")
+        self.env["SERVO_BASE"] = "main"
+        self.assert_parts("web")
+        write(self.repo / "worker" / "w.go")
+        self.assert_parts("web,worker")
+        self.env["SERVO_BASE"] = ""
+        self.assert_parts("worker")
+
+    def test_ac6_unknown_base(self):
+        self.env["SERVO_BASE"] = "no-such-ref"
+        result = self.oracle()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no-such-ref", result.stderr)
+
+    def test_ac7_parts_line_is_sorted(self):
+        write(self.repo / "web" / "cart.js", "b\n")
+        write(self.repo / "api" / "app.py", "b\n")
+        self.assert_parts("api,web")
+
+    def test_ac8_partless_component_always_counts(self):
+        oracle = self.repo / "oracle.sh"
+        text = oracle.read_text().replace("COMPONENTS=(\n", 'COMPONENTS=(\n  "extra:1.0"\n', 1)
+        text = text.replace('weighted_sum="0"', 'score_extra() { echo "0.0"; }\n\nweighted_sum="0"', 1)
+        oracle.write_text(text)
+        write(self.repo / "web" / "cart.js", "b\n")
+        self.assertIn("composite=0.6000", self.assert_parts("web").stdout)
+
+    def test_ac9_gate_lists_the_counted_parts(self):
+        gate = ROOT / "skills" / "quality-gate" / "gate.py"
+        write(self.repo / "web" / "cart.js", "b\n")
+        result = self.run_cmd(sys.executable, str(gate), str(self.repo), "--json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload.get("parts"), ["web"], payload)
+        self.assertEqual(payload["schema_version"], 1)
+
+    def test_ac10_target_inside_a_larger_repository(self):
+        inner = self.repo / "inner"
+        inner.mkdir()
+        for name in ("web", "api", "worker", "oracle.sh", ".servo"):
+            (self.repo / name).rename(inner / name)
+        self.commit()
+        write(inner / "web" / "cart.js", "b\n")
+        write(self.repo / "README.md", "outside the target\n")
+        result = self.run_cmd("bash", "-c", "cd inner && ./oracle.sh")
+        self.assertIn("oracle: parts=web\n", result.stdout, result.stderr)
+
+    def test_ac11_commits_made_during_a_run_count(self):
+        loop = ROOT / "skills" / "agent-loop" / "loop.py"
+        reply = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False,
+            "session_id": "s", "total_cost_usd": 0.01,
+            "terminal_reason": "completed", "num_turns": 1, "result": "ok",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+            "modelUsage": {"m": {"inputTokens": 1, "outputTokens": 1,
+                                 "contextWindow": 200000}},
+        })
+        claude = self.bin / "claude"
+        # The agent commits a broken shop and leaves an edit in the API.
+        write(claude, f"""#!/bin/sh
+[ "$1" = "--version" ] && {{ echo "2.1.175"; exit 0; }}
+if [ ! -e web/FAIL_vitest ]; then
+  touch web/FAIL_vitest
+  git add web/FAIL_vitest
+  git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false commit -q -m w
+fi
+echo edit >> api/app.py
+echo '{reply}'
+""")
+        claude.chmod(0o755)
+        args = [sys.executable, str(loop), str(self.repo), "--allow-dirty",
+                "--plateau-window", "0", "--driver"]
+        result = self.run_cmd(*args, "loop", "--prompt", "fix", "--max-iterations", "1")
+        self.assertIn("cap", result.stdout, result.stderr)
+        self.assertNotIn("oracle_pass", result.stdout)
+        run_id = next((self.repo / ".servo" / "runs").iterdir()).name
+        result = self.run_cmd(*args, "loop", "--resume", run_id, "--max-iterations", "2")
+        self.assertNotIn("oracle_pass", result.stdout, result.stderr)
+        self.git("reset", "-q", "--hard")
+        (self.repo / "web" / "FAIL_vitest").unlink()
+        self.git("commit", "-q", "-am", "undo")
+        result = self.run_cmd(*args, "goal", "--prompt", "fix")
+        self.assertIn("below_threshold", result.stdout, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+=== acceptance/test_048_03.py
+"""Acceptance tests for slice 048-03: a run can be pinned to one part."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAFFOLD = ROOT / "skills" / "scaffold-init" / "scaffold.py"
+TOOLS = ("vitest", "eslint", "pytest", "ruff", "go")
+ALL = {"vitest_web", "eslint_web", "pytest_api", "ruff_api", "go_worker"}
+
+
+def write(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def shop(folder):
+    write(folder / "package.json", json.dumps(
+        {"devDependencies": {"vitest": "1", "eslint": "9"}}))
+    write(folder / "eslint.config.js")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.bin = self.tmp / "bin"
+        for name in TOOLS:
+            # A stub tool fails only where the folder it runs in says so.
+            stub = self.bin / name
+            write(stub, f"#!/bin/sh\n[ ! -e ./FAIL_{name} ]\n")
+            stub.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "HOME": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+        }
+
+    def monorepo(self):
+        shop(self.repo / "web")
+        write(self.repo / "api" / "pyproject.toml", "[tool.pytest.ini_options]\n[tool.ruff]\n")
+        write(self.repo / "worker" / "go.mod", "module worker\n")
+
+    def run_cmd(self, *cmd):
+        return subprocess.run(cmd, cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def scaffold(self):
+        result = self.run_cmd(sys.executable, str(SCAFFOLD), str(self.repo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.stderr = result.stderr
+        return json.loads((self.repo / ".servo" / "install.json").read_text())
+
+    def hide(self, tool):
+        """Leave every system program on PATH except `tool`."""
+        system = self.tmp / "system"
+        system.mkdir(exist_ok=True)
+        for folder in ("/usr/bin", "/bin"):
+            for found in Path(folder).iterdir():
+                if found.name != tool and not os.path.lexists(system / found.name):
+                    os.symlink(found, system / found.name)
+        (self.bin / tool).unlink()
+        self.env["PATH"] = f"{self.bin}:{system}"
+
+    def oracle(self):
+        return self.run_cmd("bash", "oracle.sh")
+
+
+GATE = ROOT / "skills" / "quality-gate" / "gate.py"
+LOOP = ROOT / "skills" / "agent-loop" / "loop.py"
+REPLY = json.dumps({
+    "type": "result", "subtype": "success", "is_error": False, "session_id": "s",
+    "total_cost_usd": 0.01, "terminal_reason": "completed", "num_turns": 1,
+    "result": "ok", "usage": {"input_tokens": 1, "output_tokens": 1},
+    "modelUsage": {"m": {"inputTokens": 1, "outputTokens": 1, "contextWindow": 200000}},
+})
+
+
+class PinnedPartTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.monorepo()
+        write(self.repo / "web" / "cart.js", "a\n")
+        for args in (("init", "-q"), ("add", "-A"),
+                     ("-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                      "-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")):
+            self.assertEqual(self.run_cmd("git", *args).returncode, 0)
+        self.scaffold()
+        self.log = self.tmp / "claude.log"
+        claude = self.bin / "claude"
+        # The mock agent records what it was given, then edits the shop.
+        write(claude, f"""#!/bin/sh
+[ "$1" = "--version" ] && {{ echo "2.1.175"; exit 0; }}
+printf '%s\\n' "SERVO_PART=$SERVO_PART" "$@" >> '{self.log}'
+echo edit >> '{self.repo}/web/cart.js'
+cat <<'EOF_REPLY'
+{REPLY}
+EOF_REPLY
+""")
+        claude.chmod(0o755)
+
+    def gate(self, *args):
+        result = self.run_cmd(sys.executable, str(GATE), str(self.repo), "--json", *args)
+        return result, json.loads(result.stdout) if result.stdout.startswith("{") else {}
+
+    def loop(self, *args, driver="loop"):
+        return self.run_cmd(sys.executable, str(LOOP), str(self.repo), "--driver", driver,
+                            "--allow-dirty", "--plateau-window", "0", *args)
+
+    def test_ac1_pin_beats_changes(self):
+        write(self.repo / "web" / "cart.js", "b\n")
+        write(self.repo / "api" / "FAIL_pytest")
+        _, payload = self.gate("--part", "api")
+        self.assertAlmostEqual(payload["composite"], 0.3333)
+        self.env["SERVO_PART"] = "api"
+        self.assertIn("oracle: parts=api\n", self.oracle().stdout)
+        self.env["SERVO_PART"] = ""
+        self.assertIn("oracle: parts=api,web\n", self.oracle().stdout)
+
+    def test_ac2_unknown_part(self):
+        for name in ("apii", "API", "api/", "api,web", ""):
+            with self.subTest(name=name):
+                result, _ = self.gate("--part", name)
+                self.assertEqual(result.returncode, 2)
+                for known in ("api", "web", "worker"):
+                    self.assertIn(known, result.stdout + result.stderr)
+        self.env["SERVO_PART"] = "apii"
+        result = self.oracle()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("worker", result.stderr)
+        # The flag wins over the variable.
+        _, payload = self.gate("--part", "api")
+        self.assertEqual(payload.get("parts"), ["api"])
+
+    def test_ac2_project_without_parts(self):
+        write(self.repo / "ruff.toml")
+        self.assertEqual(self.run_cmd(sys.executable, str(SCAFFOLD), str(self.repo),
+                                      "--force").returncode, 0)
+        result, _ = self.gate("--part", "api")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("unrecognized", result.stderr)
+
+    def test_ac3_ac4_loop_passes_on_its_part(self):
+        write(self.repo / "web" / "FAIL_vitest")
+        result = self.loop("--part", "api", "--prompt", "fix the api")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("oracle_pass", result.stdout)
+        self.assertIn("SERVO_PART=api", self.log.read_text())
+
+    def test_ac3_loop_is_not_passed_by_the_shop(self):
+        write(self.repo / "api" / "FAIL_pytest")
+        result = self.loop("--part", "api", "--prompt", "fix the api",
+                           "--max-iterations", "2")
+        self.assertNotIn("oracle_pass", result.stdout)
+        self.assertEqual(self.log.read_text().count("SERVO_PART=api"), 2)
+
+    def test_ac4_variable_alone_pins_the_loop(self):
+        write(self.repo / "web" / "FAIL_vitest")
+        self.env["SERVO_PART"] = "api"
+        result = self.loop("--prompt", "fix")
+        self.assertIn("oracle_pass", result.stdout, result.stderr)
+
+    def test_ac5_unknown_part_starts_no_agent(self):
+        result = self.loop("--part", "apii", "--prompt", "fix")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("worker", result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_ac6_resume_keeps_the_part(self):
+        write(self.repo / "api" / "FAIL_pytest")
+        self.loop("--part", "api", "--prompt", "fix", "--max-iterations", "1")
+        run_id = next((self.repo / ".servo" / "runs").iterdir()).name
+        self.log.unlink()
+        result = self.loop("--resume", run_id, "--max-iterations", "2")
+        self.assertIn("SERVO_PART=api", self.log.read_text(), result.stderr)
+        self.assertNotIn("oracle_pass", result.stdout)
+        result = self.loop("--resume", run_id, "--part", "web", "--max-iterations", "3")
+        self.assertEqual(result.returncode, 2)
+
+    def test_ac7_goal_driver(self):
+        write(self.repo / "web" / "FAIL_vitest")
+        result = self.loop("--part", "api", "--prompt", "fix", driver="goal")
+        self.assertIn("--part api", self.log.read_text(), result.stderr)
+        self.assertIn("oracle_pass", result.stdout, result.stderr)
+
+    def test_ac7_routine_prompt(self):
+        self.env["SERVO_READINESS_GATE"] = "0"
+        result = self.loop("--part", "api", "--prompt", "fix", "--emit-routine-prompt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--part api", result.stdout)
+
+    def test_ac8_background_is_refused(self):
+        self.env["SERVO_READINESS_GATE"] = "0"
+        result = self.loop("--part", "api", "--prompt", "fix", "--background", driver="goal")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--part", result.stderr)
+        self.assertIn("--background", result.stderr)
+        self.assertNotIn("unrecognized", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_ac9_required_policy_refuses_a_pin(self):
+        write(self.repo / ".servo" / "required-policy.json", "{}")
+        for flags, variable in ((("--part", "api"), ""), ((), "api")):
+            with self.subTest(flags=flags, variable=variable):
+                self.env["SERVO_PART"] = variable
+                result, _ = self.gate(*flags)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("pin", result.stdout + result.stderr)
+                result = self.loop(*flags, "--prompt", "fix")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("pin", result.stdout + result.stderr)
+                self.assertFalse(self.log.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+=== docs/specs/048-monorepo-parts/slice-01-find-parts.md
+---
+status: ready
+tests: acceptance/test_048_01.py
+---
+
+# 048-01: Set-up finds the parts of a monorepo
+
+## Acceptance Criteria
+
+1. With no test or lint signal at the top, `scaffold.py <target>` and `scaffold.py detect <target>` list the components of every part: `vitest_web`, `eslint_web`, `pytest_api`, `ruff_api`, `go_worker` for the layout in `spec.md`. A folder named `my-shop` gives `vitest_my-shop`.
+2. `.servo/install.json` has `parts`, mapping each folder to its components: `{"web": ["vitest_web", "eslint_web"], "api": [...], "worker": ["go_worker"]}`.
+3. `oracle.sh` runs each component's tool inside its own folder. Weights are those of the tool (tests 1.0, lint 0.5): all passing gives 1.0000, only ruff in `api` failing gives 0.8750, only vitest failing gives 0.7500.
+4. A missing tool, or a part folder removed after set-up, makes the oracle exit 2 and report the component as missing, such as `go_worker`.
+5. With a test or lint signal at the top, set-up gives the same unprefixed components as before and no `parts`, whatever the subfolders hold.
+6. Hidden folders, `node_modules`, `vendor`, symlinked folders and folders two levels down are not parts.
+7. A folder with tools whose name has other characters than `A-Z a-z 0-9 _ -` is skipped and named on stderr. The other parts are still installed.
+8. With no signal anywhere, set-up installs no components and no `parts`, as before.
+
+=== docs/specs/048-monorepo-parts/slice-02-touched-parts.md
+---
+status: ready
+tests: acceptance/test_048_02.py
+needs: 048-01
+---
+
+# 048-02: Only the parts a change touched are counted
+
+## Acceptance Criteria
+
+1. When every uncommitted change (modified, staged, untracked, deleted; any file name, also with spaces or accents) lies in parts, only those parts' components are scored. With only `web` touched: eslint failing gives 0.6667, vitest failing gives 0.3333 and exit 1, and a failing or missing tool of another part changes nothing.
+2. A file moved from one part to another touches both.
+3. All parts are counted when there is no change, when any change lies outside every part (`README.md`, `shared/x.py`), and when the target is not a git repository.
+4. These do not count as changes: `oracle.sh`, `.servo/`, `.claude/`, ignored files, `__pycache__/`, `.pytest_cache/`, `.ruff_cache/`, `node_modules/`, `coverage/`.
+5. `SERVO_BASE=<ref>` also counts what was committed since the merge base with `<ref>`. Empty is as unset.
+6. A `SERVO_BASE` that git cannot resolve makes the oracle exit 2 and name it.
+7. The oracle prints `oracle: parts=<names>` (sorted, comma-separated) with the parts it counted, such as `oracle: parts=api,web`.
+8. A component that belongs to no part (added by hand or by an overlay) is always counted.
+9. `gate.py --json` has `parts`, the sorted list of the counted parts. A project without parts has no such field, and `schema_version` stays 1.
+10. In a target that is a subfolder of a git repository, paths are read from the target, and changes outside the target are not seen.
+11. In `loop.py` with `--driver loop` or `goal`, what the agent commits during the run counts as touched, also after `--resume`. A `SERVO_BASE` that the caller set is used instead.
+
+=== docs/specs/048-monorepo-parts/slice-03-pinned-part.md
+---
+status: ready
+tests: acceptance/test_048_03.py
+needs: 048-02
+---
+
+# 048-03: A run can be pinned to one part
+
+## Acceptance Criteria
+
+1. `SERVO_PART=api ./oracle.sh` and `gate.py <target> --part api` count `api` (and components of no part), whatever was changed. Empty `SERVO_PART` is as unset. `--part` wins over `SERVO_PART`.
+2. An unknown part (`apii`, `API`, `api/`, `api,web`, or `--part ""`) exits 2 and names the known parts, whether given as `--part` or (when not empty) as `SERVO_PART`. So does `--part` on a project without parts.
+3. `loop.py --part api` scores every iteration by `api`: it passes when `api` passes although `web` fails, and does not pass when `api` fails although the touched `web` passes.
+4. Every agent process of the run (runner and judge) gets `SERVO_PART=api`, so hooks that run in it measure the same part. `loop.py` with `SERVO_PART` set and no `--part` is pinned in the same way.
+5. With an unknown part, `loop.py` exits 2 before it starts the agent.
+6. `--resume` keeps the run's part without the flag being given again. Resuming with another part exits 2.
+7. With `--driver goal`, the gate command in the agent's prompt and the final score use the part. The prompt of `--emit-routine-prompt` carries `--part api` too.
+8. `loop.py --part` with `--background` exits 2 and starts nothing.
+9. With `.servo/required-policy.json` present, `gate.py` and `loop.py` exit 2 for `--part` and for a non-empty `SERVO_PART`, and say that a part can't be pinned.
+
+=== docs/specs/048-monorepo-parts/spec.md
+---
+status: ready
+---
+
+# 048: Monorepo parts
+
+## Why
+
+In a monorepo such as `web/` (vitest, eslint), `api/` (pytest, ruff) and
+`worker/` (Go), with nothing to test at the top, set-up finds nothing. It should
+find each folder, count only what a change touched, and measure an agent that is
+sent to fix one folder by that folder.
+
+A **part** is a direct subfolder of the target with its own test or lint tools.
+Its components are named `<tool>_<folder>`, such as `vitest_web`.
+
+## Slices, in order
+
+1. `slice-01-find-parts.md`: set-up finds the parts and the oracle scores each in its folder.
+2. `slice-02-touched-parts.md`: only the parts a change touched are counted.
+3. `slice-03-pinned-part.md`: a run can be pinned to one part.
+
+The tests are in `acceptance/`. The first slice adds `"acceptance"` to
+`testpaths` in `pyproject.toml`, so that they run with all the others.
+
+## Choices made in this plan
+
+- Parts are looked for only when the top has no test and no lint signal. A
+  project with tools at the top works as before.
+- "Touched" means uncommitted work. `SERVO_BASE=<ref>` adds what was committed
+  since the branch left `<ref>`, for CI and for agents that commit.
+- When in doubt, everything counts: no change, a change outside every part, no git.
+- Each folder is detected the same way as a target, and "a signal at the top" is
+  whatever that detection finds there.
+- An agent-loop run counts what the agent commits during the run.
+- A part is chosen by name (`--part api`). Servo does not guess it from the prompt.
+- A pinned run does not see damage in other parts. A later unpinned run does.
+- The threshold and weights stay one set for the whole repo.
+
+## Not in this plan
+
+| Example | What happens |
+|---|---|
+| `apps/web/` (two levels down) | Not found. |
+| Tools at the top and in `web/` | Only the top is scored, as before. |
+| `.tools/`, `node_modules/`, `vendor/`, a symlinked folder | Not looked at. |
+| `my app/`, `web.v2/` (name outside `A-Z a-z 0-9 _ -`) | Skipped, with a line on stderr that names it. |
+| `shared/` with no tools, used by `api/` | A change there counts every part. |
+| `web/` imports from `api/`, only `api/` changed | Only `api` counts. Servo reads no dependencies. |
+| `--part api,web` or `--part` twice | One part per run: a list is an unknown part and is refused. |
+| A new part added after set-up | Re-run set-up with `--force`. |
+| Heartbeat choosing a part per finding | It does not pin. The rule for touched parts applies. |
+| `SERVO_PART` on an oracle without parts, run directly | Ignored. |
+| `--part` with `--background` or a required policy | Refused. |
+| Required policy installed | Every part counts, as before. |
+| A part that is a git submodule | A change to it may count every part. |
+| A Routine whose agent commits, without a pin | No start commit is known there: the rule for touched parts applies, so pin it. |
+| Resuming a pinned run with an older Servo | Not supported. |
+

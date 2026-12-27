@@ -57,6 +57,8 @@ It passed nine of ten bars ([results-large.md](results-large.md)).
 The text exempted reported bugs from the counting of parts, and a large request that is a list of faults was built at once. The sentence is gone. b01 to b04 in `pilot/` are for that change. A changed text starts the count again, on both models. `results` in `config.json` names the folder that a count
 goes into: `results/` has the first two, and `EVALS_RESULTS=results` shows them once it names another. The bars and the counted requests stay. g03 is now a request that the text was changed for, so its three runs count but say less.
 
+Ten pilot runs on `mid` came first, and all went as meant: five large requests planned without code, four that only look large built, and a plan that was asked for written as files. So the text was frozen as it was. Real past work has no bar and is left out (`rounds` in `config.json` is 0), as the owner agreed, to save money.
+
 ## Running it
 
 ```bash
