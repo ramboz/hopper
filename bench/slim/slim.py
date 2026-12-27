@@ -155,16 +155,18 @@ def counted(row):
     return bool(list((HERE / "tasks").glob(f"{row['task']}-*")))
 
 
-def frozen():
-    """Counted runs start from committed files only, all from the same ones. Returns the hash of them."""
+def frozen(host="claude"):
+    """Counted runs start from committed files only, all from the same ones. Returns the hash of them, and after a dash that of hosts.py, which
+    only the runs on other hosts depend on."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=HERE, check=True, capture_output=True, text=True).stdout
     dirty = git("status", "--porcelain", "--", ".", "../parts", ":!results", ":!../parts/results")
     kept = [x for x in git("ls-tree", "-r", "HEAD", ".", "../parts").splitlines() if not re.search(r"\t(\.\./parts/|)results", x) and not x.endswith(".md")
             or re.search(r"\t(RULES|bars)\.md$|/project/|/decisions/", x)]
-    now = hashlib.sha256("\n".join(kept).encode()).hexdigest()[:12]
+    shared, own = (hashlib.sha256("\n".join(x for x in kept if x.endswith("\thosts.py") == mine).encode()).hexdigest()[:12] for mine in (False, True))
+    now = shared if host == "claude" else f"{shared}-{own}"
     before = {r.get("frozen") for r in read("runs.jsonl") if counted(r)} - {None}
-    if dirty or before - {now}:
+    if dirty or {x.split("-")[0] for x in before} - {shared} or host != "claude" and {x for x in before if "-" in x} - {now}:
         raise SystemExit(f"the counted runs need the same committed files from the first to the last one:\n{dirty or 'something changed since the first'}")
     return now
 
@@ -289,7 +291,7 @@ def main():
     spent = sum(r["paid"] for r in read("runs.jsonl"))
     print(f"${spent:.2f} spent before this call")
     go([(s, n, r) for r in range(1, args.rounds + 1) for n in chosen for s in setups], model, label, args.host, args.price, base.Purse(args.budget, spent),
-       args.workers, None if pilot else frozen())
+       args.workers, None if pilot else frozen(args.host))
     return 0
 
 
