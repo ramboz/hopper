@@ -1,7 +1,7 @@
 ---
 status: ready
 tests: acceptance/test_007_03.py
-needs: 007-01
+needs: [007-01, 007-06, 007-08]
 ---
 
 # 007-03: Fix the missing reason in `hopper status` when a worker didn't start

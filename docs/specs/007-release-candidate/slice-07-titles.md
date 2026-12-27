@@ -1,6 +1,7 @@
 ---
 status: ready
 tests: acceptance/test_007_07.py
+needs: 007-08
 ---
 
 # 007-07: Fix pull request titles that the usual check refuses

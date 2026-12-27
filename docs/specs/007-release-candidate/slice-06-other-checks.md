@@ -1,7 +1,7 @@
 ---
 status: ready
 tests: acceptance/test_007_06.py
-needs: 007-03
+needs: 007-08
 ---
 
 # 007-06: Fix the advice to merge while another check on GitHub fails or runs
