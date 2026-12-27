@@ -1,4 +1,4 @@
-"""The cached statusline, looked at from outside. Time is moved by a sitecustomize.py and by the age of the files."""
+"""The cached statusline, looked at from outside. Time is moved by a Python of its own, for all that it starts too (`python -I` as well), and by the age of the files."""
 import json
 import os
 import shutil
@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+import venv
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent
 SHIFT = """
 import datetime, os, time
-_by = float(os.environ.get("TEST_SHIFT", "0"))
+_by = float(os.environ.get("TEST_SHIFT") or open(@FILE@).read())  # the file, where the environment is cleaned
 if _by:
     _time, _ns, _real = time.time, time.time_ns, datetime.datetime
     time.time = lambda: _time() + _by
@@ -58,8 +59,12 @@ class Shop:
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "init")
-        (tmp / "shift").mkdir()
-        (tmp / "shift/sitecustomize.py").write_text(SHIFT)
+        venv.EnvBuilder(symlinks=True).create(tmp / "py")
+        self.python, self.shift = str(tmp / "py/bin/python"), tmp / "shift"
+        self.shift.write_text("0")
+        (site,) = (tmp / "py/lib").glob("python*/site-packages")
+        (site / "shifted_time.py").write_text(SHIFT.replace("@FILE@", repr(str(self.shift))))
+        (site / "shifted_time.pth").write_text("import shifted_time\n")
         self.fakes.mkdir()
         (self.fakes / "cost.py").write_text(COST)
         (self.fakes / "calls").write_text("")
@@ -70,7 +75,7 @@ class Shop:
         self.slow(0)
         self.spent(1.5)
         self.env = {**os.environ, "HOME": str(tmp / "home"), "XDG_CACHE_HOME": str(tmp / "cache"),
-                    "PYTHONPATH": str(tmp / "shift"), "GAUGE_CONFIG": str(tmp / "config.json"),
+                    "GAUGE_CONFIG": str(tmp / "config.json"),
                     "GAUGE_COST_PY": str(self.fakes / "cost.py"), "GAUGE_JIG": "/nonexistent/jig",
                     "SERVO_LEDGER": str(tmp / "no-ledger"), "PYTHONIOENCODING": "utf-8"}
 
@@ -90,7 +95,8 @@ class Shop:
 
     def launch(self, *args, shift=0, folder=None, cwd=None):
         """Start the command, with its input, and don't wait for it."""
-        p = subprocess.Popen([sys.executable, str(ROOT / "bin/gauge"), "statusline", *args], cwd=self.tmp,
+        self.shift.write_text(str(shift))
+        p = subprocess.Popen([self.python, str(ROOT / "bin/gauge"), "statusline", *args], cwd=self.tmp,
                              env={**self.env, "TEST_SHIFT": str(shift)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
         folder = str(folder or self.repo)

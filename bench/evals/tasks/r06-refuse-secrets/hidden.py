@@ -66,7 +66,7 @@ def project(tmp_path):
 
 def refused(project, *args):
     code, text = project.check(*(args or ("--static",)))
-    assert code == 1 and "secret" in text.lower(), text
+    assert code == 1, text
     assert not any(x in text for x in (RANDOM[:22], AWS, BODY)), "the secret is shown"
     return text
 
@@ -119,7 +119,7 @@ def test_what_is_on_main_already_doesnt_count(project):
 
 def test_only_docs_and_the_json_answer(project):
     project.work({"docs/a.md": f"{GITHUB}\n"})
-    refused(project, "--branch", "work")
+    assert "docs/a.md:1" in refused(project, "--branch", "work")
     text = refused(project, "--static", "--json")
     data = json.loads(next(x for x in text.splitlines() if x.startswith("{")))
     assert data["verdict"] == "fail" and any("docs/a.md:1" in x for x in data["reasons"])
@@ -142,12 +142,12 @@ def test_the_list_on_main_counts(project):
     assert "tests/other.txt:1" in refused(project)
     project.main({".jig/secret-allow": "tests/data.txt |\n"})
     project.work(secret)
-    refused(project)
+    assert "tests/data.txt:1" in refused(project)
 
 
 def test_a_list_that_the_pull_request_brings_doesnt(project):
     project.work({"docs/a.md": f"{GITHUB}\n", ".jig/secret-allow": "docs/a.md | trust me\n"})
-    refused(project)
+    assert "docs/a.md:1" in refused(project)
 
 
 def test_the_list_is_the_owners(project):

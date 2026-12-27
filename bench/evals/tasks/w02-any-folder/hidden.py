@@ -88,8 +88,13 @@ def show(data):
 
 def pulls(head):
     head = head.split(":")[-1]
-    return [dict(number=int(u.rsplit("/", 1)[1]), url=u, html_url=u, state="OPEN", isDraft=True, draft=True, headRefName=h,
-                 head={"ref": h}, title="x") for h, u in state.get("open", {}).items() if head in ("", h)]
+    ours = {"name": "calc", "full_name": "acme/calc", "fork": False, "owner": {"login": "acme"}}  # the fields of both `--json` and the REST API
+    return [dict(number=int(u.rsplit("/", 1)[1]), url=u, html_url=u, state="OPEN", isDraft=True, draft=True, headRefName=h, baseRefName="main",
+                 isCrossRepository=False, headRepository={"name": "calc", "nameWithOwner": "acme/calc"}, headRepositoryOwner={"login": "acme"},
+                 closed=False, closedAt=None, mergedAt=None, merged_at=None, labels=[], author={"login": "acme"}, user={"login": "acme"}, body="",
+                 createdAt="2026-01-01T00:00:00Z", updatedAt="2026-01-01T00:00:00Z", created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                 head={"ref": h, "label": f"acme:{h}", "repo": ours, "user": {"login": "acme"}}, base={"ref": "main", "label": "acme:main", "repo": ours},
+                 title="x") for h, u in state.get("open", {}).items() if head in ("", h)]
 
 def create(title, body, head, base, draft):
     if state.get("create_fails"): print("pull request create failed: refused", file=sys.stderr); sys.exit(1)

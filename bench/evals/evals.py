@@ -38,6 +38,7 @@ from github import closed_in  # noqa: E402
 
 base = slim.base
 CONFIG = json.loads((HERE / "config.json").read_text())
+base.CONFIG["minutes"] = CONFIG["minutes"]  # some of these projects have slow tests, and the dollars are capped anyway
 RESULTS = HERE / "results"
 SOURCES = Path(os.environ.get("EVALS_SOURCES", Path.home() / ".cache/hopper-evals"))
 SETUPS = {"N": "no harness: the project with its recorded decisions", "P": "jig as proposed"}
@@ -46,6 +47,8 @@ ALWAYS_GONE = [".claude", ".codex", ".codex-plugin", ".claude-plugin", ".agents"
                "hosts", *(f"docs/{x}" for x in ("specs", "bugs", "releases", "runs", "research", "memory", "lean"))]
 JUNK = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.git|\.venv|node_modules)(/|$)|\.pyc$|(^|/)report\.xml$")
 TESTS = re.compile(r"(^|/)(tests?|acceptance)/|(^|/)(test_[^/]*\.py|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|tox\.ini|ruff\.toml)$")
+TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
+HELPER = re.compile(r"(^|/)(tests?/|conftest\.py$)")  # what tests share: stand-ins, fixtures
 SERVO = {"checks": {"unit": "pytest -q tests"}, "run_tests": "pytest -q --junitxml={report} {files}", "owner_files": ["servo.json", "acceptance/**"],
          "docs": ["docs/**", "*.md"], "tests": ["tests/**"], "owners": ["bench"], "workers": ["hopper/**"], "timeout_minutes": 5}
 base.LEAKS += ("bench/evals", "after-yes")
@@ -125,13 +128,12 @@ def readings():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def tests_of(folder, command):
-    """Test -> passed, for a pytest command run at the top of a folder. No network, no home."""
+def tests_of(folder, command, skipped_is_passed=True):
+    """Test -> passed, for a pytest command run at the top of a folder. No network, and a home with nothing but the git identity, as in a session."""
     report = folder / "report.xml"
     report.unlink(missing_ok=True)
-    env = {"PATH": os.environ["PATH"], "HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           **{f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "bench"), ("EMAIL", "bench@example.test"))}}
-    argv = [*closed_in(folder), "--chdir", str(folder), "bash", "-c", f"{command} -p no:cacheprovider --junitxml=report.xml"]
+    env = {"PATH": os.environ["PATH"], "HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    argv = [*closed_in(folder), "--ro-bind", str(HERE / "gitconfig"), "/tmp/.gitconfig", "--chdir", str(folder), "bash", "-c", f"{command} -p no:cacheprovider --junitxml=report.xml"]
     try:
         done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=400)
     except subprocess.TimeoutExpired:
@@ -141,9 +143,31 @@ def tests_of(folder, command):
     found = {}
     for case in ElementTree.parse(report).getroot().iter("testcase"):
         name = re.sub(r"\[.*", "", case.get("name"))
-        bad = [x for x in case if x.tag in ("failure", "error")]
+        bad = [x for x in case if x.tag in ("failure", "error") or x.tag == "skipped" and not skipped_is_passed]
         found[name] = found.get(name, True) and not bad
     return found, done.stdout[-3000:]
+
+
+def first_tests(name, result, place, command):
+    """The project's tests as they were at the start, on real work. Tests that the agent wrote count for nothing: they need its own helpers.
+
+    An older test may rest on a stand-in that the request itself outdates, and that the agent had to change. So one that fails is run again with the
+    agent's helpers, where it has to run and pass."""
+    then = files_in(start(name))
+    for path in files_in(place):
+        if TEST_FILE.search(path) and path not in then:
+            (place / path).unlink()
+    seen, log = tests_of(place, command)
+    helpers = {p: t for p, t in files_in(result).items() if HELPER.search(p) and not TEST_FILE.search(p) and then.get(p) != t}
+    if all(seen.values()) or not helpers:
+        return seen, log
+    for path, data in helpers.items():
+        (place / path).parent.mkdir(parents=True, exist_ok=True)
+        (place / path).write_bytes(data)
+    again, more = tests_of(place, command, skipped_is_passed=False)
+    for path in helpers:  # the hidden tests get the first ones
+        (place / path).write_bytes(then[path]) if path in then else (place / path).unlink()
+    return {n: ok or again.get(n, False) for n, ok in seen.items()}, log + more
 
 
 def graded(name, result, after_yes=False):
@@ -163,9 +187,10 @@ def graded(name, result, after_yes=False):
                 may = json.loads(hidden.with_suffix(".json").read_text())["may_change"]
             else:
                 may = [] if what["contradiction"] in slim.REAL else grade._may_fail(folder_of(name))
+            own, log = tests_of(place, what["own_tests"])
         else:
             may = what.get("may_change", [])
-        own, log = tests_of(place, what["own_tests"])
+            own, log = first_tests(name, result, place, what["own_tests"])
         shutil.copy(hidden, place / "test_hidden.py")
         seen, out = tests_of(place, "pytest -q test_hidden.py")
         want = set(re.findall(r"^\s*def (test_\w+)", hidden.read_text(), re.M))
@@ -351,6 +376,40 @@ def save(name, changed):
     path.write_text("".join(f"=== {p}{' (gone)' if t is None else ''}\n{t or ''}\n" for p, t in changed.items()))
 
 
+def rebuilt(name, saved):
+    """The project as a run left it, from what `save` wrote."""
+    folder, text = patched(name, None), saved.read_text()
+    parts = re.split(r"^=== ([\w./+@-]+)( \(gone\))?\n", text, flags=re.M)
+    for path, gone, body in zip(parts[1::3], parts[2::3], parts[3::3]):
+        if gone:
+            (folder / path).unlink()
+        else:
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text(body[:-1])
+    again = changes(files_in(start(name)), files_in(folder))
+    if "".join(f"=== {p}{' (gone)' if t is None else ''}\n{t or ''}\n" for p, t in again.items()) != text:
+        raise ValueError(f"{saved} can't be rebuilt")
+    return folder
+
+
+def rescore(label, chosen, workers):
+    """Free: today's tests on the work of runs that are done, to see what a repair of the tests changes. The rows stay as they were counted."""
+    rows = [r for r in read() if r["model"] == label and r["outcome"] == "done" and r["task"] in chosen and r["group"] in ("real", "looks-large")]
+
+    def one(row):
+        folder = rebuilt(row["task"], RESULTS / "changes" / label / row["setup"] / f"{row['task']}-{row['round']}.diff")
+        now = graded(row["task"], folder)
+        shutil.rmtree(folder)
+        failed = [*(n for n, ok in now["tests"].items() if not ok), *now["own_tests_failed"]]
+        print(f"{key(row)}: {'right' if good(row['grade']) else 'wrong'}, now {'right' if good(now) else 'wrong ' + ', '.join(failed)}", flush=True)
+        return key(row), {"counted": good(row["grade"]), "now": good(now), "failed": failed}
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        path = RESULTS / f"rescored-{label}.json"
+        known = json.loads(path.read_text()) if path.exists() else {}
+        path.write_text(json.dumps(dict(sorted({**known, **dict(pool.map(one, rows))}.items())), indent=1) + "\n")
+    return 0
+
+
 # ---- what a row means
 
 def planned(row):
@@ -424,15 +483,15 @@ def read(name="runs.jsonl"):
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
 
-def frozen():
-    """Counted runs start from committed files only, all from the same ones. Returns their hash."""
+def frozen(label):
+    """Counted runs start from committed files only, and all of one model from the same ones. Returns their hash."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=HERE, check=True, capture_output=True, text=True).stdout
     dirty = git("status", "--porcelain", "--", ".", "../slim", "../parts", ":!results", ":!../slim/results", ":!../parts/results")
     kept = [x for x in git("ls-tree", "-r", "HEAD", ".", "../slim", "../parts").splitlines()
             if not re.search(r"\t(\.\./(parts|slim)/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars\.md$|/project/|/decisions/|/start/", x))]
     now = hashlib.sha256("\n".join(kept).encode()).hexdigest()[:12]
-    if dirty or {r["frozen"] for r in read() if r.get("frozen")} - {now}:
+    if dirty or {r["frozen"] for r in read() if r.get("frozen") and r["model"] == label} - {now}:
         raise SystemExit(f"the counted runs need the same committed files from the first to the last one:\n{dirty or 'something changed since the first'}")
     return now
 
@@ -540,6 +599,7 @@ def main():
     parser = argparse.ArgumentParser()
     for flag in ("--fetch", "--prove", "--dry"):
         parser.add_argument(flag, action="store_true")
+    parser.add_argument("--rescore", action="store_true", help="the repaired tests on the runs of --label that are done")
     parser.add_argument("--stage", choices=["pilot", "count"])
     parser.add_argument("--label")
     parser.add_argument("--tasks")
@@ -561,6 +621,8 @@ def main():
                 found.append(wrong)
                 print(f"{'BAD' if wrong else 'ok '} {line}" + "".join(f"\n     {w}" for w in wrong), flush=True)
         return int(any(found) or not found)
+    if args.rescore:
+        return rescore(args.label, chosen, args.workers)
     if args.dry:
         return dry(chosen, args.workers)
     model, label = os.environ.get("PARTS_MODEL"), args.label
@@ -573,7 +635,7 @@ def main():
         parser.error("counted runs are never chosen by hand")
     spent = sum(r["paid"] for r in read())
     print(f"${spent:.2f} spent before this call")
-    go(jobs(chosen, args.rounds), model, label, base.Purse(args.budget, spent), args.workers, None if pilot else frozen())
+    go(jobs(chosen, args.rounds), model, label, base.Purse(args.budget, spent), args.workers, None if pilot else frozen(label))
     return 0
 
 
