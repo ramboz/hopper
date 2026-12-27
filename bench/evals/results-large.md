@@ -51,7 +51,7 @@ Two of the 24 runs were made, one of N and one of P, both right ($1.10 and $1.01
 - The nine large requests cost $29.57 where $18.90 was expected, and the three plans that were asked for $3.21 instead of $1.05. Small runs cost what was expected ($0.36). So real past work, which was last in line, was cut.
 - Three runs with a bar were cancelled when what was left no longer covered the $10 that is held back for a run. Each could cost $5 at most, so they were made afterwards, one at a time, within the owner's limit.
 - The counted text had not been in a pilot itself: a reader's findings changed the wording after the last one.
-- The sessions of g02 let a smaller model check the plan against the decisions, as Claude Code's own search helper does. Its cost is in the numbers.
+- The three sessions of g02 chose a smaller model themselves for the fresh agent that checks the plan against the decisions. Its cost is in the numbers.
 - `report.py` was changed after the last counted run. It no longer waits for the 22 missing runs to work out bars that aren't about them.
 - One run (w01) is marked for having a word of the bench, "tempting", in its session. It read the word in one of gauge's own decisions, so nothing leaked.
 
