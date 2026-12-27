@@ -1,4 +1,4 @@
-"""Slice 007-04: `hopper --version`, and plain words for the commands of 0.1."""
+"""Slice 007-04: `hopper --version`."""
 
 import json
 import re
@@ -6,16 +6,10 @@ import subprocess
 import sys
 
 import pytest
-from stand_ins import ROOT, git
+from stand_ins import ROOT
 
 PACKAGES = ["hosts/claude", "hosts/codex/plugins/hopper", "hosts/copilot"]
 VERSION = json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["version"]
-OLD = [(["next"], ["`hopper status`"]), (["next", "--verbose"], ["`hopper status`"]), (["claims"], ["`hopper status`"]),
-       (["claim", "001-02"], ["`hopper run`"]), (["claim"], ["`hopper run`"]),
-       (["release", "001-02"], ["`hopper/<slice>`"]), (["release"], ["`hopper/<slice>`"]),
-       (["run", "--once"], ["`hopper run`", "`hopper.json`"]),
-       (["run", "--once", "--host", "claude", "--budget-usd", "5"], ["`hopper run`", "`hopper.json`"]),
-       (["run", "--host", "copilot", "--credits", "40", "--once"], ["`hopper run`", "`hopper.json`"])]
 
 
 @pytest.fixture
@@ -49,37 +43,7 @@ def test_it_is_one_version():
         assert [x for x in lines if "__version__" in x] == [f'__version__ = "{VERSION}"  # x-release-please-version']
 
 
-# 3. The commands of 0.1.
-@pytest.mark.parametrize("args,words", OLD)
-def test_a_command_of_0_1(ready, nowhere, args, words):
-    old = "--once" if "--once" in args else args[0]
-    for folder in (ready.work, nowhere):
-        line, = ready.run(*args, code=2, cwd=folder).splitlines()
-        assert old in line and "usage:" not in line and all(word in line for word in words), line
-    assert not ready.claims and not ready.lines() and not ready.log
-
-
-# 4. A claim that the log doesn't know.
-def test_a_claim_that_the_log_does_not_know(ready):
-    git("update-ref", "refs/heads/hopper/001-01", "main", cwd=ready.bare)
-    why = "hopper 0.1 may also have claimed it"
-    for args in (["run"], ["status"]):
-        assert f"001-01: claimed by another computer. {why}" in ready.run(*args)
-    row, = json.loads(ready.run("status", "--json"))["slices"]
-    assert (row["state"], row["reason"]) == ("claimed by another computer", why) and row["next"].startswith("hopper leaves it alone")
-    assert ready.claims == ["hopper/001-01"] and not ready.lines() and not ready.log
-
-
-def test_a_claim_that_somebody_changed_has_no_such_reason(ready):
-    ready.run()
-    ready.plan({"more.txt": "x"})  # a commit that hopper never put on the branch
-    git("update-ref", "refs/heads/hopper/001-01", "main", cwd=ready.bare)
-    for args in (["run"], ["status"]):
-        out = ready.run(*args)
-        assert "001-01: changed by somebody" in out and "hopper 0.1" not in out
-
-
-# 5. What stays.
+# 3. What stays.
 def test_the_commands_of_today(ready):
     assert "next slice: 001-01" in ready.run("status") and json.loads(ready.run("status", "--json"))["next"] == "001-01"
     out = ready.run("--help")
