@@ -40,3 +40,17 @@ def test_nothing_to_say(ready, text):
     ready.version(text)
     assert json.loads(ready.run("status", "--json"))["untried"] is None
     assert "last tried" not in ready.run("status")
+
+
+@pytest.mark.parametrize("text", ["2.1.325", "what?", None])
+def test_nothing_to_say_if_servo_gh_and_claude_are_all_refused(ready, text):
+    none = {"HOPPER_SERVO": "/no/servo", "HOPPER_GH": "/no/gh"}
+    if text is None:
+        none["PATH"] = "/usr/bin:/bin"  # no `claude` at all
+    else:
+        ready.version(text)
+    data = json.loads(ready.run("status", "--json", **none))
+    assert data["untried"] is None and len(data["missing"]) == 3
+    assert "next slice: " in ready.run("status", **none)
+    out = ready.run(code=2, **none)
+    assert "last tried" not in out and "jig" not in out

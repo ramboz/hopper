@@ -581,7 +581,9 @@ class Hopper:
         for find in (system, worker.find_plugin, lambda: command(servo, "servo", "HOPPER_SERVO"),
                      lambda: command(gh_command, "gh", "HOPPER_GH"), check_claude):
             try:
-                untried = find()  # only the last one, check_claude, returns something
+                said = find()
+                if find is check_claude:  # the others answer nothing that is shown: find_plugin gives a folder
+                    untried = said
             except Stop as e:
                 wrong.append(str(e))
         return wrong, untried
