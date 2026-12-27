@@ -1,12 +1,10 @@
 ---
 status: done
+tests: acceptance/test_007_02.py
 needs: 007-01
 ---
 
-# 007-02: An untried version of Claude Code is named (taken out again)
-
-**Taken out on 2026-12-27, the day it was merged, by the owner's word.** The line would have stood in every run from the next update of Claude Code on, and changed nothing. The owner looks every few months at
-what is new in Claude Code, Copilot and Codex instead. What follows is what was built, for the record. Don't build it again.
+# 007-02: An untried version of Claude Code is named
 
 The walls around a worker are made of Claude Code's settings, so `bench/walls` has to run again after each of its updates. Nothing reminds anybody of that, and Claude Code updates itself.
 
