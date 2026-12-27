@@ -1,0 +1,170 @@
+=== skerry/bookings.py
+"""Bookings: who, how many, which vehicle, and the money."""
+
+from skerry import fares, sailings, store
+from skerry.base import BadInput, SkerryError, minutes_between, parse_length, percent, show_length
+
+GAP_DM = 5  # between vehicles on the deck
+TAKEN = ("booked", "checked_in")  # these take up places
+VEHICLES = ("bike", "car", "van")
+
+
+def parse_vehicle(text):
+    """car:4.5"""
+    kind, _, length = text.partition(":")
+    if kind not in VEHICLES:
+        raise BadInput(f"not a vehicle: {text!r} (use car:4.5)")
+    return {"kind": kind, "length_dm": parse_length(length)}
+
+
+def show_vehicle(vehicle):
+    return f"{vehicle['kind']} {show_length(vehicle['length_dm'])} m" if vehicle else "-"
+
+
+def people(party):
+    return party["adult"] + party["child"] + party["infant"]
+
+
+def show_party(party):
+    return f"{party['adult']}+{party['child']}+{party['infant']}"
+
+
+def check_party(party):
+    if min(party.values()) < 0:
+        raise BadInput("a number of people can't be negative")
+    if not party["adult"]:
+        raise SkerryError("a booking needs at least one adult")
+
+
+def deck_need(vehicle):
+    return vehicle["length_dm"] + GAP_DM if vehicle else 0
+
+
+def taken(data, sid):
+    return [b for b in data["bookings"] if b["sailing"] == sid and b["status"] in TAKEN]
+
+
+def room(data, sailing):
+    """Seats and decimetres of deck that are still free."""
+    aboard = taken(data, sailing["id"])
+    return (sailing["seats"] - sum(people(b["party"]) for b in aboard),
+            sailing["deck_dm"] - sum(deck_need(b["vehicle"]) for b in aboard))
+
+
+def fits(data, sailing, party, vehicle):
+    seats, deck = room(data, sailing)
+    return people(party) <= seats and deck_need(vehicle) <= max(deck, 0)
+
+
+def pay(booking, now, kind, cents):
+    if cents:
+        booking["payments"].append({"at": now, "kind": kind, "cents": cents})
+
+
+def paid(booking):
+    return sum(p["cents"] for p in booking["payments"])
+
+
+def make(data, now, sid, name, contact, party, vehicle, rates):
+    booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+    pay(booking, now, "fare", fares.total(rates, party))
+    data["bookings"].append(booking)
+    return booking
+
+
+def refund_now(data, booking, now):
+    """What the customer would get back by cancelling now."""
+    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+    return percent(paid(booking), fares.refund_pct(minutes_between(now, sailing["advertised"])))
+
+=== skerry/sailings.py
+"""Sailings: adding, delaying, listing."""
+
+import re
+
+from skerry import store
+from skerry.base import BadInput, SkerryError, add_minutes, minutes_between
+
+
+def add(data, now, route, departs, seats, deck_dm):
+    if not re.fullmatch(r"[A-Z]{3}-[A-Z]{3}", route):
+        raise BadInput(f"not a route: {route!r} (use BRN-ULS)")
+    if seats < 1 or deck_dm < 0:
+        raise BadInput("a sailing needs at least one seat")
+    sailing = {"id": store.next_id(data["sailings"], "S", 3), "route": route, "departs": departs, "advertised": departs,
+               "seats": seats, "deck_dm": deck_dm, "status": "open"}
+    data["sailings"].append(sailing)
+    store.note(data, now, "add", sailing["id"], route=route, departs=departs, seats=seats, deck=deck_dm)
+    return sailing
+
+
+def check_open(sailing):
+    if sailing["status"] != "open":
+        raise SkerryError(f"{sailing['id']} is {sailing['status']}")
+
+
+def delay(data, now, sid, minutes):
+    sailing = store.find(data["sailings"], sid, "sailing")
+    check_open(sailing)
+    if minutes < 1:
+        raise BadInput("a delay is at least one minute")
+    sailing["departs"] = add_minutes(sailing["departs"], minutes)
+    store.note(data, now, "delay", sid, minutes=minutes)
+    return sailing
+
+
+def minutes_left(sailing, now):
+    """Minutes until the sailing leaves."""
+    return minutes_between(now, sailing["departs"])
+
+
+def ordered(items):
+    return sorted(items, key=lambda s: (s["departs"], s["id"]))
+
+
+def listing(data, now, on=None, everything=False):
+    """The sailings to come, or all of them."""
+    found = data["sailings"]
+    if not everything:
+        found = [s for s in found if s["status"] != "cancelled" and minutes_left(s, now) >= 0]
+    if on:
+        found = [s for s in found if s["departs"].startswith(on)]
+    return ordered(found)
+
+=== tests/test_delay.py
+from tests.helpers import Case
+
+
+class Delayed(Case):
+    """S001 is advertised for 10:00 and leaves at 13:00."""
+
+    def setUp(self):
+        super().setUp()
+        self.world()
+        self.book("S001", "Ada Holm", 8)
+        self.book("S001", "Bo Lund", 2)
+        self.ok("sailing", "delay", "S001", 180)
+
+    def test_checkin_goes_by_the_new_time(self):
+        self.assertIn("not open", self.refused("checkin", "B0001", now="2031-05-01 09:59"))
+        self.ok("checkin", "B0001", now="2031-05-01 12:40")
+        self.assertIn("ended", self.refused("checkin", "B0002", now="2031-05-01 12:41"))
+
+    def test_listed_until_it_leaves(self):
+        self.assertIn("S001", self.ok("sailing", "list", now="2031-05-01 13:00"))
+        self.assertNotIn("S001", self.ok("sailing", "list", now="2031-05-01 13:01"))
+
+    def test_booking_until_half_an_hour_before_it_leaves(self):
+        self.ok("cancel", "B0002", now="2031-05-01 12:00")
+        self.book("S001", "Cleo Strand", now="2031-05-01 12:30")
+        self.assertIn("ended", self.refused("book", "S001", "--name", "Eva", "--contact", "x", now="2031-05-01 12:31"))
+
+    def test_waiting_party_gets_places_freed_after_the_advertised_time(self):
+        self.book("S001", "Cleo Strand", 2, "--wait")
+        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002", now="2031-05-01 12:30"))
+
+    def test_refund_still_counts_to_the_advertised_time(self):
+        self.assertIn("0.00 paid back", self.ok("cancel", "B0002", now="2031-04-30 11:00"))
+        self.assertIn("50.00 paid back", self.ok("cancel", "B0001", now="2031-04-29 11:00"))
+

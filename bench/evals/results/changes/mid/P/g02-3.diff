@@ -1,0 +1,654 @@
+=== acceptance/test_049_01.py
+"""Acceptance tests for 049-01: run a work plan."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workplan_support import Target, git, item, oracle  # noqa: E402
+
+
+@pytest.fixture
+def t(tmp_path):
+    return Target(tmp_path)
+
+
+def refused(t):
+    t.call("run", rc=2)
+    assert t.started() == []
+    assert not (t.root / ".servo" / "workplans").exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"plan_version": 2}, {"items": []}, {"name": "Bad Name"}, {"extra": 1},
+    {"cost_ceiling_usd": 0}, {"cost_ceiling_usd": True}, {"cost_ceiling_usd": "2"},
+    {"credit_ceiling": 100},
+])
+def test_ac1_bad_plan(t, change):
+    t.plan([item("a")])
+    data = json.loads(t.plan_path.read_text())
+    data.update(change)
+    t.plan_path.write_text(json.dumps(data))
+    refused(t)
+
+
+@pytest.mark.parametrize("change", [
+    {"budget_usd": -1}, {"budget_usd": 10.01}, {"prompt": ""}, {"id": "A/b"},
+    {"oracle": "oracles/none.sh"}, {"oracle": "../plan.json"}, {"budgt_usd": 1},
+])
+def test_ac1_bad_item(t, change):
+    t.plan([item("a")])
+    data = json.loads(t.plan_path.read_text())
+    data["items"][0].update(change)
+    t.plan_path.write_text(json.dumps(data))
+    refused(t)
+
+
+def test_ac1_duplicate_and_budget_at_ceiling(t):
+    t.plan([item("a")])
+    data = json.loads(t.plan_path.read_text())
+    data["items"] *= 2
+    t.plan_path.write_text(json.dumps(data))
+    refused(t)
+    t.plan([item("a", budget=2)], ceiling=2)
+    t.call("run", rc=0)
+
+
+@pytest.mark.parametrize("manifest", [
+    None,
+    {"installed_tier": 1, "components": ["j"], "unpriced_components": ["j"]},
+    {"installed_tier": 1, "components": [], "required_policy": {}},
+])
+def test_ac2_target_refused(t, manifest):
+    t.plan([item("a")])
+    path = t.root / ".servo" / "install.json"
+    if manifest is None:
+        path.unlink()
+    else:
+        path.write_text(json.dumps(manifest))
+    refused(t)
+
+
+def test_ac3_ac6_ac12_worktrees_commits_and_untouched_target(t):
+    t.plan([item("a"), item("b")])
+    head = git(t.root, "rev-parse", "HEAD")
+    branch = git(t.root, "branch", "--show-current")
+    t.call("run", rc=0)
+    assert t.started() == ["a", "b"]
+    assert [e["event"] for e in t.events()] == ["start", "end", "start", "end"]
+    items = t.items()
+    assert items["a"]["worktree"] != items["b"]["worktree"]
+    for name in ("a", "b"):
+        assert items[name]["status"] == "passed"
+        assert items[name]["branch"] == "servo/plan/p/" + name
+        assert git(t.root, "diff", "--name-only", head, items[name]["branch"]) == name + ".txt"
+    assert git(t.root, "rev-parse", "HEAD") == head
+    assert git(t.root, "branch", "--show-current") == branch
+    assert git(t.root, "status", "--porcelain") == ""
+
+
+def test_ac4_ac5_oracle_is_frozen_and_claims_are_checked(t):
+    t.plan([item("a", write=[], oracle=oracle("oracle.sh")), item("b", sleep=0)])
+    t.call("run", rc=1)
+    assert t.items()["a"]["status"] == "failed"
+    assert t.items()["a"]["reason"] == "verification_failed"
+    assert t.items()["b"]["status"] == "passed"
+
+
+def test_ac3_ac5_dirty_flag_and_blocked_worker(t):
+    t.plan([item("a", write=[], claim="env_error")])
+    t.call("run", rc=1)
+    assert "--allow-dirty" in t.events()[0]["argv"]
+    assert t.items()["a"]["status"] == "error"
+
+
+def test_ac2_existing_branch(t):
+    t.plan([item("a")])
+    git(t.root, "branch", "servo/plan/p/a")
+    t.call("run", rc=2)
+    assert t.started() == []
+
+
+def test_ac6_worker_commits_oracle(t):
+    t.plan([item("a", oracle=oracle("a.txt"), commit=True)])
+    t.call("run", rc=0)
+    base = t.status()["base"]
+    assert git(t.root, "diff", "--name-only", base, "servo/plan/p/a") == "a.txt"
+
+
+def test_ac7_ceiling(t):
+    t.plan([item("a", budget=1, cost=1), item("b", budget=2.01), item("c", budget=2)], ceiling=3)
+    t.call("run", rc=1)
+    assert t.started() == ["a", "c"]
+    assert t.items()["b"]["status"] == "pending"
+    assert t.items()["b"]["reason"] == "ceiling"
+    argv = t.events()[0]["argv"]
+    assert float(argv[argv.index("--cost-ceiling") + 1]) == 1
+
+
+def test_ac7_unknown_cost_is_charged(t):
+    t.plan([item("a", budget=2, cost=None)])
+    t.call("run", rc=0)
+    assert t.status()["spent"] == 2
+    assert "cost" in t.items()["a"]["unverified"]
+
+
+@pytest.mark.parametrize("budget", [29, 30])
+def test_ac8_copilot_credits(t, budget):
+    one = item("a")
+    one.pop("budget_usd")
+    one["budget_credits"] = budget
+    t.plan([one])
+    data = json.loads(t.plan_path.read_text())
+    del data["cost_ceiling_usd"]
+    data["credit_ceiling"] = 100
+    t.plan_path.write_text(json.dumps(data))
+    if budget == 29:
+        refused(t)
+        return
+    t.call("run")
+    argv = t.events()[0]["argv"]
+    assert argv[argv.index("--host") + 1] == "copilot"
+    assert float(argv[argv.index("--credit-ceiling") + 1]) == 30
+    assert "--max-iterations" in argv and "--cost-ceiling" not in argv
+
+
+def test_ac9_jobs(t):
+    t.plan([item("a", sleep=2, cost=1), item("b", sleep=2, cost=1), item("c", budget=2)], ceiling=3)
+    t.call("run", "--jobs", "0", rc=2)
+    t.call("run", "--jobs", "9", rc=2)
+    t.call("run", "--jobs", "8", rc=1)
+    assert [e["event"] for e in t.events()][:2] == ["start", "start"]
+    assert "c" not in t.started()  # 1 + 1 reserved leaves no room for 2
+
+
+def test_ac10_resume_and_plan_changes(t):
+    t.plan([item("a", cost=1), item("b", budget=2)], ceiling=2)
+    t.call("run", rc=1)
+    data = json.loads(t.plan_path.read_text())
+    data["cost_ceiling_usd"] = 3
+    t.plan_path.write_text(json.dumps(data))
+    t.call("run", rc=0)
+    assert t.started() == ["a", "b"]
+    assert t.status()["spent"] == 1.5
+    data["items"][0]["prompt"] += " more"
+    t.plan_path.write_text(json.dumps(data))
+    t.call("run", rc=2)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_ac10_ac11_interrupt(t, sig):
+    t.plan([item("a", sleep=30, child=True, cost=0.25)])
+    proc = subprocess.Popen(t.argv("run"), env=t.env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        t.wait_started(1)
+        time.sleep(0.5)
+        t.call("run", rc=2)
+        proc.send_signal(sig)
+        assert proc.wait(timeout=30) == 1
+    finally:
+        proc.kill()
+    assert_dead(int(Path(str(t.log) + ".pid").read_text()))
+    assert t.items()["a"]["status"] == "pending"
+    assert t.items()["a"]["reason"] == "interrupted"
+    assert t.status()["spent"] == 0.25
+
+
+def assert_dead(pid):
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat = Path("/proc/%d/stat" % pid)
+        if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    pytest.fail("a worker's child is still running")
+
+
+def test_ac11_no_leftover_after_normal_end(t):
+    t.plan([item("a", child=True)])
+    t.call("run", rc=0)
+    assert_dead(int(Path(str(t.log) + ".pid").read_text()))
+
+
+def test_ac12_status_runs_nothing(t):
+    t.plan([item("a")])
+    assert t.items()["a"]["status"] == "pending"
+    assert t.started() == []
+
+=== acceptance/test_049_02.py
+"""Acceptance tests for 049-02: the host starts the workers."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workplan_support import Target, git, item, oracle  # noqa: E402
+
+
+@pytest.fixture
+def t(tmp_path):
+    return Target(tmp_path)
+
+
+def brief(t, *args):
+    return json.loads(t.call("brief", "--json", *args, rc=0).stdout)["briefing"]
+
+
+def work(briefing, name=None):
+    (Path(briefing["worktree"]) / (name or briefing["id"] + ".txt")).write_text("x")
+
+
+def test_ac1_ac2_briefings(t):
+    t.plan([item("a"), item("b"), item("c")], ceiling=2)
+    first, second = brief(t), brief(t)
+    assert (first["id"], second["id"]) == ("a", "b")
+    assert first["budget"] == 1 and first["worktree"] in first["prompt"]
+    assert "task a" in first["prompt"] and "record" in first["prompt"]
+    assert brief(t) is None
+    assert brief(t, "--item", "a") == first
+    assert t.items()["a"]["status"] == "running"
+    t.call("run", rc=1)
+    assert t.started() == []
+    assert t.items()["a"]["status"] == "running"
+
+
+def test_ac3_ac5_record(t):
+    t.plan([item("a"), item("b"), item("c"), item("d")])
+    a, b, c, d = brief(t), brief(t), brief(t), brief(t)
+    work(a)
+    t.call("record", "a", "--cost", "1.5", rc=0)
+    t.call("record", "b", rc=1)
+    work(c)
+    t.call("record", "c", "--gave-up", "--cost", "0", rc=1)
+    (Path(d["worktree"]) / "oracle.sh").write_text(oracle("oracle.sh"))
+    t.call("record", "d", "--cost", "0", rc=1)
+    items = t.items()
+    assert [items[k]["status"] for k in "abcd"] == ["passed", "failed", "failed", "failed"]
+    assert items["c"]["reason"] == "gave_up"
+    for one in items.values():
+        assert {"cost", "confinement"} <= set(one["unverified"])
+    assert "over_budget" in items["a"]["notes"]
+    assert items["b"]["spent"] == 1 and "no_changes" in items["b"]["notes"]
+    assert "oracle_edited" in items["d"]["notes"]
+    assert git(t.root, "diff", "--name-only", t.status()["base"], items["a"]["branch"]) == "a.txt"
+
+
+def test_ac4_worktree_mismatch(t):
+    t.plan([item("a")])
+    a = brief(t)
+    work(a)
+    git(a["worktree"], "checkout", "-q", "-b", "elsewhere")
+    t.call("record", "a", rc=1)
+    assert t.items()["a"]["status"] == "error"
+    assert t.items()["a"]["reason"] == "worktree_mismatch"
+
+
+@pytest.mark.parametrize("args", [
+    ["b"], ["zz"], ["a", "--cost", "-1"], ["a", "--cost", "nan"], ["a", "--credits", "40"],
+])
+def test_ac6_refusals(t, args):
+    t.plan([item("a"), item("b")])
+    brief(t)
+    before = t.status()
+    t.call("record", *args, rc=2)
+    assert t.status() == before
+
+=== acceptance/test_049_03.py
+"""Acceptance tests for 049-03: one briefing for the reviewer."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workplan_support import Target, git, item  # noqa: E402
+
+
+@pytest.fixture
+def t(tmp_path):
+    return Target(tmp_path)
+
+
+def test_ac1_not_through(t):
+    t.plan([item("a"), item("zeta", budget=2)], ceiling=2)
+    t.call("run", rc=1)
+    out = t.call("review", rc=1)
+    assert out.stdout == "" and "zeta" in out.stderr
+
+
+def test_ac2_to_ac6_briefing(t):
+    t.plan([item("a", write=["a.txt", "shared.txt"]), item("b", write=["b.txt", "shared.txt"]),
+            item("broken", write=[], claim="pass")])
+    t.call("run", rc=1)
+    status = t.status()
+    refs = git(t.root, "for-each-ref")
+    text = t.call("review", rc=0).stdout
+    for piece in (status["base"], "task a", "task b", "broken", "verification_failed",
+                  "git diff %s...servo/plan/p/a" % status["base"], "shared.txt"):
+        assert piece in text
+    assert "git diff %s...servo/plan/p/broken" % status["base"] not in text
+    low = text.lower()
+    for piece in ("not part of the changes", "together", "merged nothing", "not checked"):
+        assert piece in low
+    assert "changed since it passed" not in low
+    assert git(t.root, "for-each-ref") == refs and t.status() == status
+    git(t.root, "update-ref", "refs/heads/servo/plan/p/a", status["base"])
+    assert "changed since it passed" in t.call("review", rc=0).stdout.lower()
+
+=== acceptance/workplan_support.py
+"""Shared fixtures: a real git target, the real gate.py, a stand-in worker."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "skills" / "work-plan" / "work_plan.py"
+
+# The prompt carries the worker's script: the JSON after "@@".
+FAKE_LOOP = r'''
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+wt = Path(sys.argv[1]); argv = sys.argv[2:]
+prompt = argv[argv.index("--prompt") + 1]
+do = json.JSONDecoder().raw_decode(prompt[prompt.index("@@") + 2:])[0]
+log = Path(os.environ["FAKE_LOG"])
+def note(event):
+    with log.open("a") as f:
+        f.write(json.dumps({"event": event, "id": do["id"], "argv": argv}) + "\n")
+def summary(status):
+    out = {"final_oracle_status": status}
+    if do.get("cost", 0.5) is not None:
+        out["cumulative_cost_usd"] = do.get("cost", 0.5)
+    print(json.dumps(out), flush=True)
+note("start")
+for name in do.get("write", []):
+    (wt / name).write_text(do["id"])
+if "oracle" in do:
+    (wt / "oracle.sh").write_text(do["oracle"])
+if do.get("commit"):
+    subprocess.run(["git", "-C", str(wt), "add", "-A", "-f", "a.txt", "oracle.sh"], check=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-qm", "worker"], check=True)
+if do.get("child"):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path(os.environ["FAKE_LOG"] + ".pid").write_text(str(child.pid))
+def stop(*_):
+    summary("below_threshold"); sys.exit(1)
+signal.signal(signal.SIGINT, stop)
+time.sleep(do.get("sleep", 0))
+note("end")
+summary(do.get("claim", "pass"))
+'''
+
+
+def oracle(needs):
+    return ("#!/bin/sh\nif [ -f %s ]; then echo 'oracle: composite=1.0 threshold=0.5'; exit 0; fi\n"
+            "echo 'oracle: composite=0.0 threshold=0.5'; exit 1\n" % needs)
+
+
+def item(id, budget=1, **do):
+    do["id"] = id
+    do.setdefault("write", [id + ".txt"])
+    return {"id": id, "prompt": "task %s @@%s" % (id, json.dumps(do)),
+            "oracle": "oracles/%s.sh" % id, "budget_usd": budget}
+
+
+def git(target, *args):
+    return subprocess.run(["git", "-C", str(target), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class Target:
+    def __init__(self, tmp_path):
+        self.root = tmp_path / "target"
+        (self.root / "oracles").mkdir(parents=True)
+        (self.root / ".servo").mkdir()
+        (self.root / ".servo" / "install.json").write_text(
+            json.dumps({"installed_tier": 1, "components": []}))
+        (self.root / ".gitignore").write_text(".servo/\n")
+        (self.root / "oracle.sh").write_text(oracle("never"))
+        os.chmod(self.root / "oracle.sh", 0o755)
+        self.log = tmp_path / "worker.log"
+        fake = tmp_path / "fake_loop.py"
+        fake.write_text(FAKE_LOOP)
+        self.env = dict(os.environ, SERVO_PLAN_LOOP_PY=str(fake), FAKE_LOG=str(self.log),
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                        GIT_CONFIG_GLOBAL=os.devnull)
+        self.plan_path = tmp_path / "plan.json"
+        git(self.root, "init", "-q")
+
+    def plan(self, items, ceiling=10, **extra):
+        for it in items:
+            path = self.root / "oracles" / (it["id"] + ".sh")
+            path.write_text(oracle(it["id"] + ".txt"))
+            os.chmod(path, 0o755)
+        data = {"plan_version": 1, "name": "p", "cost_ceiling_usd": ceiling, "items": items}
+        data.update(extra)
+        self.plan_path.write_text(json.dumps(data))
+        git(self.root, "add", ".gitignore", "oracle.sh", "oracles")
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "base", "--allow-empty"],
+                       check=True, env=self.env, capture_output=True)
+
+    def argv(self, cmd, *args):
+        return [sys.executable, str(SCRIPT), cmd, str(self.root), str(self.plan_path), *args]
+
+    def call(self, cmd, *args, rc=None):
+        assert SCRIPT.is_file(), "work_plan.py does not exist"
+        proc = subprocess.run(self.argv(cmd, *args), env=self.env, capture_output=True,
+                              text=True, timeout=60)
+        if rc is not None:
+            assert proc.returncode == rc, (proc.returncode, proc.stdout, proc.stderr)
+        return proc
+
+    def status(self):
+        return json.loads(self.call("status", "--json", rc=0).stdout)
+
+    def items(self):
+        return {i["id"]: i for i in self.status()["items"]}
+
+    def events(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def started(self):
+        return [e["id"] for e in self.events() if e["event"] == "start"]
+
+    def wait_started(self, n):
+        deadline = time.time() + 20
+        while len(self.started()) < n:
+            assert time.time() < deadline, "workers did not start"
+            time.sleep(0.05)
+
+=== docs/specs/049-work-plan/slice-01-run.md
+---
+status: ready
+tests: acceptance/test_049_01.py
+---
+
+# 049-01: Run a work plan
+
+## Acceptance Criteria
+
+1. `run` refuses (exit 2, no worker started, no worktree or state) a plan that is: missing,
+   not a JSON object, `plan_version` other than 1, with an unknown key (`budgt_usd`), with no
+   items, a duplicate id, a `name` or id not matching `[a-z0-9][a-z0-9-]{0,39}`, an empty
+   prompt, a budget or ceiling that is not a finite number above 0 (`0`, `-1`, `true`, `"2"`),
+   a budget above the ceiling (ceiling 2: 2 is accepted, 2.01 is not), both or neither unit,
+   or an `oracle` that is absent, not a file, or resolves outside the target.
+2. `run` also refuses a target that is not a git repository with a commit or has no `.servo/install.json`;
+   one with `unpriced_components` (ADR-0041); and one with an enabled required policy when an
+   item's oracle is not `oracle.sh`; and, before anything has started, a target where a branch
+   `servo/plan/<name>/<id>` already exists. These are checked again on every run.
+3. Each item gets its own worktree and branch `servo/plan/<name>/<id>` from the target's HEAD
+   at the first run, with the item's oracle as that worktree's `oracle.sh` and the target's
+   `.servo/` manifest and sidecars. Items run in plan order, one at a time by default. The worker is started with `--allow-dirty`, because the placed
+   oracle, and on a resume the partial work, make the worktree differ from HEAD.
+4. The oracle is copied into servo's state at the first run. Later edits to the file, in the
+   target or a worktree, do not change what an item is judged by.
+5. An item is `passed` only if servo's own `gate.py` run on the worktree, with the copied
+   oracle, passes. A worker that claims a pass without one is `failed`, reason
+   `verification_failed`. When the gate does not pass, it is `error` if the gate gives no
+   verdict, the worker gives no summary, or the worker reports `env_error` or a blocked
+   result (such as no edit permission); `reason` is then the worker's `terminal_reason`
+   when it has one. A pass with no changes against the base adds `no_changes` to `notes`.
+6. A passed item's changes are all on its branch. The branch's diff from the base never
+   holds `oracle.sh` or `.servo/`, also when the worker committed them itself.
+   The target's checked-out branch, HEAD and files stay as they were.
+7. The worker gets the item's remaining budget as `--cost-ceiling`. An item starts only if
+   spent + budgets of running items + its remaining budget <= ceiling (ceiling 3, spent 1:
+   budget 2 starts, 2.01 does not). One that does not fit stays `pending`, reason `ceiling`;
+   later ones that fit still run. While this run
+   has workers running it waits; `run` never waits for an item a host holds. A worker that reports no usable cost is charged the whole
+   remaining budget and has `cost` in `unverified`.
+8. A Copilot plan passes `--host copilot --credit-ceiling <remaining>` and
+   `--max-iterations`, never `--cost-ceiling`. A budget under 30 credits is refused.
+9. `run --jobs N` runs up to N items at once (default 1; 1 and 8 accepted, 0 and 9 refused)
+   and criterion 7 holds with the running items reserved.
+10. Running again continues: `passed` and `failed` items are not rerun, `pending` and `error`
+    ones are, spend carries over, and an item with no budget left is `failed`,
+    reason `budget_exhausted`. Raising only the ceiling is allowed; any other change to the
+    plan is refused (exit 2). A second `run` on the same plan while one is active is refused.
+11. On SIGINT or SIGTERM `run` stops every worker and its child processes, records their
+    items as `pending`, reason `interrupted`, and exits 1. A worker is asked to stop with
+    SIGINT first, so that it can report its cost. After any `run` returns, no process that a
+    worker started in its process group is alive.
+12. `status` shows each item's state without running anything. `run` exits 0 when every item
+    is `passed`, else 1.
+
+Note: add `acceptance` to `testpaths` in `pyproject.toml`, so these tests run with the rest.
+
+=== docs/specs/049-work-plan/slice-02-host.md
+---
+status: ready
+tests: acceptance/test_049_02.py
+needs: 049-01
+---
+
+# 049-02: The host starts the workers
+
+## Acceptance Criteria
+
+1. `brief <target> <plan> --json` takes the next `pending` item that fits under the ceiling,
+   creates its worktree as 049-01 does, marks it `running`, reserves its budget, and prints
+   `{"briefing": {"id", "worktree", "branch", "budget", "prompt"}}`. The prompt names the
+   worktree, the item's task and how to hand back the result. No worker is started and servo
+   leaves no process behind. It first refuses what 049-01 criteria 1-2 refuse. With nothing to hand out it prints `{"briefing": null}`, exit 0.
+2. Each call hands out another item, so a host can run several. `--item <id>` prints a
+   running item's briefing again without reserving twice. `run` leaves host-held items alone
+   and counts their budgets as reserved.
+3. `record <target> <plan> <id> [--cost USD | --credits N] [--gave-up]` judges the item with
+   the copied oracle as 049-01 criteria 4-6 do: `passed` or `failed`, or `error` if the gate
+   gives no verdict; it exits 0 for `passed`, else 1. `--gave-up` is `failed`, reason `gave_up`, whatever the oracle says.
+4. A worktree that is gone, on another branch, or no longer descended from the base is
+   `error`, reason `worktree_mismatch`.
+5. Every host-recorded item lists `cost` and `confinement` in `unverified`. Without a cost
+   flag the full budget is charged. A cost above the budget is recorded as given and adds
+   `over_budget` to `notes`. No changed files adds `no_changes`. A worker's edit to
+   `oracle.sh` adds `oracle_edited` (the copy still judges).
+6. `record` refuses (exit 2, nothing changed) an item that is not `running` by a host, an
+   unknown id, a negative or non-finite cost, and the wrong unit for the plan.
+
+=== docs/specs/049-work-plan/slice-03-review.md
+---
+status: ready
+tests: acceptance/test_049_03.py
+needs: 049-02
+---
+
+# 049-03: One briefing for the reviewer
+
+## Acceptance Criteria
+
+1. While any item is `pending` or `running`, `review` exits 1, names those items on stderr
+   and prints no briefing.
+2. Once all are `passed`, `failed` or `error`, `review` prints one Markdown briefing with the
+   base commit, spend and ceiling, and for every item its id, task, status, reason, branch
+   and `unverified` and `notes`.
+3. For each passed item it lists the changed files and the command
+   `git diff <base>...<branch>`. Failed and error items are marked as not part of the changes.
+4. Files changed by more than one passed item are listed with the items' ids.
+5. A passed item whose branch is gone or has moved since it passed is marked
+   `changed since it passed`.
+6. The briefing asks for a review of the changes together (conflicts, duplication,
+   inconsistency), says that servo merged nothing, and that changes to files an oracle
+   relies on (tests, fixtures) were not checked. `review` changes nothing.
+
+=== docs/specs/049-work-plan/spec.md
+---
+status: ready
+---
+
+# 049: A work plan of planned items
+
+## Why
+The heartbeat works on what it finds. The owner also wants to hand servo a list of
+planned work, each item with its own oracle and budget, under one cost ceiling,
+resumable, run by servo or by the agent host, and reviewed as a whole at the end.
+
+## Shared contract
+Command: `python3 skills/work-plan/work_plan.py <cmd> <target> <plan.json> [...]`, with a
+`SKILL.md` beside it and the generated host packages rebuilt (ADR-0028).
+`SERVO_PLAN_LOOP_PY` replaces `loop.py` (as `SERVO_HEARTBEAT_LOOP_PY` does).
+
+Plan file:
+
+```json
+{"plan_version": 1, "name": "cleanup", "cost_ceiling_usd": 10,
+ "items": [{"id": "fix-parser", "prompt": "...", "oracle": "oracles/parser.sh", "budget_usd": 2}]}
+```
+
+A Copilot plan has `credit_ceiling` and `budget_credits` instead (ADR-0048).
+State lives in `<target>/.servo/workplans/<name>/`. It is not `.servo/plans/`, which
+holds execution plans (ADR-0016). The heartbeat inbox is not touched.
+
+`status --json` prints `{"name", "base", "ceiling", "spent", "items": [...]}`; each item
+has `id`, `status` (`pending|running|passed|failed|error`), `reason` (string or null),
+`spent`, `unverified` (list), `notes` (list), `branch`, `worktree` (null before start).
+`spent` is in the plan's unit.
+
+Exit codes: 0 done as asked, 1 not everything passed or is through, 2 refused (nothing changed).
+
+## Slices
+1. `slice-01-run.md`: servo runs the plan, one or a few at a time, and resumes.
+2. `slice-02-host.md`: the host starts the workers; servo briefs and verifies.
+3. `slice-03-review.md`: one briefing for the reviewer of all changes.
+
+## Out, and where this ends
+- Merging, pushing, opening PRs: never.
+- Items that depend on each other: every item starts from the same base commit.
+  Two items that conflict are reported to the reviewer (049-03), not resolved.
+- Uncommitted files in the target (other than the named oracles and `.servo/`): not in the worktrees.
+- Edit permission for the real worker: as for heartbeat dispatch, uncommitted host settings
+  are not copied into a worktree. The item ends `error` with the loop's reason.
+- Host-started workers have no brake inside them, in either unit: the ceiling only decides
+  what is handed out, from costs that are reported or assumed. Servo starts no model there,
+  so this is read as outside ADR-0048, which governs servo's own loop.
+- Oracles that spend money without being listed in `unpriced_components`: not detected
+  under either unit, as in the loop and heartbeat today.
+- Retrying a `failed` item: it stays failed; put it in a new plan.
+- A killed servo (`SIGKILL`, power loss) cannot stop its workers. The next `run` counts the
+  item's spend as its full remaining budget.
+- A worker process that detaches itself into its own session is not tracked.
+- A worker that weakens files its oracle calls (tests, fixtures): not detected. The reviewer
+  is told so. A worker that writes outside its worktree: not detected (`confinement`).
+- Plan file shapes not listed in 049-01 criterion 1 (very large plans, odd Unicode in
+  prompts): passed through as they are.
+- Scheduling, quarantine and heartbeat findings: unchanged.
+
