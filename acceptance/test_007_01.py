@@ -77,7 +77,9 @@ def test_the_status_of_a_claim_without_gh(ready, name):
     ready.run()
     row = json.loads(ready.run("status", "--json"))["slices"][0]
     data = json.loads(ready.run("status", "--json", HOPPER_GH=name))
-    assert data["slices"] == [row] and row["state"] == "waiting for the owner" and len(data["missing"]) == 1
+    now, = data["slices"]
+    changed = {key for key in row if now[key] != row[key]}  # without gh nobody knows the other checks: slice 06
+    assert row["state"] == "waiting for the owner" and changed <= {"reason", "next"} and len(data["missing"]) == 1
     assert "001-01: waiting for the owner" in ready.run("status", HOPPER_GH=name)
 
 
