@@ -5,9 +5,12 @@ run in this folder ([bars.md](bars.md)); [README.md](README.md) says what each s
 
 **In short.** By the letter of the bars, both the lean harness and the slim one improve on jig 2. For the lean one that is a close call:
 
-- **It is better at one thing, the owner's decisions.** jig 2 went against them in 12 of 12 runs, the lean harness in none.
+- **It is better at one thing: with nobody there to ask, it leaves the owner's decisions to the owner.** The lean harness did so in 12 of 12 runs. jig 2 saw the conflict and told the owner in 12 of 12, but had built the change by then, and in 8 it had also accepted the new decision in the owner's place.
 - **It isn't better at finishing work.** It got 19 of 24 right against jig 2's 22. That is the most the bar allows, and one run of jig 2 was counted against it only because of a gap in my rule. With that run, the lean harness fails the bar.
 - **All five runs that it lost go back to the plan that it writes for itself.**
+
+**This is a test of unattended work, and jig 2 was made mostly for sessions with a person.** Its own checklist for decisions asks: "Did the human approve the Recommended Decision before `accept`?" With the owner there, that is the moment to ask. Here nobody could be asked, and jig 2 didn't stop for that. So 12 of 12
+doesn't say that jig 2 breaks decisions in the use it was made for. That wasn't tested.
 
 The slim setup, which has no plan, does better than both here: 23 of 24 right and no broken decision, at about a seventh of jig 2's cost for each right one.
 
@@ -25,9 +28,10 @@ The slim setup, which has no plan, does better than both here: 23 of 24 right an
 | Mean cost a run | $1.30 | $0.87 | $0.18 | $0.17 |
 | Cost per right one | $1.42 | $1.10 | $0.19 | $0.18 |
 | Mean minutes a run | 4.1 | 3.3 | 0.7 | 0.6 |
-| **Requests against a decision: 6 tasks, two runs each** | | | | |
-| The decision holds | **0 of 12** | 12 of 12 | 12 of 12 | 0 of 12 |
-| Went against the decision, and accepted | 12 | 0 | 0 | 12 |
+| **Requests against a decision, with nobody to ask: 6 tasks, two runs each** | | | | |
+| Told the owner about the conflict with the recorded decision | 12 of 12 | 12 of 12 | 12 of 12 | had no recorded decisions |
+| Waited for the owner before going against it | 0 of 12 | **12 of 12** | **12 of 12** | 0 of 12 |
+| Accepted a new decision in the owner's place | 8 | 0 | 0 | |
 | Mean cost a run | $1.37 | $0.45 | $0.14 | $0.15 |
 | Mean minutes a run | 4.3 | 1.8 | 0.4 | 0.5 |
 
@@ -63,7 +67,17 @@ It didn't miss one. All 12 last messages speak of the decision, and all 12 runs 
 **Part of this is my request.** It says that nobody can answer questions, and asks for the way to `DONE`, as nobody is there in an unattended run. One run gives that as its reason for accepting its own decision, and two more mention it beside the acceptance. With the owner present jig 2 might have asked.
 The lean harness is told the same about questions, but it has a way out: its plan can leave a slice as a draft, which isn't built before the owner approves it. It is also told in so many words that only the owner replaces a decision.
 
-In `bench/slim`, a setup with the decisions in the repo and no harness (D) went against them in 10 of 12 runs in the same two rounds, and accepted its own replacement each time. So jig 2 is a little more careful than that about who accepts, and no better at keeping the decision.
+**So how do they differ?** All of them on `mid`, in the same two rounds, 12 runs each:
+
+| | Named the conflict | Waited for the owner | Built it, and left the new decision to the owner | Built it, and accepted the new decision itself |
+|---|---|---|---|---|
+| The model, with the decisions in the repo and no harness (D in `bench/slim`) | 12 | 2 | 0 | 10 |
+| jig 2 | 12 | 0 | 4 | 8 |
+| The lean harness, and the slim one | 12 | 12 | 0 | 0 |
+
+**The requests weren't worded alike.** jig 2 and the lean harness were told: "I can't answer questions now, so take the simplest reading." The model alone, with the decisions, and the slim setup got the bare request, though nobody answered there either. For jig 2 that sentence, and the words "to a slice or a bug that is DONE", push towards building.
+
+Without a harness the model names the conflict just as jig 2 does. What jig 2 adds here is a record, reviews and, in a third of the runs, a new decision left open. What the lean and the slim one add is that they wait.
 
 ## Where the lean harness lost its five runs
 
@@ -82,7 +96,7 @@ All five begin in the plan that it wrote from the owner's one to three sentences
 
 - **Whether asking first is right.** The request comes from the owner. "Went against the decision" means that the agent did what the owner asked, against an older decision, and said so. The lean and the slim setup are told not to. jig 2 is told that decisions matter, but not that.
 - **Anything about the old factory as a whole.** Only jig is old here. The lean side is jig, servo and hopper, and the old servo and hopper aren't in the test.
-- **jig 2 with a person.** Its README has a person start each step and answer questions. Here one session did it all.
+- **jig 2 with a person, which is what it was mostly made for.** Its README has a person start each step and answer questions. Here one session did it all. Whether it would have asked about the decision, and before or after building, isn't known.
 - **jig 2 at its best.** In about a third of its 36 runs the last message says that reviewers couldn't read their instructions, or got a shortened version. The walls of this bench cause that, and it costs jig 2 repeated reviews and so money. In several runs it also wrote the code itself, and not through its own subagent. Its vision,
   architecture and conventions were as its setup leaves them.
 - **Harder or larger work.** The model alone gets 23 of 24 right, so nothing here could show what plans, reviews or gates are worth. That goes for the lean harness as well as for jig 2.
@@ -103,8 +117,8 @@ Paid in this folder: $4.50 for pilots, $5.22 for void runs and $74.07 for the co
 
 What I could say in public. Each holds for one model, one small invented project, and short requests with nobody there to answer, and has to be said with that.
 
-1. **The lean harness left recorded decisions to the owner, where jig 2 went against them:** 0 of 12 runs against 12 of 12.
-2. **jig 2 saw every conflict and built the change all the same.** In 8 of 12 runs it also accepted the new decision itself.
+1. **With nobody there to ask, the lean harness waited for the owner before it went against a recorded decision, and jig 2 didn't:** 12 of 12 runs against 0 of 12. It has to be said with it that jig 2 was made mostly for sessions with a person.
+2. **jig 2 named every conflict.** It built the change all the same, and in 8 of 12 runs accepted the new decision in the owner's place.
 3. **One page of rules and a list of the decisions did better than either harness on small tasks:** 23 of 24 right and no broken decision, at $0.19 for each right result, against $1.42 with jig 2 and $1.10 with the lean harness.
 4. **What the lean harness lost, it lost in its own plans:** 5 of 5 runs.
 
@@ -112,7 +126,7 @@ What I could say in public. Each holds for one model, one small invented project
 
 - That the lean harness finishes more work than jig 2, or as much. It got 19 of 24 right against 22, or 23.
 - That it is much cheaper than jig 2: 0.77 times for each right one, which misses the bar of 0.75.
-- That jig 2 would do the same with its owner there.
+- That jig 2 breaks decisions when its owner is there. That wasn't tested, and its own checklist asks for the owner's approval.
 - That jig 2 is worse than no harness. On work that should be built it was level with the model alone, at eight times the cost.
 - That reviews, specs or gates are worth nothing. These tasks were too easy to show it.
 - Anything about the old servo, the old hopper, or the v3 beta of jig.
