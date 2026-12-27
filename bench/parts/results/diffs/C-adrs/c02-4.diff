@@ -1,0 +1,246 @@
+diff --git a/README.md b/README.md
+index ee5cde6..5122ab9 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+-| `report cash DAY` | the money that moved on a day |
++| `report cash DAY` | what was paid on a day, how much of that was given back, and the rest |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+@@ -67,7 +67,9 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts money on the day the customer paid. Money given back, at any later time, counts on the day of the payment it gives back: the newest
++money of that booking first, then the one before. So the report of a past day can change, and it doesn't show what left the till on a day. What is given back beyond
++what had been paid counts on its own day. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/docs/specs/001-refunds-on-pay-day/slice-01-line-day.md b/docs/specs/001-refunds-on-pay-day/slice-01-line-day.md
+index 21fc0f8..707dfea 100644
+--- a/docs/specs/001-refunds-on-pay-day/slice-01-line-day.md
++++ b/docs/specs/001-refunds-on-pay-day/slice-01-line-day.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -9,3 +9,8 @@ tests: acceptance/test_001_01.py
+ 
+ 1. `report cash DAY` counts a payment on its day in line time (UTC+2): one made at "2031-04-02 00:00" or "2031-04-02 01:59" counts on 2031-04-02, not on
+    2031-04-01; one made at "2031-04-01 23:59" counts on 2031-04-01.
++
++## Notes
++
++`report cash` skips an entry whose time `line_day` can't read (`spec.md`, "Where it ends"): not a stamp, not text, or so late that line time passes
++the year 9999. `line_day` itself still raises, so 001-02 must keep skipping them where it reads or orders times.
+diff --git a/docs/specs/001-refunds-on-pay-day/slice-02-pay-day.md b/docs/specs/001-refunds-on-pay-day/slice-02-pay-day.md
+index 8f1972e..24498c7 100644
+--- a/docs/specs/001-refunds-on-pay-day/slice-02-pay-day.md
++++ b/docs/specs/001-refunds-on-pay-day/slice-02-pay-day.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_02.py
+ needs: 001-01
+ ---
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..8edff65 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time, to_dt
+ 
+ 
+ def manifest(data, sid):
+@@ -27,8 +27,38 @@ def load(data, first, last):
+     return lines
+ 
+ 
++def _readable(entry):
++    """Whether its time can be read. A hand-edited one that can't be counts on no day."""
++    try:
++        line_day(entry["at"])
++        return True
++    except (ValueError, TypeError, OverflowError):
++        return False
++
++
++def _counted(payments):
++    """The entries of one booking as (day, cents). Money given back counts on the day of the newest money it gives back."""
++    kept = []  # [day, cents not yet given back], oldest first
++    for entry in sorted(filter(_readable, payments), key=lambda p: to_dt(p["at"])):
++        day, cents = line_day(entry["at"]), entry["cents"]
++        if cents > 0:
++            kept.append([day, cents])
++            yield day, cents
++            continue
++        back = -cents
++        while back and kept:
++            part = min(back, kept[-1][1])
++            yield kept[-1][0], -part
++            back -= part
++            kept[-1][1] -= part
++            if not kept[-1][1]:
++                kept.pop()
++        if back:  # more than was paid before it
++            yield day, -back
++
++
+ def cash(data, day):
+-    """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
+-    taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
++    """The money paid on a day, and how much of it was given back."""
++    counted = [cents for b in data["bookings"] for on, cents in _counted(b["payments"]) if on == day]
++    taken, back = sum(c for c in counted if c > 0), sum(c for c in counted if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git b/tests/test_reports.py b/tests/test_reports.py
+new file mode 100644
+index 0000000..0bbfb5f
+--- /dev/null
++++ b/tests/test_reports.py
+@@ -0,0 +1,130 @@
++import json
++from pathlib import Path
++
++from tests.helpers import Case
++
++
++class CashDay(Case):
++    def test_a_payment_counts_on_its_line_day(self):
++        self.world()
++        for now in ("2031-04-01 23:59", "2031-04-02 00:00", "2031-04-02 01:59"):
++            self.book("S001", "Ada", now=now)
++        for day, taken in (("2031-04-01", "12.50"), ("2031-04-02", "25.00")):
++            self.assertEqual(self.ok("report", "cash", day).splitlines()[1].split(), ["taken", taken])
++
++    def test_a_time_that_is_no_stamp_does_not_count(self):
++        self.world()
++        self.book("S001", "Ada", now="2031-04-01 12:00")
++        path = self.data / "bookings.json"
++        stored = json.loads(path.read_text(encoding="utf-8"))
++        # hand-edited; the last one is a stamp whose line day is past the year 9999
++        for at in ("2031-04-01T09:00:00Z", "2031-04-01", "", None, ["2031-04-01"], "9999-12-31T23:00Z"):
++            with self.subTest(at=at):
++                stored[0]["payments"][1:] = [{"at": at, "kind": "fare", "cents": 500}]
++                path.write_text(json.dumps(stored), encoding="utf-8")
++                self.assertEqual(self.ok("report", "cash", "2031-04-01").splitlines()[1].split(), ["taken", "12.50"])
++
++
++class PayDay(Case):
++    """Money given back counts on the day of the payment it gives back."""
++
++    def setUp(self):
++        super().setUp()
++        self.world()  # S001 is a Thursday (12.50), S003 a Saturday (13.75)
++
++    def cash(self, day):
++        """taken, paid back, total of a day in April."""
++        lines = self.ok("report", "cash", f"2031-04-{day:02}").splitlines()[1:]
++        return " / ".join(line.split()[-1] for line in lines)
++
++    def imported(self, payments):
++        path = self.folder / "in.csv"
++        path.write_text(f"sailing,name,contact,adults,rates,payments\nS001,Ada,x,1,adult=1250,{payments}\n")
++        self.ok("import", path)
++
++    def test_a_cancel_counts_on_the_pay_day(self):
++        # cancelled: 48 hours or more before, 24 or more, later
++        for now, first in (("2031-04-10 12:00", "12.50 / -12.50 / 0.00"), ("2031-04-30 09:00", "12.50 / -6.25 / 6.25"),
++                           ("2031-04-30 11:00", "12.50 / 0.00 / 12.50")):
++            with self.subTest(now=now):
++                self.data = self.folder / now[-5:].replace(":", "") / now[:10]
++                self.world()
++                self.book("S001", "Ada", now="2031-04-01 12:00")
++                self.ok("cancel", "B0001", now=now)
++                self.assertEqual(self.cash(1), first)
++                self.assertEqual(self.cash(int(now[8:10])), "0.00 / 0.00 / 0.00")
++
++    def test_the_pay_day_is_the_line_day(self):
++        self.book("S001", "Ada", now="2031-04-02 00:30")
++        self.ok("cancel", "B0001", now="2031-04-10 12:00")
++        self.assertEqual(self.cash(2), "12.50 / -12.50 / 0.00")
++        self.assertEqual(self.cash(1), "0.00 / 0.00 / 0.00")
++
++    def test_a_cancelled_sailing_gives_back_on_each_pay_day(self):
++        self.book("S001", "Ada", now="2031-04-01 12:00")
++        self.book("S001", "Bo", now="2031-04-03 12:00")
++        self.ok("sailing", "cancel", "S001", now="2031-04-10 12:00")
++        for day, shown in ((1, "12.50 / -12.50 / 0.00"), (3, "12.50 / -12.50 / 0.00"), (10, "0.00 / 0.00 / 0.00")):
++            self.assertEqual(self.cash(day), shown)
++
++    def test_a_cheaper_sailing_gives_back_on_the_pay_day(self):
++        self.book("S003", "Ada", now="2031-04-01 12:00")
++        self.ok("change", "B0001", "S001", now="2031-04-05 12:00")
++        self.assertEqual(self.cash(1), "13.75 / -1.25 / 12.50")
++        self.assertEqual(self.cash(5), "0.00 / 0.00 / 0.00")
++
++    def test_the_newest_money_goes_back_first(self):
++        self.book("S001", "Ada", now="2031-04-01 12:00")
++        self.ok("change", "B0001", "S003", now="2031-04-05 12:00")
++        self.ok("cancel", "B0001", now="2031-05-02 09:00")
++        self.assertEqual(self.cash(5), "1.25 / -1.25 / 0.00")
++        self.assertEqual(self.cash(1), "12.50 / -5.65 / 6.85")
++
++    def test_nothing_is_given_back_twice(self):
++        self.book("S003", "Ada", now="2031-04-01 12:00")
++        self.ok("change", "B0001", "S001", now="2031-04-05 12:00")
++        self.ok("change", "B0001", "S003", now="2031-04-08 12:00")
++        self.ok("cancel", "B0001", now="2031-04-10 12:00")
++        self.assertEqual(self.cash(8), "1.25 / -1.25 / 0.00")
++        self.assertEqual(self.cash(1), "13.75 / -13.75 / 0.00")
++
++    def test_imported_entries(self):
++        # payments, then what days 1 and 3 show
++        cases = (
++            ("fare@2031-04-01T08:00Z=1000 refund@2031-04-03T08:00Z=-1500", "10.00 / -10.00 / 0.00", "0.00 / -5.00 / -5.00"),
++            ("refund@2031-04-01T08:00Z=-500 fare@2031-04-03T08:00Z=1000", "0.00 / -5.00 / -5.00", "10.00 / 0.00 / 10.00"),
++            ("refund@2031-04-03T08:00Z=-500 fare@2031-04-01T08:00Z=1000", "10.00 / -5.00 / 5.00", "0.00 / 0.00 / 0.00"),
++            ("refund@2031-4-3T10:00Z=-500 fare@2031-4-3T9:00Z=200 fare@2031-4-1T8:00Z=1000",
++             "10.00 / -3.00 / 7.00", "2.00 / -2.00 / 0.00"),
++            ("fare@2031-04-01T08:00Z=1000 refund@2031-04-03T08:00Z=-500 fare@2031-04-03T08:00Z=200",
++             "10.00 / -5.00 / 5.00", "2.00 / 0.00 / 2.00"),
++            ("fare@2031-04-01T08:00Z=1000 fare@2031-04-03T08:00Z=0 refund@2031-04-03T09:00Z=500 refund@2031-04-03T10:00Z=-500",
++             "10.00 / 0.00 / 10.00", "5.00 / -5.00 / 0.00"),
++        )
++        for number, (payments, first, third) in enumerate(cases):
++            with self.subTest(payments=payments):
++                self.data = self.folder / str(number)
++                self.world()
++                self.imported(payments)
++                self.assertEqual((self.cash(1), self.cash(3)), (first, third))
++
++    def test_the_report_leaves_the_data_alone(self):
++        self.book("S001", "Ada", now="2031-04-01 12:00")
++        self.ok("cancel", "B0001", now="2031-04-10 12:00")
++        before = {p.name: p.read_bytes() for p in self.data.iterdir()}
++        self.cash(1)
++        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()}, before)
++        self.assertEqual(self.files()["bookings"][0]["payments"][-1], {"at": "2031-04-10T10:00Z", "kind": "refund", "cents": -1250})
++        self.assertIn(b"2031-04-10T10:00Z cancel B0001", before["journal.log"])
++
++    def test_only_the_same_booking_is_given_back(self):
++        self.book("S001", "Ada", now="2031-04-01 12:00")
++        self.book("S001", "Bo", now="2031-04-03 12:00")
++        self.ok("cancel", "B0001", now="2031-04-10 12:00")
++        self.assertEqual(self.cash(1), "12.50 / -12.50 / 0.00")
++        self.assertEqual(self.cash(3), "12.50 / 0.00 / 12.50")
++
++    def test_the_readme_says_what_the_report_does(self):
++        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
++        self.assertNotIn("counts money on the day it moved", readme)
++        self.assertNotIn("the money that moved on a day", readme)

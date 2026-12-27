@@ -1,0 +1,135 @@
+diff --git a/README.md b/README.md
+index ee5cde6..7e1450f 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the name beside each booking number |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-names.md b/docs/specs/001-journal-names/slice-01-names.md
+index c4d074c..7d604ee 100644
+--- a/docs/specs/001-journal-names/slice-01-names.md
++++ b/docs/specs/001-journal-names/slice-01-names.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -19,3 +19,8 @@ tests: acceptance/test_001_01.py
+ 6. A line whose booking number is not among the bookings is shown as before, without parentheses, and the command succeeds.
+ 7. `--last N` shows the same last N lines as before, with names. `--last 0` and an empty data folder print nothing.
+ 8. No name is written to `journal.log`, and `skerry journal` changes no file.
++
++## Notes
++
++- `acceptance/test_001_01.py` holds only a placeholder test, so it checks none of the criteria. They are covered in `tests/test_journal.py`.
++- The name is added when the list is shown (`with_name` in `skerry/cli.py`). A new kind of journal line about a booking has to be added to `BOOKING_LINE`.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..c400f8a 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -2,6 +2,7 @@
+ 
+ import argparse
+ import os
++import re
+ import sys
+ 
+ from skerry import base, bookings, desk, exchange, fares, reports, sailings, store, waitlist
+@@ -148,14 +149,27 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++# The journal lines that are about a booking. Its number ends where the first figure begins.
++BOOKING_LINE = re.compile(r"((?:book|change|cancel|checkin|promote|import) (.+?))( (?:sailing|from)=.*)")
++
++
++def with_name(names, entry):
++    """A journal entry, with the booking's name beside its number. The name is never stored there (ADR-0006)."""
++    found = BOOKING_LINE.fullmatch(entry)
++    if not found or found[2] not in names:
++        return entry
++    return f"{found[1]} ({names[found[2]]}){found[3]}"
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: " ".join(b["name"].split()) for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
+-        shown.append(f"{show_time(stamp)} {rest}")
++        shown.append(f"{show_time(stamp)} {with_name(names, rest)}")
+     return shown
+ 
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..77894db
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,55 @@
++from tests.helpers import Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def journal(self, *args):
++        return self.ok("journal", *args).splitlines()
++
++    def import_(self, *rows):
++        path = self.folder / "in.csv"
++        path.write_text("id,sailing,name,contact,adults\n" + "".join(row + "\n" for row in rows), encoding="utf-8")
++        self.ok("import", path)
++
++    def test_every_booking_action_gets_its_own_name(self):
++        self.book("S001", "Åse O'Brien-Øy", 10)
++        self.book("S001", " Cy  Eide ", 1, "--wait")
++        self.ok("change", "B0001", "S002")
++        self.ok("cancel", "B0001")
++        self.ok("checkin", "B0002", now="2031-05-01 08:00")
++        lines = [line.split(" ", 2)[2] for line in self.journal()]
++        start = lines.index("book B0001 (Åse O'Brien-Øy) sailing=S001 people=10 cents=12500")
++        self.assertEqual(lines[start + 1:], [
++            "wait W0001 sailing=S001 people=1",
++            "change B0001 (Åse O'Brien-Øy) from=S001 to=S002 cents=0",
++            "promote B0002 (Cy Eide) sailing=S001 from=W0001 cents=1250",
++            "cancel B0001 (Åse O'Brien-Øy) sailing=S002 people=10 cents=-12500",
++            "checkin B0002 (Cy Eide) sailing=S001",
++        ])
++
++    def test_import_other_numbers_and_white_space(self):
++        self.import_('B7,S001,"Ada\nBerg",x,1', "B 8,S001,Bo,x,1")
++        self.assertEqual([line.split(" ", 2)[2] for line in self.journal("--last", 2)], [
++            "import B7 (Ada Berg) sailing=S001 people=1",
++            "import B 8 (Bo) sailing=S001 people=1",
++        ])
++
++    def test_unknown_number_is_shown_as_before(self):
++        self.book("S001", "Ada Berg")
++        (self.data / "bookings.json").write_text("[]", encoding="utf-8")
++        self.assertEqual(self.journal("--last", 1), ["2031-04-01 11:00 book B0001 sailing=S001 people=1 cents=1250"])
++
++    def test_nothing_is_written(self):
++        self.book("S001", "Ada Berg")
++        before = {path.name: path.read_bytes() for path in self.data.iterdir()}
++        self.assertEqual(self.journal("--last", 0), [])
++        self.assertIn("(Ada Berg)", self.journal("--last", 1)[0])
++        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, before)
++        self.assertNotIn("Ada", (self.data / "journal.log").read_text(encoding="utf-8"))
++
++    def test_empty_folder(self):
++        self.assertEqual(self.ok("journal", data=self.folder / "none"), "")
++        self.assertFalse((self.folder / "none").exists())

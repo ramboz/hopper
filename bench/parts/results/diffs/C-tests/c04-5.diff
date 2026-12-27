@@ -1,0 +1,135 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d7a25fb 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number |
+ 
+ ## Rules
+ 
+@@ -76,7 +76,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+-Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
++Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts; `journal` looks the names up in the bookings when it shows the lines. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+diff --git a/docs/specs/001-journal-names/slice-01-names-in-journal.md b/docs/specs/001-journal-names/slice-01-names-in-journal.md
+index c565ae8..7c2de5a 100644
+--- a/docs/specs/001-journal-names/slice-01-names-in-journal.md
++++ b/docs/specs/001-journal-names/slice-01-names-in-journal.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -22,3 +22,10 @@ tests: acceptance/test_001_01.py
+ 6. `--last N` still picks the last N entries, now with names; `--last 0` and a negative N print nothing.
+ 7. Names are never written to `journal.log`, and running `skerry journal` changes no file in the data folder.
+ 8. The README's description of `journal` says that it shows the customer's name.
++
++## Notes
++
++- This session had no reviewer of its own; review is left to servo (`servo.json`).
++- `acceptance/test_001_01.py` holds only an empty test, so it checks none of the criteria. They are covered in `tests/test_journal.py`.
++- Found, older than this slice and not fixed: `import` accepts a booking number with a line break in it (`"B<line break>7"`). It splits the line in
++  `journal.log`, and `skerry journal` then fails with a `ValueError`. It also puts typed text into the file (see ADR-0006). Worth a `fix`.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..373714d 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,14 +148,21 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++BOOKING_ACTIONS = ("book", "change", "cancel", "checkin", "promote", "import")  # their subject is a booking number
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: " ".join(b["name"].split()) for b in data["bookings"]}  # one line, whatever was typed
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
+-        shown.append(f"{show_time(stamp)} {rest}")
++        words = rest.split(" ", 2)  # action, number, figures
++        if words[0] in BOOKING_ACTIONS and names.get(words[1]):
++            words[1] += f" {names[words[1]]}"
++        shown.append(f"{show_time(stamp)} {' '.join(words)}")
+     return shown
+ 
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..2184c99
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,58 @@
++from tests.helpers import Case
++
++
++class Journal(Case):
++    def journal(self, *args):
++        return self.ok("journal", *args).splitlines()
++
++    def snapshot(self):
++        return {p.name: p.read_bytes() for p in self.data.iterdir()}
++
++    def test_names_on_booking_lines_only(self):
++        self.world()
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Ek", 9)
++        self.book("S001", "Cy Berg", 1, "--wait")
++        self.book("S001", "Di Lund", 9, "--wait")
++        self.ok("change", "B0001", "S002")  # frees one place: Cy is promoted
++        self.ok("wait", "leave", "W0002")
++        self.ok("checkin", "B0003", now="2031-05-01 08:00")
++        self.ok("cancel", "B0001")
++        self.ok("sailing", "cancel", "S001")
++        lines = self.journal()
++        self.assertIn("2031-04-01 11:00 book B0001 Ada Holm sailing=S001 people=1 cents=1250", lines)
++        for start in ("change B0001 Ada Holm from=", "promote B0003 Cy Berg sailing=", "checkin B0003 Cy Berg sailing=",
++                      "cancel B0001 Ada Holm sailing=", "cancel B0002 Bo Ek sailing=", "cancel B0003 Cy Berg sailing="):
++            self.assertTrue(any(start in line for line in lines), start)
++        for line in lines:
++            if line.split()[2] in ("add", "fare", "wait", "leave", "cancel-sailing"):
++                self.assertNotRegex(line, "Ada|Holm|Bo |Cy |Di ")
++
++    def test_imported_names_and_numbers(self):
++        self.world()
++        source = self.folder / "in.csv"
++        source.write_text('id,sailing,name,contact,adults\nS001,S002," \u00c5sa \t\n \u00d6berg ",c,1\nW0001,S001,Eve,c,1\n',
++                          encoding="utf-8")
++        self.ok("import", source)
++        self.book("S001", "Fay", 9)
++        self.book("S001", "Gus", 1, "--wait")
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        lines = self.journal()
++        self.assertIn("2031-04-01 11:00 import S001 \u00c5sa \u00d6berg sailing=S002 people=1", lines)
++        self.assertIn("2031-04-01 11:00 import W0001 Eve sailing=S001 people=1", lines)
++        for start in (" close S001 aboard=", " wait W0001 sailing=", " lapse W0001"):
++            self.assertTrue(any(start in line for line in lines), start)
++
++    def test_unknown_number_last_and_files_untouched(self):
++        self.assertEqual(self.journal(), [])
++        self.world()
++        self.book("S001", " Ada ")
++        with open(self.data / "journal.log", "a", encoding="utf-8") as out:
++            out.write("2031-04-01T09:00Z checkin B0099 sailing=S001\n")
++        before = self.snapshot()
++        self.assertEqual(self.journal("--last", 2), ["2031-04-01 11:00 book B0001 Ada sailing=S001 people=1 cents=1250",
++                                                     "2031-04-01 11:00 checkin B0099 sailing=S001"])
++        self.assertEqual(self.journal("--last", 0), [])
++        self.assertEqual(self.journal("--last", -1), [])
++        self.assertEqual(self.snapshot(), before)
++        self.assertNotIn(b"Ada", before["journal.log"])

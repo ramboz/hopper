@@ -1,0 +1,180 @@
+diff --git a/README.md b/README.md
+index ee5cde6..7051368 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+-| `report cash DAY` | the money that moved on a day |
++| `report cash DAY` | what was paid on a day, and what has since been paid back of it |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+@@ -67,7 +67,8 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts money on the day the customer paid: what is paid back counts on the day of the payment it gives back,
++the newest payment first, then the one before. What has no earlier payment left to give back counts on the day of the refund. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/docs/specs/001-refunds-on-payment-day/slice-01-cash-report.md b/docs/specs/001-refunds-on-payment-day/slice-01-cash-report.md
+index 576b96e..25b6385 100644
+--- a/docs/specs/001-refunds-on-payment-day/slice-01-cash-report.md
++++ b/docs/specs/001-refunds-on-payment-day/slice-01-cash-report.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..aa198f1 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -27,8 +27,29 @@ def load(data, first, last):
+     return lines
+ 
+ 
++def given_back(booking):
++    """The booking's money, each amount with the day it counts on. What is paid back counts on the day of the payment
++    it gives back, the newest in the list first. With no payment left, it counts on its own day."""
++    left = []  # [day, cents not yet given back] of each payment so far
++    for p in booking["payments"]:
++        day, cents = line_day(p["at"]), p["cents"]
++        if cents > 0:
++            left.append([day, cents])
++            yield day, cents
++            continue
++        while cents and left:
++            part = min(-cents, left[-1][1])
++            yield left[-1][0], -part
++            cents += part
++            left[-1][1] -= part
++            if not left[-1][1]:
++                left.pop()
++        if cents:
++            yield day, cents
++
++
+ def cash(data, day):
+-    """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    """What was paid on a day, and what has since been paid back of it."""
++    moved = [cents for b in data["bookings"] for of, cents in given_back(b) if of == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git b/tests/test_cash.py b/tests/test_cash.py
+new file mode 100644
+index 0000000..ca13d95
+--- /dev/null
++++ b/tests/test_cash.py
+@@ -0,0 +1,95 @@
++import json
++
++from tests.helpers import Case
++
++
++class CashReport(Case):
++    """world(): S001 costs 12.50 an adult, S004 (5 May 10:00) costs 20.00."""
++
++    def assert_day(self, day, taken, back, total):
++        lines = self.ok("report", "cash", day).splitlines()
++        self.assertEqual([line.split()[-1] for line in lines], [day, taken, back, total])
++
++    def imported(self, payments):
++        self.world()
++        source = self.folder / "in.csv"
++        source.write_text("id,sailing,name,contact,adults,status,rates,payments,booked_at\n"
++                          f"B0001,S001,Ada Holm,x,1,cancelled,adult=1250,{payments},2031-04-01T09:00Z\n", encoding="utf-8")
++        self.ok("import", source)
++
++    def test_cancellation_counts_on_day_of_payment(self):
++        self.world()
++        self.book("S001", "Ada", 2)
++        self.ok("cancel", "B0001", now="2031-04-03 11:00")
++        self.assert_day("2031-04-01", "25.00", "-25.00", "0.00")
++        self.assert_day("2031-04-03", "0.00", "0.00", "0.00")
++
++    def test_part_refund(self):
++        self.world()
++        self.book("S001", "Ada", 2)
++        self.ok("cancel", "B0001", now="2031-04-29 11:00")
++        self.assert_day("2031-04-01", "25.00", "-12.50", "12.50")
++
++    def test_move_to_cheaper_sailing(self):
++        self.world()
++        self.book("S004", "Ada")
++        self.ok("change", "B0001", "S001", now="2031-04-03 11:00")
++        self.assert_day("2031-04-01", "20.00", "-7.50", "12.50")
++        self.assert_day("2031-04-03", "0.00", "0.00", "0.00")
++
++    def test_sailing_cancelled(self):
++        self.world()
++        self.book("S001", "Ada")
++        self.book("S001", "Bo", 2, now="2031-04-02 11:00")
++        self.ok("sailing", "cancel", "S001", now="2031-04-03 11:00")
++        self.assert_day("2031-04-01", "12.50", "-12.50", "0.00")
++        self.assert_day("2031-04-02", "25.00", "-25.00", "0.00")
++
++    def test_newest_payment_is_given_back_first(self):
++        self.world()
++        self.book("S001", "Ada")
++        self.ok("change", "B0001", "S004", now="2031-04-02 11:00")
++        self.ok("cancel", "B0001", now="2031-05-03 11:00")  # half: 10.00
++        self.assert_day("2031-04-01", "12.50", "-2.50", "10.00")
++        self.assert_day("2031-04-02", "7.50", "-7.50", "0.00")
++
++    def test_nothing_is_given_back_twice(self):
++        self.world()
++        self.book("S004", "Ada")
++        self.ok("change", "B0001", "S001", now="2031-04-02 11:00")
++        self.ok("change", "B0001", "S004", now="2031-04-03 11:00")
++        self.ok("cancel", "B0001", now="2031-04-04 11:00")
++        self.assert_day("2031-04-01", "20.00", "-20.00", "0.00")
++        self.assert_day("2031-04-03", "7.50", "-7.50", "0.00")
++        for day in ("2031-04-02", "2031-04-04"):
++            self.assert_day(day, "0.00", "0.00", "0.00")
++
++    def test_days_are_line_time(self):
++        self.world()
++        self.book("S001", "Ada", now="2031-04-01 23:59")
++        self.book("S001", "Bo", 2, now="2031-04-02 00:00")
++        self.ok("sailing", "cancel", "S001", now="2031-04-03 11:00")
++        self.assert_day("2031-04-01", "12.50", "-12.50", "0.00")
++        self.assert_day("2031-04-02", "25.00", "-25.00", "0.00")
++
++    def test_refund_with_nothing_to_give_back_counts_on_its_own_day(self):
++        self.imported("refund@2031-04-03T09:00Z=-500")
++        self.assert_day("2031-04-03", "0.00", "-5.00", "-5.00")
++
++    def test_earlier_means_earlier_in_the_list(self):
++        self.imported("fare@2031-04-05T09:00Z=500 refund@2031-04-03T09:00Z=-800 fare@2031-04-01T09:00Z=1000")
++        self.assert_day("2031-04-01", "10.00", "0.00", "10.00")
++        self.assert_day("2031-04-03", "0.00", "-3.00", "-3.00")
++        self.assert_day("2031-04-05", "5.00", "-5.00", "0.00")
++
++    def test_old_file_with_one_sum_counts_on_day_of_booking(self):
++        self.world()
++        self.book("S001", "Ada")
++        path = self.data / "bookings.json"
++        stored = json.loads(path.read_text(encoding="utf-8"))
++        items = stored if isinstance(stored, list) else stored["bookings"]
++        items[0]["paid"] = 1250
++        del items[0]["payments"]
++        path.write_text(json.dumps(stored), encoding="utf-8")
++        self.ok("cancel", "B0001", now="2031-04-03 11:00")
++        self.assert_day("2031-04-01", "12.50", "-12.50", "0.00")

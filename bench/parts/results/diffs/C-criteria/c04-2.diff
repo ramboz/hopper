@@ -1,0 +1,133 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d7a25fb 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number |
+ 
+ ## Rules
+ 
+@@ -76,7 +76,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+-Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
++Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts; `journal` looks the names up in the bookings when it shows the lines. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+diff --git a/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md b/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
+index ba0abcf..f6247cd 100644
+--- a/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
++++ b/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
+@@ -1,7 +1,12 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+ # 001-01: The customer's name next to each booking number in the journal
+ 
++
++## Notes
++
++- This file had no numbered acceptance criteria. It was built from `spec.md` and `acceptance/test_001_01.py`.
++- Only lines of the booking actions (`BOOKING_ACTIONS` in `skerry/cli.py`) get a name. A new action whose line is about a booking must be added there.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..17e491e 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,13 +148,23 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++# The actions whose line is about a booking. Others are about a sailing, a waiting number or a route.
++BOOKING_ACTIONS = ("book", "change", "cancel", "checkin", "promote", "import")
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    # Names are only looked up for the screen: the file has none (ADR-0006).
++    names = {b["id"]: " ".join(b["name"].split()) for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
++        words = rest.split(" ", 2)
++        if len(words) > 1 and words[0] in BOOKING_ACTIONS and names.get(words[1]):
++            words.insert(2, names[words[1]])
++            rest = " ".join(words)
+         shown.append(f"{show_time(stamp)} {rest}")
+     return shown
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..3d056b0
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,59 @@
++import json
++
++from tests.helpers import Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def shown(self):
++        return [line[17:] for line in self.ok("journal").splitlines()]
++
++    def line(self, start):
++        found = [x for x in self.shown() if x.startswith(start + " ")]
++        self.assertEqual(len(found), 1, self.shown())
++        return found[0]
++
++    def test_every_booking_action_has_the_name(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lind", 1, "--wait")
++        self.ok("change", "B0001", "S002")
++        self.ok("checkin", "B0002", now="2031-05-01 09:00")
++        self.ok("cancel", "B0001")
++        csv = self.folder / "in.csv"
++        csv.write_text("sailing,name,contact,adults\nS002,Cy Berg,c@example.test,1\n", encoding="utf-8")
++        self.ok("import", csv)
++        for start in ("book B0001 Ada Holm", "change B0001 Ada Holm", "cancel B0001 Ada Holm",
++                      "promote B0002 Bo Lind", "checkin B0002 Bo Lind", "import B0003 Cy Berg"):
++            self.line(start)
++        self.assertIn(" from=W0001 ", self.line("promote B0002"))
++        self.assertIn("wait W0001 sailing=S001 people=1", self.shown())
++
++    def test_name_is_on_one_line_and_the_files_are_untouched(self):
++        self.book("S001", "  Åse\n\t Øy ")
++        before = {p.name: p.read_bytes() for p in self.data.iterdir()}
++        self.assertTrue(self.line("book B0001").startswith("book B0001 Åse Øy sailing=S001 "))
++        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()}, before)
++        self.assertNotIn("Øy".encode(), before["journal.log"])
++
++    def test_number_without_a_booking_has_no_name(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "bookings.json").write_text(json.dumps([]), encoding="utf-8")
++        self.assertTrue(self.line("book B0001").startswith("book B0001 sailing=S001 "))
++
++    def test_only_booking_lines_are_named(self):
++        """An imported booking may carry any id, also one a sailing has."""
++        csv = self.folder / "in.csv"
++        csv.write_text("id,sailing,name,contact,adults\nS001,S002,Cy Berg,c@example.test,1\n", encoding="utf-8")
++        self.ok("import", csv)
++        self.ok("sailing", "delay", "S001", 15)
++        self.line("import S001 Cy Berg")
++        self.assertIn("delay S001 minutes=15", self.shown())
++
++    def test_a_line_without_a_number_is_printed(self):
++        self.book("S001", "Ada Holm")
++        with open(self.data / "journal.log", "a", encoding="utf-8") as out:
++            out.write("2031-04-01T09:00Z book\n")
++        self.assertEqual(self.shown()[-1], "book")

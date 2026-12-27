@@ -1,0 +1,108 @@
+diff --git a/README.md b/README.md
+index ee5cde6..9558ba8 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-names-in-journal.md b/docs/specs/001-journal-names/slice-01-names-in-journal.md
+index c565ae8..25627cf 100644
+--- a/docs/specs/001-journal-names/slice-01-names-in-journal.md
++++ b/docs/specs/001-journal-names/slice-01-names-in-journal.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..6a2c263 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,14 +148,27 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++# The journal actions whose subject is a booking number.
++BOOKING_ACTIONS = ("book", "change", "cancel", "checkin", "promote", "import")
++
++
++def with_name(entry, names):
++    """A journal entry, without its stamp, with the customer's name after the booking number."""
++    parts = entry.split(" ", 2)
++    if len(parts) > 1 and parts[0] in BOOKING_ACTIONS and parts[1] in names:
++        parts.insert(2, names[parts[1]])
++    return " ".join(parts)
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: " ".join(b["name"].split()) for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
+-        shown.append(f"{show_time(stamp)} {rest}")
++        shown.append(f"{show_time(stamp)} {with_name(rest, names)}")
+     return shown
+ 
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..7b70eff
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,45 @@
++import re
++
++from tests.helpers import Case
++
++
++class Journal(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def shown(self):
++        """The journal as shown, without the stamps."""
++        return [line.split(" ", 2)[2] for line in self.ok("journal").splitlines()]
++
++    def test_name_follows_every_booking_number(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Ek", 1, "--wait")
++        self.ok("change", "B0001", "S002")
++        self.ok("checkin", "B0002", now="2031-05-01 08:00")
++        self.ok("sailing", "cancel", "S002")
++        path = self.folder / "in.csv"
++        path.write_text("sailing,name,contact,adults\nS003,Cy Dahl,c,1\n", encoding="utf-8")
++        self.ok("import", path)
++        rows = [r for r in self.shown() if re.fullmatch(r"B\d{4}", r.split(" ")[1])]
++        self.assertEqual({r.split(" ")[0] for r in rows}, {"book", "change", "promote", "checkin", "cancel", "import"})
++        names = {"B0001": "Ada Holm", "B0002": "Bo Ek", "B0003": "Cy Dahl"}
++        for row in rows:
++            action, bid, rest = row.split(" ", 2)
++            self.assertTrue(rest.startswith(names[bid] + " "), row)
++
++    def test_other_lines_get_no_name_even_if_a_booking_has_that_number(self):
++        path = self.folder / "in.csv"
++        path.write_text("sailing,name,contact,adults,id\nS002,Di Falk,c,1,S001\n", encoding="utf-8")
++        self.ok("import", path)
++        self.ok("sailing", "close", "S001", now="2031-05-01 10:00")
++        self.assertIn("close S001 aboard=0", self.shown())
++
++    def test_white_space_in_a_name_is_one_space(self):
++        self.book("S001", " Åsa \t\n Öberg ")
++        self.assertIn("book B0001 Åsa Öberg sailing=S001 people=1 cents=1250", self.shown())
++
++    def test_unknown_booking_is_shown_as_before(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "bookings.json").write_text("[]\n", encoding="utf-8")
++        self.assertIn("book B0001 sailing=S001 people=1 cents=1250", self.shown())

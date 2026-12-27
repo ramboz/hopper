@@ -1,0 +1,128 @@
+diff --git a/README.md b/README.md
+index ee5cde6..70f3a51 100644
+--- a/README.md
++++ b/README.md
+@@ -77,7 +77,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+-The journal is never shortened.
++The journal is never shortened. `journal` shows the customers' names on screen, looked up from the bookings; the file has none.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+diff --git a/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md b/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
+index f74c4cb..b447eac 100644
+--- a/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
++++ b/docs/specs/001-names-in-journal/slice-01-name-next-to-number.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -17,3 +17,8 @@ tests: acceptance/test_001_01.py
+ 6. `--last N` picks the same lines as before. With no journal the command prints nothing and succeeds.
+ 7. `journal.log` holds no names, and `skerry journal` changes no file in the data folder.
+ 8. `README.md` says that `journal` shows the customers' names on screen, and that the file has none.
++
++## Notes
++
++- `acceptance/test_001_01.py` is a placeholder that checks nothing (`test_nothing`). The criteria are covered by `tests/test_journal.py` only.
++- Names are added by the line's action (`BOOKING_ACTIONS` in `skerry/cli.py`), because an imported booking number can look like a sailing or waiting number. A new action about a booking has to be added there.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..68e3498 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,14 +148,30 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++# the journal lines whose subject is a booking number
++BOOKING_ACTIONS = ("book", "change", "cancel", "checkin", "promote", "import")
++
++
++def with_name(rest, names):
++    """A journal line without its time, with the booking's name, on one line, after the number."""
++    parts = rest.split(" ", 2)
++    if len(parts) < 2 or parts[0] not in BOOKING_ACTIONS:
++        return rest
++    name = " ".join(names.get(parts[1], "").split())
++    if name:
++        parts[1] += f" {name}"
++    return " ".join(parts)
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: b["name"] for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
+-        shown.append(f"{show_time(stamp)} {rest}")
++        shown.append(f"{show_time(stamp)} {with_name(rest, names)}")
+     return shown
+ 
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..7dc700c
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,53 @@
++from tests.helpers import Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def journal(self, *args):
++        return self.ok("journal", *args).splitlines()
++
++    def test_name_after_each_booking_number(self):
++        self.book("S001", "  Ada\n\tHolm ")
++        self.ok("change", "B0001", "S002")
++        self.ok("checkin", "B0001", now="2031-05-02 08:00")
++        self.book("S003", "Åse Øy")
++        self.ok("cancel", "B0002")
++        lines = self.journal("--last", 5)
++        self.assertEqual(lines[0], "2031-04-01 11:00 book B0001 Ada Holm sailing=S001 people=1 cents=1250")
++        for line, start in zip(lines[1:], ("change B0001 Ada Holm ", "checkin B0001 Ada Holm", "book B0002 Åse Øy ",
++                                           "cancel B0002 Åse Øy ")):
++            self.assertIn(start, line)
++        self.assertEqual(self.files()["bookings"][0]["name"], "  Ada\n\tHolm ")
++
++    def test_promote_and_import(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Ek", 1, "--wait")
++        self.ok("cancel", "B0001")
++        path = self.folder / "in.csv"
++        path.write_text("sailing,name,contact,adults\nS002,Cy Dahl,c@example.test,1\n", encoding="utf-8")
++        self.ok("import", path)
++        text = "\n".join(self.journal())
++        self.assertIn(" promote B0002 Bo Ek ", text)
++        self.assertIn(" import B0003 Cy Dahl ", text)
++        self.assertIn(" wait W0001 sailing=", text)
++
++    def test_other_lines_are_as_before_and_nothing_is_written(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Ek")
++        bookings = self.data / "bookings.json"
++        bookings.write_text(bookings.read_text(encoding="utf-8").replace("Bo Ek", " \\t "), encoding="utf-8")
++        with open(self.data / "journal.log", "a", encoding="utf-8") as out:
++            out.write("2031-04-01T09:00Z book B0099 people=1\n2031-04-01T09:00Z book\n2031-04-01T09:00Z sailing-add B0001\n")
++        before = {p.name: p.read_bytes() for p in self.data.iterdir()}
++        lines = self.journal("--last", 4)
++        self.assertIn(" book B0002 sailing=S001 ", lines[0])
++        self.assertEqual(lines[1:], ["2031-04-01 11:00 book B0099 people=1", "2031-04-01 11:00 book",
++                                     "2031-04-01 11:00 sailing-add B0001"])
++        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()}, before)
++        self.assertNotIn(b"Ada", before["journal.log"])
++
++    def test_no_journal(self):
++        self.assertEqual(self.ok("journal", data=self.folder / "none"), "")

@@ -1,0 +1,143 @@
+diff --git a/README.md b/README.md
+index ee5cde6..9558ba8 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-journal-names.md b/docs/specs/001-journal-names/slice-01-journal-names.md
+index 64dba6e..0305d1b 100644
+--- a/docs/specs/001-journal-names/slice-01-journal-names.md
++++ b/docs/specs/001-journal-names/slice-01-journal-names.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -18,3 +18,8 @@ tests: acceptance/test_001_01.py
+ 5. A line whose booking number is not among the bookings is printed as before, without parentheses, and the command succeeds.
+ 6. `skerry journal` changes no file, and no name is written into `journal.log`.
+ 7. `--last N` shows the same last N lines as before, with the names. `--last 0` shows nothing.
++
++## Notes
++
++- Open bug, older than this slice: `import` accepts a booking number with a line break in it (a quoted `"B\n5"`). It splits the
++  line in `journal.log`, and `skerry journal` then stops with a `ValueError`. It needs a `fix` of its own.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..de6255d 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,14 +148,27 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++BOOKING_ACTIONS = ("book", "checkin", "cancel", "change", "promote", "import")  # their subject is a booking number
++
++
++def with_name(names, entry):
++    """A journal line without its stamp, with the customer's name after a booking number."""
++    action, _, rest = entry.partition(" ")
++    number, space, figures = rest.partition(" ")
++    if action not in BOOKING_ACTIONS or number not in names:
++        return entry
++    return f"{action} {number} ({' '.join(names[number].split())}){space}{figures}"
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: b["name"] for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
+-        shown.append(f"{show_time(stamp)} {rest}")
++        shown.append(f"{show_time(stamp)} {with_name(names, rest)}")
+     return shown
+ 
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..383c41a
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,71 @@
++from tests.helpers import NOW, Case
++
++
++class Names(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def journal(self, *args):
++        return self.ok("journal", *args).splitlines()
++
++    def shown(self, start):
++        lines = self.journal()
++        self.assertTrue(any(line.startswith(f"{NOW} {start}") for line in lines), "\n".join(lines))
++
++    def import_(self, text):
++        file = self.folder / "in.csv"
++        file.write_text(text, encoding="utf-8")
++        self.ok("import", file)
++
++    def test_book_checkin_cancel_and_cancelled_sailing(self):
++        self.book("S001", "Ada Holm")
++        self.book("S002", "Bo Lund")
++        self.ok("checkin", "B0001", now="2031-05-01 08:00")
++        self.ok("sailing", "cancel", "S002")
++        self.shown("book B0001 (Ada Holm) sailing=S001 people=1 cents=1250")
++        self.assertIn("2031-05-01 08:00 checkin B0001 (Ada Holm) sailing=S001", self.journal())
++        self.shown("cancel B0002 (Bo Lund) sailing=S002 ")
++
++    def test_change_promote_import(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        self.ok("change", "B0001", "S002")
++        self.import_("sailing,name,contact,adults\nS003,Cy Berg,x,1\n")
++        self.shown("change B0001 (Ada Holm) from=S001 to=S002 ")
++        self.shown("promote B0002 (Bo Lund) sailing=S001 from=W0001 ")
++        self.shown("import B0003 (Cy Berg) sailing=S003 ")
++
++    def test_waiting_numbers_get_no_name(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        self.book("S001", "Di Ek", 1, "--wait")
++        self.import_("id,sailing,name,contact,adults\nW0001,S002,Cy Berg,x,1\nW0002,S002,Cy Berg,x,1\n")
++        self.ok("wait", "leave", "W0001")
++        self.ok("sailing", "cancel", "S001")
++        lines = self.journal()
++        for line in ("wait W0001 sailing=S001 people=1", "leave W0001", "lapse W0002"):
++            self.assertIn(f"{NOW} {line}", lines)
++
++    def test_name_on_one_line(self):
++        self.book("S001", "  Ada\n\t Holm  ")
++        self.book("S002", "Bo (jr) Åström")
++        self.shown("book B0001 (Ada Holm) sailing=S001 ")
++        self.shown("book B0002 (Bo (jr) Åström) sailing=S002 ")
++
++    def test_unknown_and_spaced_numbers(self):
++        self.import_("id,sailing,name,contact,adults\nB 5,S001,Ada Holm,x,1\n")
++        with open(self.data / "journal.log", "a", encoding="utf-8") as out:
++            out.write("2031-04-01T09:00Z checkin B0099 sailing=S001\n")
++        lines = self.journal()
++        self.assertIn(f"{NOW} import B 5 sailing=S001 people=1", lines)
++        self.assertIn(f"{NOW} checkin B0099 sailing=S001", lines)
++
++    def test_files_unchanged_and_last(self):
++        self.book("S001", "Ada Holm")
++        self.book("S002", "Bo Lund")
++        before = {path.name: path.read_bytes() for path in self.data.iterdir()}
++        self.assertEqual(self.journal("--last", 1), [f"{NOW} book B0002 (Bo Lund) sailing=S002 people=1 cents=1250"])
++        self.assertEqual(self.journal("--last", 0), [])
++        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, before)
++        self.assertNotIn(b"Ada", before["journal.log"])

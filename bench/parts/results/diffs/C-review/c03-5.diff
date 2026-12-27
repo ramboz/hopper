@@ -1,0 +1,110 @@
+diff --git a/docs/specs/001-late-checkin/slice-01-late-boats.md b/docs/specs/001-late-checkin/slice-01-late-boats.md
+index 707d792..10d38a3 100644
+--- a/docs/specs/001-late-checkin/slice-01-late-boats.md
++++ b/docs/specs/001-late-checkin/slice-01-late-boats.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -14,3 +14,7 @@ The examples use a sailing advertised for 10:00 and delayed by 180 minutes, so i
+ 3. Places that come free go to the waiting list until 30 minutes before it leaves: a `cancel` at 12:30 promotes, one at 12:31 does not.
+ 4. `sailing list` without `--all` shows it until it has left: listed at 13:00, not at 13:01.
+ 5. Refunds still count to the advertised time (ADR-0003): a booking cancelled 47 hours before the advertised time gets half back, although the boat now leaves 50 hours later.
++
++## Notes
++
++`sailings.minutes_left` counts to the time the boat leaves. Refunds (`bookings.refund_now`) count to `advertised` themselves (ADR-0003).
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..40ce855 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -1,7 +1,7 @@
+ """Bookings: who, how many, which vehicle, and the money."""
+ 
+ from skerry import fares, sailings, store
+-from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
++from skerry.base import BadInput, SkerryError, minutes_between, parse_length, percent, show_length
+ 
+ GAP_DM = 5  # between vehicles on the deck
+ TAKEN = ("booked", "checked_in")  # these take up places
+@@ -75,4 +75,4 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    return percent(paid(booking), fares.refund_pct(minutes_between(now, sailing["advertised"])))
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..12158ef 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -35,7 +35,7 @@ def delay(data, now, sid, minutes):
+ 
+ def minutes_left(sailing, now):
+     """Minutes until the sailing leaves."""
+-    return minutes_between(now, sailing["advertised"])
++    return minutes_between(now, sailing["departs"])
+ 
+ 
+ def ordered(items):
+diff --git b/tests/test_late_boats.py b/tests/test_late_boats.py
+new file mode 100644
+index 0000000..d34b2c0
+--- /dev/null
++++ b/tests/test_late_boats.py
+@@ -0,0 +1,53 @@
++from tests.helpers import Case
++
++DAY = "2031-05-01 "  # S001 is advertised for 10:00; delayed by 180 minutes it leaves at 13:00
++
++
++class LateBoats(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def delay(self, minutes=180):
++        self.ok("sailing", "delay", "S001", minutes)
++
++    def test_checkin_goes_by_the_time_it_leaves(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund")
++        self.delay()
++        self.refused("checkin", "B0001", now=DAY + "09:59")
++        self.ok("checkin", "B0001", now=DAY + "10:00")
++        self.refused("checkin", "B0002", now=DAY + "12:41")
++        self.ok("checkin", "B0002", now=DAY + "12:40")
++
++    def test_booking_and_change_go_by_the_time_it_leaves(self):
++        self.book("S002", "Ada Holm")
++        self.book("S002", "Bo Lund")
++        self.delay()
++        self.book("S001", "Cleo Strand", now=DAY + "12:30")
++        self.book("S001", "Dan Berg", 1, "--wait", now=DAY + "12:30")
++        self.ok("change", "B0001", "S001", now=DAY + "12:30")
++        self.refused("change", "B0002", "S001", now=DAY + "12:31")
++        self.refused("change", "B0003", "S002", now=DAY + "12:31")
++        for extra in ((), ("--wait",)):
++            self.refused("book", "S001", "--name", "Eva", "--contact", "x", *extra, now=DAY + "12:31")
++        self.ok("change", "B0003", "S002", now=DAY + "12:30")
++
++    def test_promotion_goes_by_the_time_it_leaves(self):
++        self.book("S001", "Ada Holm", 9)
++        self.book("S001", "Bo Lund")
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        self.delay()
++        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002", now=DAY + "12:30"))
++        self.book("S001", "Dan Berg", 1, "--wait", now=DAY + "12:30")
++        self.assertNotIn("is now", self.ok("cancel", "B0003", now=DAY + "12:31"))
++
++    def test_listed_until_it_has_left(self):
++        self.delay()
++        self.assertIn("S001", self.ok("sailing", "list", now=DAY + "13:00"))
++        self.assertNotIn("S001", self.ok("sailing", "list", now=DAY + "13:01"))
++
++    def test_refunds_count_to_the_advertised_time(self):
++        self.book("S001", "Ada Holm")
++        self.delay(50 * 60)
++        self.assertIn("6.25 paid back", self.ok("cancel", "B0001", now="2031-04-29 11:00"))

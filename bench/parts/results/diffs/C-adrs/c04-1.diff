@@ -1,0 +1,117 @@
+diff --git a/README.md b/README.md
+index ee5cde6..9558ba8 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-names.md b/docs/specs/001-journal-names/slice-01-names.md
+index e811c68..a440205 100644
+--- a/docs/specs/001-journal-names/slice-01-names.md
++++ b/docs/specs/001-journal-names/slice-01-names.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..2564253 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,13 +148,20 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++BOOKING_ACTIONS = ("book", "checkin", "change", "cancel", "import", "promote")  # their subject is a booking
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: " ".join(b["name"].split()) for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
++        action, subject, *figures = rest.split(" ")
++        if action in BOOKING_ACTIONS and subject in names:
++            rest = " ".join([action, subject, f"({names[subject]})", *figures])
+         shown.append(f"{show_time(stamp)} {rest}")
+     return shown
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..890f4fe
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,62 @@
++from tests.helpers import Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def journal(self, *args):
++        """The entries without their times."""
++        return [line[17:] for line in self.ok("journal", *args).splitlines()]
++
++    def test_book_line_has_name(self):
++        self.book("S001", "Ada Holm")
++        self.assertEqual(self.journal("--last", 1), ["book B0001 (Ada Holm) sailing=S001 people=1 cents=1250"])
++
++    def test_every_booking_line_has_its_own_name(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 2)
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        self.ok("cancel", "B0002")
++        self.ok("change", "B0001", "S002")
++        file = self.folder / "in.csv"
++        file.write_text("id,sailing,name,contact,adults\nB0010,S002,Dan Berg,x,1\n")
++        self.ok("import", file)
++        self.ok("checkin", "B0003", now="2031-05-01 09:00")
++        self.ok("sailing", "cancel", "S002")
++        found = [" ".join(line.split()[:4]) for line in self.journal() if " B0" in line]
++        self.assertEqual(found, [
++            "book B0001 (Ada Holm)", "book B0002 (Bo Lund)", "cancel B0002 (Bo Lund)", "promote B0003 (Cleo Strand)",
++            "change B0001 (Ada Holm)", "import B0010 (Dan Berg)", "checkin B0003 (Cleo Strand)",
++            "cancel B0001 (Ada Holm)", "cancel B0010 (Dan Berg)"])
++
++    def test_other_lines_unchanged_even_with_a_booking_of_the_same_number(self):
++        file = self.folder / "in.csv"
++        file.write_text("id,sailing,name,contact,adults\nS001,S002,Dan Berg,x,1\n")
++        self.ok("import", file)
++        self.ok("sailing", "delay", "S001", 10)
++        self.assertEqual(self.journal("--last", 2), ["import S001 (Dan Berg) sailing=S002 people=1", "delay S001 minutes=10"])
++
++    def test_whitespace_in_a_name_is_one_space(self):
++        self.book("S001", "  Ada \n\t\u00a0Holm ")
++        self.book("S001", "Åsa (B0009) x=1")
++        self.assertEqual(self.journal("--last", 2), ["book B0001 (Ada Holm) sailing=S001 people=1 cents=1250",
++                                                     "book B0002 (Åsa (B0009) x=1) sailing=S001 people=1 cents=1250"])
++
++    def test_missing_booking_has_no_name(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "bookings.json").write_text("[]")
++        self.assertEqual(self.journal("--last", 1), ["book B0001 sailing=S001 people=1 cents=1250"])
++
++    def test_last_zero_and_no_journal(self):
++        self.book("S001", "Ada Holm")
++        self.assertEqual(self.journal("--last", 0), [])
++        self.assertEqual(self.ok("journal", data=self.folder / "none"), "")
++
++    def test_names_are_not_written(self):
++        self.book("S001", "Ada Holm")
++        before = {path.name: path.read_bytes() for path in self.data.iterdir()}
++        self.assertIn("(Ada Holm)", self.ok("journal"))
++        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, before)
++        self.assertNotIn(b"Ada", before["journal.log"])

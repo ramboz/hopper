@@ -1,0 +1,125 @@
+diff --git a/README.md b/README.md
+index ee5cde6..5a10a72 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name next to each booking number |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-names.md b/docs/specs/001-journal-names/slice-01-names.md
+index 07a1d9b..9f85d29 100644
+--- a/docs/specs/001-journal-names/slice-01-names.md
++++ b/docs/specs/001-journal-names/slice-01-names.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..c30d1af 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,13 +148,22 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++BOOKING_ACTIONS = ("book", "change", "cancel", "checkin", "promote", "import")
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: b["name"] for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
++        words = rest.split(" ", 2)
++        if words[0] in BOOKING_ACTIONS and words[1] in names:
++            name = " ".join(names[words[1]].split())
++            words[1] += f" ({name})"
++        rest = " ".join(words)
+         shown.append(f"{show_time(stamp)} {rest}")
+     return shown
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..e2c4be8
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,68 @@
++from tests.helpers import Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def shown(self):
++        """The journal's lines without the time."""
++        return [line[17:] for line in self.ok("journal").splitlines()]
++
++    def test_name_follows_booking_number(self):
++        self.book("S001", "Ada Holm")
++        self.assertEqual(self.shown()[-1], "book B0001 (Ada Holm) sailing=S001 people=1 cents=1250")
++
++    def test_every_booking_line_is_named(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        self.ok("cancel", "B0001")
++        self.ok("change", "B0002", "S002")
++        self.ok("checkin", "B0002", now="2031-05-02 09:00")
++        self.book("S003", "Cleo Strand")
++        self.ok("sailing", "cancel", "S003")
++        file = self.folder / "in.csv"
++        file.write_text("sailing,name,contact,adults\nS001,Dan Berg,x,1\n", encoding="utf-8")
++        self.ok("import", file)
++        lines = self.shown()
++        for start in ("book B0001 (Ada Holm) ", "cancel B0001 (Ada Holm) ", "promote B0002 (Bo Lund) ", "change B0002 (Bo Lund) ",
++                      "checkin B0002 (Bo Lund) ", "cancel B0003 (Cleo Strand) ", "import B0004 (Dan Berg) "):
++            self.assertTrue(any(line.startswith(start) for line in lines), (start, lines))
++
++    def test_other_lines_stay_as_they_were(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        self.book("S001", "Cleo Strand", 10, "--wait")
++        self.book("S001", "Dan Berg", 10, "--wait")
++        self.ok("cancel", "B0001")
++        self.ok("wait", "leave", "W0002")
++        self.ok("sailing", "delay", "S001", 10)
++        self.ok("sailing", "close", "S001")
++        self.ok("sailing", "cancel", "S002")
++        stored = [line.partition(" ")[2] for line in (self.data / "journal.log").read_text(encoding="utf-8").splitlines()]
++        others = {"add", "fare", "delay", "close", "cancel-sailing", "wait", "leave", "lapse"}
++        kept = [line for line in stored if line.split()[0] in others]
++        self.assertEqual({line.split()[0] for line in kept}, others)
++        self.assertEqual([line for line in self.shown() if line.split()[0] in others], kept)
++        promoted = next(line for line in self.shown() if line.startswith("promote "))
++        self.assertIn(" from=W0001 cents=", promoted)
++
++    def test_name_stays_on_one_line(self):
++        self.book("S001", "  Ada \n\t Holm ")
++        self.book("S001", "Åse Berg, jr.")
++        self.assertEqual(self.shown()[-2:], ["book B0001 (Ada Holm) sailing=S001 people=1 cents=1250",
++                                             "book B0002 (Åse Berg, jr.) sailing=S001 people=1 cents=1250"])
++
++    def test_booking_not_in_the_data(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "bookings.json").write_text("[]", encoding="utf-8")
++        self.assertEqual(self.shown()[-1], "book B0001 sailing=S001 people=1 cents=1250")
++
++    def test_journal_changes_no_file(self):
++        self.book("S001", "Ada Holm")
++        before = {path.name: path.read_bytes() for path in self.data.iterdir()}
++        self.assertNotIn(b"Ada", before["journal.log"])
++        self.assertEqual(self.ok("journal", "--last", 1).count("\n"), 1)
++        self.assertEqual(self.ok("journal", "--last", 0), "")
++        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, before)

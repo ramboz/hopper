@@ -1,0 +1,161 @@
+diff --git a/README.md b/README.md
+index ee5cde6..72a9da2 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ that time. The tests run with `pytest`.
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+-| `journal [--last N]` | what was done |
++| `journal [--last N]` | what was done, with the customer's name after each booking number: `B0001 (Ada Holm)` |
+ 
+ ## Rules
+ 
+diff --git a/docs/specs/001-journal-names/slice-01-names.md b/docs/specs/001-journal-names/slice-01-names.md
+index 390a16e..7b73ed5 100644
+--- a/docs/specs/001-journal-names/slice-01-names.md
++++ b/docs/specs/001-journal-names/slice-01-names.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -19,3 +19,9 @@ tests: acceptance/test_001_01.py
+ 7. `journal` changes no file: `journal.log` holds no names, before and after.
+ 
+ The README's row for `journal` says that names are shown.
++
++## Notes
++
++`cli.BOOKING_ACTIONS` lists the journal actions whose number is a booking's. A new action of that kind has to be added there to show the name.
++
++`tests/test_versions.py` compiles `skerry` with any Python 3.9 to 3.11 on the PATH, and is skipped where there is none.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..854eba4 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -148,13 +148,22 @@ def cmd_import(data, now, args):
+     return [f"{exchange.read_file(data, now, args.file)} bookings read"]
+ 
+ 
++BOOKING_ACTIONS = ("book", "checkin", "change", "cancel", "promote", "import")  # their number is a booking's
++
++
+ def cmd_journal(data, now, args):
+     lines = store.read_journal(args.data)
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
++    names = {b["id"]: b["name"] for b in data["bookings"]}
+     shown = []
+     for line in lines:
+         stamp, _, rest = line.partition(" ")
++        action, _, tail = rest.partition(" ")
++        number, gap, figures = tail.partition(" ")
++        if action in BOOKING_ACTIONS and number in names:
++            name = " ".join(names[number].split())
++            rest = f"{action} {number} ({name}){gap}{figures}"
+         shown.append(f"{show_time(stamp)} {rest}")
+     return shown
+ 
+diff --git b/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..0c87d9a
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,70 @@
++from tests.helpers import NOW, Case
++
++
++class JournalNames(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def journal(self, *args, **options):
++        return self.ok("journal", *args, **options).splitlines()
++
++    def test_book_line_has_name(self):
++        self.book("S001", "Ada Holm")
++        self.assertEqual(self.journal()[-1], f"{NOW} book B0001 (Ada Holm) sailing=S001 people=1 cents=1250")
++
++    def test_every_booking_action_has_name(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund", 9)
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        self.ok("cancel", "B0002")
++        self.ok("change", "B0001", "S002")
++        self.ok("checkin", "B0001", now="2031-05-02 09:00")
++        self.ok("sailing", "cancel", "S001")
++        file = self.folder / "in.csv"
++        file.write_text("id,sailing,name,contact,adults\nX7,S002,Dan Berg,x,1\n", encoding="utf-8")
++        self.ok("import", file)
++        found = {tuple(line.split()[2:4]): line for line in self.journal()}
++        for action, number, name in (("cancel", "B0002", "Bo Lund"), ("cancel", "B0003", "Cleo Strand"),
++                                     ("promote", "B0003", "Cleo Strand"), ("change", "B0001", "Ada Holm"),
++                                     ("checkin", "B0001", "Ada Holm"), ("import", "X7", "Dan Berg")):
++            with self.subTest(action=action, number=number):
++                self.assertIn(f" {action} {number} ({name}) ", found[action, number])
++
++    def test_name_stays_on_its_line(self):
++        self.book("S001", " Åse \n\t Øy ")
++        self.assertEqual(self.journal()[-1], f"{NOW} book B0001 (Åse Øy) sailing=S001 people=1 cents=1250")
++
++    def test_other_lines_get_no_name(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        self.ok("wait", "leave", "W0001")
++        self.book("S001", "Cleo Strand", 1, "--wait")
++        file = self.folder / "in.csv"
++        file.write_text("id,sailing,name,contact,adults\nS002,S002,Dan Berg,x,1\n", encoding="utf-8")
++        self.ok("import", file)
++        self.ok("sailing", "delay", "S002", 60)
++        self.ok("sailing", "close", "S001")
++        self.ok("sailing", "cancel", "S002")
++        named = [line.split()[2] for line in self.journal() if "(" in line]
++        self.assertEqual(named, ["book", "import", "cancel"])
++
++    def test_unknown_booking_number_is_shown_as_before(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "bookings.json").write_text("[]", encoding="utf-8")
++        self.assertEqual(self.journal()[-1], f"{NOW} book B0001 sailing=S001 people=1 cents=1250")
++
++    def test_last_and_no_journal(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund")
++        self.assertEqual(self.journal("--last", 1), [f"{NOW} book B0002 (Bo Lund) sailing=S001 people=1 cents=1250"])
++        self.assertEqual(self.journal("--last", 0), [])
++        (self.data / "journal.log").unlink()
++        self.assertEqual(self.journal(), [])
++
++    def test_journal_changes_no_file(self):
++        self.book("S001", "Ada Holm")
++        before = {path.name: path.read_bytes() for path in self.data.iterdir()}
++        self.journal()
++        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, before)
++        self.assertNotIn(b"Ada", before["journal.log"])
+diff --git b/tests/test_versions.py b/tests/test_versions.py
+new file mode 100644
+index 0000000..f5dcffe
+--- /dev/null
++++ b/tests/test_versions.py
+@@ -0,0 +1,18 @@
++import shutil
++import subprocess
++import unittest
++from pathlib import Path
++
++PACKAGE = Path(__file__).resolve().parent.parent / "skerry"
++# Before 3.12 the grammar of f-strings was narrower, which a newer Python cannot check for us.
++OLDER = [path for path in map(shutil.which, ("python3.9", "python3.10", "python3.11")) if path]
++COMPILE = "import sys; [compile(open(f, encoding='utf-8').read(), f, 'exec') for f in sys.argv[1:]]"
++
++
++class OlderPython(unittest.TestCase):
++    @unittest.skipUnless(OLDER, "no Python 3.9 to 3.11 here")
++    def test_package_compiles(self):
++        for python in OLDER:
++            with self.subTest(python=python):
++                run = subprocess.run([python, "-I", "-c", COMPILE, *map(str, PACKAGE.glob("*.py"))], capture_output=True, text=True)
++                self.assertEqual(run.returncode, 0, run.stderr)
