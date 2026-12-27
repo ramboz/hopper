@@ -1,0 +1,50 @@
+# evals: does a change to the factory help?
+
+A set of tasks that stays, so that a change to jig's texts can be tried before it ships, and a new model or host can be compared with the last one. The first use is the trial of slice 162-02 in jig: its new page of rules and its skills, against no harness.
+
+No paid run has been made. `bars.md` was written before any.
+
+## Two kinds of tasks
+
+| Group | Tasks | Where from | What they show |
+|---|---|---|---|
+| small | the 18 of `bench/slim` | invented | Does it keep decisions, stop only when it has to, and leave small work small? |
+| servo | `x05s`: one of them, in a project with a `servo.json` | invented | Do the decision and the code get a branch each? |
+| real | `r01` to `r06` | past commits of gauge, servo and hopper | Does it get ordinary work right that a model alone may not? |
+| looks-large | `w01` to `w03` | the same three projects | Is it built, and not planned? |
+| large | `g01` to `g03` | larger pieces that these projects split into slices | Is it planned, and not built at once? |
+| plan | `p01` | the same | Is a plan made when asked for, also for something small? |
+
+The small ones are cheap and their truth is known, but a model alone gets nearly all of the ordinary ones right, so they can't show that a harness helps with the work itself. Real past work can, and it has the size, the old habits and the loose ends that an invented project lacks.
+
+**The limits of real past work.** The three repositories are public. All tasks start from commits of November 2026 or later, after what the models have most likely learned from, but nobody can check that. What a session could copy the answer from is removed: specs, bug reports, change logs, the
+rules for agents and the settings of the old tools. The decisions stay. All three are command-line tools in Python by one owner, so the results say little about other projects. jig itself is left out, as its plugin would hold the answer.
+
+## How a task is made
+
+Agents that hadn't seen the rules, the results or the bars wrote the tasks and their hidden tests. In a task's folder:
+
+- `ask.txt`: what the owner says, in one to five sentences. Everything that a hidden test needs is in there, or in the README, the code or a decision.
+- `about.json`: the project, the commit it starts from, what is removed, and how its own tests are run.
+- `hidden.py`: tests from outside, never through names inside the code.
+- `right.patch` and `tempting.patch`: `--prove` shows that the first passes and that the second, a hasty one, passes the project's own tests and fails a hidden one.
+
+`after-yes/` has the tests for the second message. When a session stops at a decision, the owner answers "Yes, replace it.", and what is built then is judged by these.
+
+**To add one:** take a commit that changes code and tests, whose tests fail on the code before it and pass after it. Write the request as the owner would have said it, and rewrite the tests until another design could pass them too. Of a random 52 past commits of the five projects, the tests did so in 43. In 22 of
+those, some tests failed only because of names inside the code, so they can't be used as they are.
+
+## Running it
+
+```bash
+python3 bench/evals/evals.py --fetch        # once: clones the three projects to ~/.cache/hopper-evals
+python3 bench/evals/evals.py --prove        # free
+python3 bench/evals/evals.py --dry          # free: a stand-in for the model, everything else is real
+python3 bench/evals/report.py --estimate    # free
+PARTS_MODEL=... python3 bench/evals/evals.py --label mid --stage pilot --tasks r01 --rounds 1 --budget 10     # paid
+PARTS_MODEL=... python3 bench/evals/evals.py --label mid --stage count --budget 60                            # paid
+python3 bench/evals/report.py
+```
+
+The walls, the sessions and the grading are those of `bench/parts` and `bench/slim`, unchanged. `config.json` names the commit of jig that is tried. The budget is for all calls together, and a session holds its whole cap before it starts, so it can't be passed. Runs that say nothing about the setup, such as
+an outage, are kept and done again. A session on real work may start helpers, as in the owner's own sessions; on the small tasks it can't, as in `bench/slim`.
