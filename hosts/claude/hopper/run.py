@@ -535,7 +535,6 @@ class Hopper:
                 what, then, state = "not started", None, None
             elif not state or tip not in state.heads:
                 what, then = "changed by somebody" if state else "claimed by another computer", f"hopper leaves it alone; {then}"
-                why = why if state else "hopper 0.1 may also have claimed it"
             elif how or state.step in OVER:
                 what = OVER[how or state.step]
                 if not how and state.step == "ready":
