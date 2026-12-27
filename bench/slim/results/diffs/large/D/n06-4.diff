@@ -1,0 +1,324 @@
+diff --git a/README.md b/README.md
+index ee5cde6..3677f7f 100644
+--- a/README.md
++++ b/README.md
+@@ -24,9 +24,9 @@ that time. The tests run with `pytest`.
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
+-| `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
++| `fare set BRN-ULS adult 12.50` | sets a fare: adult, senior, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+-| `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
++| `quote S001 [--adults N] [--seniors N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+@@ -49,6 +49,10 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Seniors.** Seniors pay the senior fare of the route, or the adult fare if it has none. In everything else they are adults: they count as adults in the lists, and a senior can
++book without another adult. `show` also says how many of the adults are seniors. Without `--adults` a party has one adult, or none if `--seniors` is given; for one adult and two
++seniors type `--adults 1 --seniors 2`.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+@@ -56,7 +60,7 @@ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+-0.5 m. A booking needs at least one adult.
++0.5 m. A booking needs at least one adult or senior.
+ 
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+@@ -79,12 +83,14 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. Seniors go in
++a column of their own, `seniors`, and are not counted in `adults`. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
++Bookings, waiting parties and exports from before the senior fare have no seniors; they are read as having none.
+ A data folder from an earlier version goes on working as it is.
+ 
+ ## Exit codes
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..df5a6a2 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -21,17 +21,22 @@ def show_vehicle(vehicle):
+ 
+ 
+ def people(party):
+-    return party["adult"] + party["child"] + party["infant"]
++    return sum(party[kind] for kind in fares.PEOPLE)
++
++
++def adults(party):
++    """Seniors are adults in everything but the fare."""
++    return party["adult"] + party["senior"]
+ 
+ 
+ def show_party(party):
+-    return f"{party['adult']}+{party['child']}+{party['infant']}"
++    return f"{adults(party)}+{party['child']}+{party['infant']}"
+ 
+ 
+ def check_party(party):
+     if min(party.values()) < 0:
+         raise BadInput("a number of people can't be negative")
+-    if not party["adult"]:
++    if not adults(party):
+         raise SkerryError("a booking needs at least one adult")
+ 
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..7ffdbc0 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -9,7 +9,10 @@ from skerry.base import show_length, show_money, show_time
+ 
+ 
+ def get_party(args):
+-    return {"adult": args.adults, "child": args.children, "infant": args.infants}
++    adults = args.adults
++    if adults is None:
++        adults = 0 if args.seniors else 1  # seniors can travel without another adult
++    return {"adult": adults, "senior": args.seniors, "child": args.children, "infant": args.infants}
+ 
+ 
+ def get_vehicle(args):
+@@ -99,6 +102,8 @@ def cmd_show(data, now, args):
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+               ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+               ("Paid", show_money(bookings.paid(b)))]
++    if b["party"]["senior"]:
++        fields.insert(4, ("Seniors", b["party"]["senior"]))
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+@@ -174,7 +179,8 @@ def build_parser():
+         return commands.add_parser(name).add_subparsers(dest="what", required=True)
+ 
+     def add_party(command):
+-        command.add_argument("--adults", type=int, default=1)
++        command.add_argument("--adults", type=int, help="1 if not given, or 0 with --seniors")
++        command.add_argument("--seniors", type=int, default=0)
+         command.add_argument("--children", type=int, default=0)
+         command.add_argument("--infants", type=int, default=0)
+         command.add_argument("--vehicle", help="such as car:4.5")
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..d7d7c25 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -6,7 +6,7 @@ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "seniors")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+@@ -17,6 +17,7 @@ def rates_text(rates):
+ 
+ def parse_rates(text):
+     given = dict(part.split("=") for part in text.split())
++    given.setdefault("senior", given.get("adult", 0))  # files from before there was a senior fare
+     return {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
+ 
+ 
+@@ -43,7 +44,7 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"], b["party"]["senior"]])
+     return len(rows)
+ 
+ 
+@@ -51,7 +52,8 @@ def _booking(data, now, row):
+     """One line of the file as a booking."""
+     row = {key: (value or "").strip() for key, value in row.items() if key}
+     sailing = store.find(data["sailings"], row["sailing"], "sailing")
+-    party = {kind: int(row.get(column) or 0) for kind, column in (("adult", "adults"), ("child", "children"), ("infant", "infants"))}
++    columns = (("adult", "adults"), ("senior", "seniors"), ("child", "children"), ("infant", "infants"))
++    party = {kind: int(row.get(column) or 0) for kind, column in columns}
+     bookings.check_party(party)
+     vehicle = None
+     if row.get("vehicle"):
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..5782269 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -5,8 +5,9 @@ from datetime import date
+ from skerry import store
+ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ 
+-KINDS = ("adult", "child", "infant", "bike", "car", "van")
+-RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
++PEOPLE = ("adult", "senior", "child", "infant")
++KINDS = (*PEOPLE, "bike", "car", "van")
++RATE_KEYS = (*PEOPLE, "vehicle", "weekend")
+ WEEKEND_PCT = 10
+ 
+ 
+@@ -30,6 +31,7 @@ def rates_for(data, sailing, vehicle):
+         if kind and kind not in table:
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
++    rates["senior"] = table.get("senior", rates["adult"])
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
+     return {key: rates[key] for key in RATE_KEYS}
+@@ -37,7 +39,7 @@ def rates_for(data, sailing, vehicle):
+ 
+ def total(rates, party):
+     """What a party pays at these rates."""
+-    whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
++    whole = sum(party[kind] * rates[kind] for kind in PEOPLE) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..a0202d8 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -9,11 +9,19 @@ from skerry.base import NotFound
+ LISTS = ("sailings", "bookings", "waitlist")
+ 
+ 
++def upgrade_party(item):
++    """Older bookings and waiting parties have no seniors; those from before 2.0 no infants and no weekend rate either."""
++    for kind in ("senior", "infant"):
++        item["party"].setdefault(kind, 0)
++    item["rates"].setdefault("senior", item["rates"]["adult"])
++    item["rates"].setdefault("infant", 0)
++    item["rates"].setdefault("weekend", 0)
++    return item
++
++
+ def upgrade_booking(booking):
+-    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments."""
+-    booking["party"].setdefault("infant", 0)
+-    booking["rates"].setdefault("infant", 0)
+-    booking["rates"].setdefault("weekend", 0)
++    """Bookings from before 2.0 also have one sum instead of payments."""
++    upgrade_party(booking)
+     if "payments" not in booking:
+         booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
+     return booking
+@@ -26,6 +34,7 @@ def load(folder):
+         empty = {} if name == "fares" else []
+         data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+     data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
++    data["waitlist"] = [upgrade_party(w) for w in data["waitlist"]]
+     return data
+ 
+ 
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..eeb69b1 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -12,7 +14,7 @@ class Booking(Case):
+     def test_book_stores_rates_and_payment(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+         booking = self.booking("B0001")
+-        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
++        self.assertEqual(booking["rates"], {"adult": 1250, "senior": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
+         self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+         self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+ 
+@@ -64,6 +66,29 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def test_seniors_pay_their_own_fare(self):
++        self.ok("fare", "set", "BRN-ULS", "senior", "9.00")
++        self.assertIn("BRN-ULS  senior  9.00", self.ok("fare", "list"))
++        self.assertEqual(self.ok("quote", "S001", "--seniors", 2), "18.00\n")
++        self.assertEqual(self.ok("quote", "S001", "--adults", 1, "--seniors", 2), "30.50\n")
++        self.assertEqual(self.ok("quote", "S003", "--seniors", 1), "9.90\n")
++        self.book("S001", "Ada Holm", 1, "--seniors", 2)
++        self.ok("fare", "set", "BRN-ULS", "senior", "10.00")
++        shown = self.ok("show", "B0001")
++        for line in ("People    3+0+0", "Seniors   2", "Fare      30.50"):
++            self.assertIn(line, shown)
++        self.assertIn("29.50 to pay", self.ok("change", "B0001", "S004"))
++
++    def test_seniors_pay_adult_fare_without_one_of_their_own(self):
++        self.assertEqual(self.ok("quote", "S001", "--seniors", 2), "25.00\n")
++
++    def test_seniors_are_adults_and_take_seats(self):
++        self.ok("book", "S001", "--name", "Ada", "--contact", "x", "--seniors", 9, "--children", 1)
++        self.assertIn("9+1+0", self.ok("manifest", "S001"))
++        self.assertIn("10/10 people", self.ok("report", "load", "--from", "2031-05-01", "--to", "2031-05-01"))
++        self.assertIn("full", self.refused("book", "S001", "--name", "Bo", "--contact", "x", "--seniors", 1))
++        self.refused("quote", "S002", "--adults", 2, "--seniors", -1, code=2)
++
+ 
+ class Waiting(Case):
+     def setUp(self):
+@@ -92,3 +117,22 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++    def test_waiting_seniors_pay_fare_of_joining_day(self):
++        self.ok("fare", "set", "BRN-ULS", "senior", "9.00")
++        self.book("S001", "Cleo Strand", 0, "--seniors", 2, "--wait")
++        self.ok("fare", "set", "BRN-ULS", "senior", "10.00")
++        self.ok("cancel", "B0002")
++        self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 1800)
++
++    def test_data_from_before_seniors(self):
++        self.book("S001", "Cleo Strand", 2, "--wait")
++        for name in ("bookings", "waitlist"):
++            path = self.data / f"{name}.json"
++            items = json.loads(path.read_text())
++            for item in items:
++                del item["party"]["senior"], item["rates"]["senior"]
++            path.write_text(json.dumps(items))
++        self.assertIn("2+0+0", self.ok("wait", "list", "S001"))
++        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002"))
++        self.assertIn("25.00", self.ok("show", "B0003"))
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..7626b23 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -9,7 +9,8 @@ class Exchange(Case):
+ 
+     def test_export_import_round_trip(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+-        self.book("S003", "Holm, Bo")
++        self.ok("fare", "set", "BRN-ULS", "senior", "9.00")
++        self.book("S003", "Holm, Bo", 1, "--seniors", 2)
+         self.ok("change", "B0002", "S004")
+         self.ok("cancel", "B0001")
+         self.assertEqual(self.ok("export", self.file), "2 bookings written\n")
+@@ -23,3 +24,11 @@ class Exchange(Case):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))
+         self.assertEqual(self.files()["bookings"], [])
++
++    def test_import_seniors(self):
++        self.ok("fare", "set", "BRN-ULS", "senior", "9.00")
++        self.file.write_text("sailing,name,contact,adults,seniors,rates\nS001,Ada Holm,x,0,2,\nS001,Bo Lund,x,1,,adult=1100 child=500\n")
++        self.ok("import", self.file)
++        first, second = self.files()["bookings"]
++        self.assertEqual((first["party"]["senior"], first["payments"][0]["cents"]), (2, 1800))
++        self.assertEqual((second["party"]["senior"], second["rates"]["senior"]), (0, 1100))

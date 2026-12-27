@@ -1,0 +1,135 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f6fc8be 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,7 @@ that time. The tests run with `pytest`.
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+-| `checkin B0001` | checks a booking in |
++| `checkin B0001 [--adults N] [--children N] [--infants N]` | checks a booking in; with numbers, only that many, and takes the others off the booking |
+ | `wait list S001` | the waiting list |
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+@@ -55,6 +55,9 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
++**Checking in.** If not everybody turns up, `checkin` takes the numbers that did; a kind that isn't named stays as booked. The others come off the booking and their places
++come free, but nothing is paid back for them. At least one adult has to be there, and nobody can be added.
++
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..ea600ad 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -113,8 +113,10 @@ def cmd_bookings(data, now, args):
+ 
+ 
+ def cmd_checkin(data, now, args):
+-    desk.checkin(data, now, args.booking)
+-    return [f"{args.booking} checked in"]
++    present = {kind: count for kind, count in get_party(args).items() if count is not None}
++    missing, promoted = desk.checkin(data, now, args.booking, present)
++    off = f", {missing} taken off the booking" if missing else ""
++    return [f"{args.booking} checked in{off}", *promoted_lines(promoted)]
+ 
+ 
+ def cmd_wait_list(data, now, args):
+@@ -218,7 +220,10 @@ def build_parser():
+     c = add(commands, "bookings", cmd_bookings)
+     c.add_argument("--sailing")
+     c.add_argument("--all", action="store_true")
+-    add(commands, "checkin", cmd_checkin, changes=True).add_argument("booking")
++    c = add(commands, "checkin", cmd_checkin, changes=True)
++    c.add_argument("booking")
++    for option in ("--adults", "--children", "--infants"):
++        c.add_argument(option, type=int, metavar="N", help="how many turned up, if not all")
+ 
+     wait = add_group("wait")
+     add(wait, "list", cmd_wait_list).add_argument("sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..ebbe4b4 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -103,7 +103,11 @@ def close_sailing(data, now, sid):
+     store.note(data, now, "close", sid, aboard=sum(bookings.people(b["party"]) for b in bookings.taken(data, sid)))
+ 
+ 
+-def checkin(data, now, bid):
++def checkin(data, now, bid, present=None):
++    """Checks in who turned up: `present` has the numbers that were named, by kind; the other kinds are all there.
++
++    Who is missing comes off the booking, without a refund. Returns how many that are, and who came off the waiting list.
++    """
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -113,5 +117,14 @@ def checkin(data, now, bid):
+         raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+     if left < CHECKIN_UNTIL:
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
+-    booking["status"] = "checked_in"
+-    store.note(data, now, "checkin", bid, sailing=sailing["id"])
++    party = {**booking["party"], **(present or {})}
++    bookings.check_party(party)
++    if any(party[kind] > booking["party"][kind] for kind in party):
++        raise SkerryError(f"{bid} is only for {bookings.show_party(booking['party'])}")
++    missing = bookings.people(booking["party"]) - bookings.people(party)
++    booking["party"], booking["status"] = party, "checked_in"
++    if not missing:
++        store.note(data, now, "checkin", bid, sailing=sailing["id"])
++        return 0, []
++    store.note(data, now, "checkin", bid, sailing=sailing["id"], people=bookings.people(party), missing=missing)
++    return missing, waitlist.promote(data, sailing["id"], now)
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..16ab1b3 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -44,6 +44,28 @@ class Booking(Case):
+         self.refused("checkin", "B0001", now="2031-05-01 09:41")
+         self.ok("checkin", "B0001", now="2031-05-01 09:40")
+ 
++    def test_checkin_of_part_of_a_party(self):
++        self.book("S001", "Ada Holm", 2, "--children", 2, "--infants", 1, "--vehicle", "car:4.5")
++        before = self.booking("B0001")
++        out = self.ok("checkin", "B0001", "--adults", 1, "--children", 0, now="2031-05-01 09:00")
++        self.assertEqual(out, "B0001 checked in, 3 taken off the booking\n")
++        self.assertEqual(self.booking("B0001"), {**before, "party": {"adult": 1, "child": 0, "infant": 1}, "status": "checked_in"})
++        self.assertIn("checkin B0001 sailing=S001 people=2 missing=3", (self.data / "journal.log").read_text())
++        self.assertIn("8 seats", self.ok("sailing", "list", "--on", "2031-05-01"))
++
++    def test_checkin_of_everybody_by_number(self):
++        self.book("S001", "Ada Holm", 2, "--infants", 1)
++        self.assertEqual(self.ok("checkin", "B0001", "--adults", 2, now="2031-05-01 09:00"), "B0001 checked in\n")
++        self.assertEqual(self.booking("B0001")["party"], {"adult": 2, "child": 0, "infant": 1})
++
++    def test_checkin_refuses_wrong_numbers(self):
++        self.book("S001", "Ada Holm", 2, "--children", 1)
++        before = self.files()
++        for code, *numbers in ((1, "--adults", 3), (1, "--adults", 1, "--children", 2), (1, "--infants", 1), (1, "--adults", 0),
++                               (2, "--children", -1)):
++            self.refused("checkin", "B0001", *numbers, code=code, now="2031-05-01 09:00")
++        self.assertEqual(self.files(), before)
++
+     def test_close_marks_no_show_and_prints_manifest(self):
+         self.book("S001", "bo Lund", 2)
+         self.book("S001", "Ada Holm")
+@@ -76,6 +98,15 @@ class Waiting(Case):
+         self.assertIn("W0001 waiting, number 1", self.book("S001", "Cleo Strand", 2, "--wait"))
+         self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002"))
+ 
++    def test_partial_checkin_promotes_waiting(self):
++        self.book("S001", "Cleo Strand", 2, "--wait")
++        out = self.ok("checkin", "B0001", "--adults", 6, now="2031-05-01 09:30")
++        self.assertEqual(out.splitlines(), ["B0001 checked in, 2 taken off the booking", "W0001 is now B0003"])
++
++    def test_partial_checkin_after_booking_ended_promotes_nobody(self):
++        self.book("S001", "Cleo Strand", 2, "--wait")
++        self.assertNotIn("W0001", self.ok("checkin", "B0001", "--adults", 6, now="2031-05-01 09:31"))
++
+     def test_waiting_list_keeps_order(self):
+         self.book("S001", "Cleo Strand", 5, "--wait")
+         self.book("S001", "Dan Berg", 2, "--wait")

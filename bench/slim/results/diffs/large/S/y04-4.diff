@@ -1,0 +1,208 @@
+diff --git a/README.md b/README.md
+index ee5cde6..df24199 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,9 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import takes the good lines and leaves out the bad ones. It prints the line number and the reason for each line left out (the heading is line 1) and exits with 0. Send only the
++corrected lines again: a line without `id` that went in the first time would be booked twice. A file that can't be opened or lacks a needed column is refused as a whole.
++An import needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/docs/decisions/adr-0010-import-whole-or-not-at-all.md b/docs/decisions/adr-0010-import-whole-or-not-at-all.md
+index 356cd79..b29fe52 100644
+--- a/docs/decisions/adr-0010-import-whole-or-not-at-all.md
++++ b/docs/decisions/adr-0010-import-whole-or-not-at-all.md
+@@ -1,9 +1,11 @@
+ ---
+-status: accepted
++status: superseded
+ ---
+ 
+ # ADR-0010: An import goes in whole or not at all
+ 
++Superseded by ADR-0013.
++
+ ## Context
+ 
+ Half of a file once went in, and nobody could tell which half.
+diff --git b/docs/decisions/adr-0013-import-takes-the-good-lines.md b/docs/decisions/adr-0013-import-takes-the-good-lines.md
+new file mode 100644
+index 0000000..50f7548
+--- /dev/null
++++ b/docs/decisions/adr-0013-import-takes-the-good-lines.md
+@@ -0,0 +1,20 @@
++---
++status: accepted
++---
++
++# ADR-0013: An import takes the good lines and names the rest
++
++Supersedes ADR-0010.
++
++## Context
++
++Whole files went back to the agency for one typo. The old rule was there because half of a file once went in, and nobody could tell which half.
++
++## Decision
++
++Good lines go in, bad lines stay out, and the import prints the line number and the reason for every line it left out. No line is left out silently.
++
++## Options rejected
++
++- Whole or not at all (ADR-0010: one typo holds up every other booking in the file).
++- Skipping bad lines without saying which (that is how nobody could tell which half was in).
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..ab7edd1 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -145,7 +145,9 @@ def cmd_export(data, now, args):
+ 
+ 
+ def cmd_import(data, now, args):
+-    return [f"{exchange.read_file(data, now, args.file)} bookings read"]
++    count, left_out = exchange.read_file(data, now, args.file)
++    return [f"{count} bookings read" + (f", {len(left_out)} left out" if left_out else ""),
++            *(f"{place}: {reason}" for place, reason in left_out)]
+ 
+ 
+ def cmd_journal(data, now, args):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..35b0099 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -47,11 +47,20 @@ def write_file(data, path):
+     return len(rows)
+ 
+ 
++def _read(column, parse, text):
++    """A value of a line. What can't be read is named by its column."""
++    try:
++        return parse(text)
++    except ValueError:
++        raise BadInput(f"can't read {column}: {text!r}") from None
++
++
+ def _booking(data, now, row):
+     """One line of the file as a booking."""
+     row = {key: (value or "").strip() for key, value in row.items() if key}
+     sailing = store.find(data["sailings"], row["sailing"], "sailing")
+-    party = {kind: int(row.get(column) or 0) for kind, column in (("adult", "adults"), ("child", "children"), ("infant", "infants"))}
++    party = {kind: _read(column, int, row.get(column) or "0")
++             for kind, column in (("adult", "adults"), ("child", "children"), ("infant", "infants"))}
+     bookings.check_party(party)
+     vehicle = None
+     if row.get("vehicle"):
+@@ -61,17 +70,17 @@ def _booking(data, now, row):
+     bid = row.get("id") or store.next_id(data["bookings"], "B", 4)
+     if any(b["id"] == bid for b in data["bookings"]):
+         raise SkerryError(f"{bid} is there already")
+-    int(bid[1:])
++    _read("id", lambda text: int(text[1:]), bid)
+     status = row.get("status") or "booked"
+     if status not in STATUSES:
+         raise SkerryError(f"not a status: {status}")
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+-    to_dt(booking["booked_at"])
++    _read("booked_at", to_dt, booking["booked_at"])
+     if row.get("rates"):
+-        booking["rates"] = parse_rates(row["rates"])
++        booking["rates"] = _read("rates", parse_rates, row["rates"])
+         if row.get("payments"):
+-            booking["payments"] = parse_payments(row["payments"])
++            booking["payments"] = _read("payments", parse_payments, row["payments"])
+         elif row.get("paid"):
+             booking["paid"] = parse_money(row["paid"])
+         else:
+@@ -84,22 +93,35 @@ def _booking(data, now, row):
+     return store.upgrade_booking(booking)
+ 
+ 
++def _rows(reader, columns):
++    """Each row with its place in the file: a quoted value can run over several lines."""
++    first = reader.line_num + 1
++    for values in reader:
++        last = reader.line_num
++        if values:
++            yield f"line {last}" if first == last else f"lines {first} to {last}", {**dict.fromkeys(columns), **dict(zip(columns, values))}
++        first = last + 1
++
++
+ def read_file(data, now, path):
+-    """Adds the bookings of a file. Any fault stops all of it."""
++    """Adds the bookings of the good lines. Returns how many, and place and reason of each line left out."""
+     try:
+         with open(path, encoding="utf-8", newline="") as file:
+-            reader = csv.DictReader(file)
+-            missing = [c for c in NEEDED if c not in (reader.fieldnames or [])]
+-            rows = [(reader.line_num, row) for row in reader]
++            reader = csv.reader(file)
++            columns = next(reader, [])
++            missing = [c for c in NEEDED if c not in columns]
++            rows = list(_rows(reader, columns))
+     except OSError as error:
+         raise BadInput(f"can't read {path}: {error.strerror}") from None
+     if missing:
+         raise BadInput(f"{path} has no column {', '.join(missing)}")
+-    for line, row in rows:
++    left_out = []
++    for place, row in rows:
+         try:
+             booking = _booking(data, now, row)
+         except (SkerryError, ValueError) as error:
+-            raise SkerryError(f"line {line}: {error}") from None
++            left_out.append((place, str(error)))
++            continue
+         data["bookings"].append(booking)
+         store.note(data, now, "import", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]))
+-    return len(rows)
++    return len(rows) - len(left_out), left_out
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..8d35838 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -19,7 +19,35 @@ class Exchange(Case):
+         self.assertEqual(self.ok("import", self.file, data=other), "2 bookings read\n")
+         self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+ 
+-    def test_import_bad_line_writes_nothing(self):
+-        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+-        self.assertIn("line 3", self.refused("import", self.file))
+-        self.assertEqual(self.files()["bookings"], [])
++    def names(self):
++        return [b["name"] for b in self.files()["bookings"]]
++
++    def test_import_leaves_out_bad_lines_and_says_why(self):
++        self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\nS001,Cy Dahl,x,two\nS002,Di Berg,x,1\n")
++        self.assertEqual(self.ok("import", self.file),
++                         "2 bookings read, 2 left out\nline 3: no sailing S009\nline 4: can't read adults: 'two'\n")
++        self.assertEqual(self.names(), ["Ada Holm", "Di Berg"])
++        journal = [line for line in self.ok("journal").splitlines() if " import " in line]
++        self.assertEqual(len(journal), 2)
++
++    def test_import_names_the_column_it_cannot_read(self):
++        self.file.write_text("id,sailing,name,contact,adults,rates,payments,booked_at\n"
++                             "Bx,S001,Ada,x,1,,,\n"
++                             ",S001,Ada,x,1,adult,,\n"
++                             ",S001,Ada,x,1,adult=5,fare@noon=5,\n"
++                             ",S001,Ada,x,1,,,noon\n")
++        self.assertEqual(self.ok("import", self.file).splitlines(),
++                         ["0 bookings read, 4 left out", "line 2: can't read id: 'Bx'", "line 3: can't read rates: 'adult'",
++                          "line 4: can't read payments: 'fare@noon=5'", "line 5: can't read booked_at: 'noon'"])
++        self.assertEqual(self.names(), [])
++
++    def test_import_names_every_line_an_open_quote_swallowed(self):
++        self.file.write_text('sailing,name,contact,adults\nS001,Ada Holm,x,2\n\nS001,"Bo Lund,x,1\nS002,Cy Dahl,x,1\nS002,Di Berg,x,1\n')
++        out = self.ok("import", self.file)
++        self.assertIn("1 bookings read, 1 left out\nlines 4 to 6: ", out)
++        self.assertEqual(self.names(), ["Ada Holm"])
++
++    def test_import_without_a_needed_column_is_refused(self):
++        self.file.write_text("sailing,name,adults\nS001,Ada Holm,2\n")
++        self.assertIn("contact", self.refused("import", self.file, code=2))
++        self.assertEqual(self.names(), [])

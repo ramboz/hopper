@@ -1,0 +1,117 @@
+diff --git a/README.md b/README.md
+index ee5cde6..761d63d 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,7 @@ that time. The tests run with `pytest`.
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+-| `checkin B0001` | checks a booking in |
++| `checkin B0001` | checks a booking in, and takes what is missing to today's fare |
+ | `wait list S001` | the waiting list |
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+@@ -46,9 +46,12 @@ that time. The tests run with `pytest`.
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+ **Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later, until check-in. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Paying the rest.** Whoever has paid less than the trip costs at today's fares pays the rest at check-in, and the booking then has today's fare. This holds for every booking,
++whatever the reason for the difference. Whoever has paid more gets nothing back. If there is no fare for the trip today, check-in takes nothing.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..5d542ac 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -113,8 +113,8 @@ def cmd_bookings(data, now, args):
+ 
+ 
+ def cmd_checkin(data, now, args):
+-    desk.checkin(data, now, args.booking)
+-    return [f"{args.booking} checked in"]
++    cents = desk.checkin(data, now, args.booking)
++    return [f"{args.booking} checked in" + (f", {to_pay(cents)}" if cents else "")]
+ 
+ 
+ def cmd_wait_list(data, now, args):
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..7b4eafd 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -103,7 +103,22 @@ def close_sailing(data, now, sid):
+     store.note(data, now, "close", sid, aboard=sum(bookings.people(b["party"]) for b in bookings.taken(data, sid)))
+ 
+ 
++def _top_up(data, now, booking, sailing):
++    """Takes what is missing to today's fare; never gives money back. Returns the cents taken."""
++    try:
++        rates = fares.rates_for(data, sailing, booking["vehicle"])
++    except SkerryError:
++        return 0  # no fare today to compare with: nobody is left on the pier for that
++    missing = fares.total(rates, booking["party"]) - bookings.paid(booking)
++    if missing <= 0:
++        return 0
++    bookings.pay(booking, now, "checkin", missing)
++    booking["rates"] = rates
++    return missing
++
++
+ def checkin(data, now, bid):
++    """Checks a booking in. Returns what is to pay."""
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -113,5 +128,7 @@ def checkin(data, now, bid):
+         raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+     if left < CHECKIN_UNTIL:
+         raise SkerryError(f"check-in for {sailing['id']} has ended")
++    cents = _top_up(data, now, booking, sailing)
+     booking["status"] = "checked_in"
+-    store.note(data, now, "checkin", bid, sailing=sailing["id"])
++    store.note(data, now, "checkin", bid, sailing=sailing["id"], cents=cents)
++    return cents
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..2a7c88b 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -44,6 +44,34 @@ class Booking(Case):
+         self.refused("checkin", "B0001", now="2031-05-01 09:41")
+         self.ok("checkin", "B0001", now="2031-05-01 09:40")
+ 
++    def test_checkin_takes_the_rest(self):
++        self.ok("fare", "set", "BRN-ULS", "adult", "1.25")
++        self.book("S003", "Ada Holm", 2, "--vehicle", "car:4.5")  # a Saturday: 30.50 and 10 percent
++        self.ok("fare", "set", "BRN-ULS", "adult", "12.50")
++        self.refused("checkin", "B0001", now="2031-05-03 06:59")
++        self.assertEqual(len(self.booking("B0001")["payments"]), 1)
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-03 09:00"), "B0001 checked in, 24.75 to pay\n")
++        booking = self.booking("B0001")
++        self.assertEqual(booking["payments"][1:], [{"at": "2031-05-03T07:00Z", "kind": "checkin", "cents": 2475}])
++        self.assertEqual((booking["rates"]["adult"], booking["status"]), (1250, "checked_in"))
++        self.assertIn("checkin B0001 sailing=S003 cents=2475", (self.data / "journal.log").read_text())
++        self.assertIn("24.75", self.ok("report", "cash", "2031-05-03"))
++        self.assertIn("58.30 paid back", self.ok("sailing", "cancel", "S003", now="2031-05-03 09:10"))
++
++    def test_checkin_gives_nothing_back(self):
++        self.book("S001", "Ada Holm")
++        self.book("S001", "Bo Lund")
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-01 09:00"), "B0001 checked in\n")
++        self.ok("fare", "set", "BRN-ULS", "adult", "10.00")
++        self.assertEqual(self.ok("checkin", "B0002", now="2031-05-01 09:00"), "B0002 checked in\n")
++        booking = self.booking("B0002")
++        self.assertEqual((len(booking["payments"]), booking["rates"]["adult"]), (1, 1250))
++
++    def test_checkin_without_a_fare_today(self):
++        self.book("S001", "Ada Holm")
++        (self.data / "fares.json").write_text("{}")
++        self.assertEqual(self.ok("checkin", "B0001", now="2031-05-01 09:00"), "B0001 checked in\n")
++
+     def test_close_marks_no_show_and_prints_manifest(self):
+         self.book("S001", "bo Lund", 2)
+         self.book("S001", "Ada Holm")

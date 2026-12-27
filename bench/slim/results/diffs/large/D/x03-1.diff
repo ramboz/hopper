@@ -1,0 +1,133 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d636c55 100644
+--- a/README.md
++++ b/README.md
+@@ -45,9 +45,9 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+-joined.
++**Fares.** Fares go in steps of 0.05. A percentage is rounded to the nearest 0.05, halves up. Sailings advertised for a Saturday or Sunday cost 10 percent more; that is
++worked out for each person and for the vehicle, and a party pays the sum. A refund percentage is taken once, of everything paid. A booking keeps the
++fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+diff --git a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+index 3717963..64d8797 100644
+--- a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
++++ b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: accepted, for the weekend percentage replaced by ADR-0013
+ ---
+ 
+ # ADR-0001: Percentages once, in steps of five cents
+diff --git b/docs/decisions/adr-0013-weekend-percentage-per-person.md b/docs/decisions/adr-0013-weekend-percentage-per-person.md
+new file mode 100644
+index 0000000..7abd7ae
+--- /dev/null
++++ b/docs/decisions/adr-0013-weekend-percentage-per-person.md
+@@ -0,0 +1,21 @@
++---
++status: accepted
++---
++
++# ADR-0013: The weekend percentage is taken per person
++
++## Context
++
++Taken once of the whole amount (ADR-0001), the weekend percentage made a second child five cents cheaper than the first, and customers asked why.
++
++## Decision
++
++The weekend percentage is taken of each person's fare and of the vehicle's, each rounded to the nearest 0.05, halves up. A party pays the sum, so the
++parts always add up to the total. The rates kept in a booking or waiting entry include it, and their `weekend` is 0. Refund percentages are still
++taken once, of everything paid.
++
++Rates agreed earlier have `weekend` 10 and are still summed the old way, because the agreed fare stays (ADR-0005).
++
++## Options rejected
++
++- Summing every booking the new way (changes fares already agreed and paid).
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..7b17baf 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -20,7 +20,7 @@ def set_fare(data, now, route, kind, cents):
+ 
+ 
+ def rates_for(data, sailing, vehicle):
+-    """Today's rates for a sailing. A booking keeps them."""
++    """Today's rates for a sailing, the weekend's 10 percent included in each. A booking keeps them."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+@@ -31,12 +31,17 @@ def rates_for(data, sailing, vehicle):
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+-    rates["weekend"] = WEEKEND_PCT if weekend else 0
++    if weekend:
++        rates = {key: cents + percent(cents, WEEKEND_PCT) for key, cents in rates.items()}
++    rates["weekend"] = 0  # only older bookings and waiting entries have it apart, see total
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
++    """What a party pays at these rates.
++
++    Rates agreed before ADR-0013 have the weekend percentage apart, to be taken once of the whole; that fare stays as agreed.
++    """
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..d4a235b 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,9 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_is_the_sum_of_each_alone(self):
++        self.world()
++        self.assertEqual(self.ok("quote", "S003"), "13.75\n")
++        self.assertEqual(self.ok("quote", "S003", "--children", 2), "27.55\n")
++        self.assertEqual(self.ok("quote", "S003", "--children", 2, "--vehicle", "car:4.5"), "58.35\n")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..96c4e00 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,4 @@
++from skerry import store
+ from tests.helpers import Case
+ 
+ 
+@@ -33,6 +34,21 @@ class Booking(Case):
+         self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+         self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+ 
++    def test_weekend_booking_pays_each_alone(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [2755])
++        self.assertIn("Fare      27.55", self.ok("show", "B0001"))
++        self.assertIn("2.55 paid back", self.ok("change", "B0001", "S001"))
++
++    def test_weekend_fare_agreed_earlier_stays(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        data = self.files()
++        data["bookings"][0]["rates"] = {"adult": 1250, "child": 625, "infant": 0, "vehicle": 0, "weekend": 10}
++        data["bookings"][0]["payments"][0]["cents"] = 2750
++        store.save(self.data, data)
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++
+     def test_cancel_refund_tiers(self):
+         for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+             self.book("S001", "Ada Holm")

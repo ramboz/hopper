@@ -1,0 +1,139 @@
+diff --git a/README.md b/README.md
+index ee5cde6..98070ba 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,7 @@ that time. The tests run with `pytest`.
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
++| `correct B0001 5.00` | gives back that much of what was paid, when too much was taken |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+ | `checkin B0001` | checks a booking in |
+@@ -65,9 +66,12 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
+-**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
++**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes;
++only money taken too much can still be given back with `correct`.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++`correct` adds an entry too, on the day the money goes back; the day it was taken keeps its figures. It works whatever the status of the booking, in steps of 0.05, and never
++gives back more than was paid.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..747fc17 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -92,6 +92,12 @@ def cmd_cancel(data, now, args):
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+ 
+ 
++def cmd_correct(data, now, args):
++    cents = base.parse_money(args.amount)
++    desk.correct(data, now, args.booking, cents)
++    return [f"{args.booking} corrected, {to_pay(-cents)}"]
++
++
+ def cmd_show(data, now, args):
+     b = store.find(data["bookings"], args.booking, "booking")
+     s = store.find(data["sailings"], b["sailing"], "sailing")
+@@ -214,6 +220,9 @@ def build_parser():
+     c.add_argument("booking")
+     c.add_argument("sailing")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
++    c = add(commands, "correct", cmd_correct, changes=True)
++    c.add_argument("booking")
++    c.add_argument("amount")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+     c.add_argument("--sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..efefde4 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, show_money
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -76,6 +76,18 @@ def _cancelled(data, now, booking, refund):
+     store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+ 
+ 
++def correct(data, now, bid, cents):
++    """Gives back what was taken too much, as an entry of its own at this moment. Only money moves, so any status will do."""
++    booking = store.find(data["bookings"], bid, "booking")
++    if cents < 5 or cents % 5:
++        raise BadInput("a correction is at least 0.05, in steps of 0.05")
++    paid = bookings.paid(booking)
++    if cents > paid:
++        raise SkerryError(f"{bid} has only {show_money(paid)} paid")
++    bookings.pay(booking, now, "correction", -cents)
++    store.note(data, now, "correct", bid, cents=-cents)
++
++
+ def cancel_sailing(data, now, sid):
+     """Everybody gets everything back. Returns how many bookings, and how much."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..64f2360 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -64,6 +64,37 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def test_correct_gives_back_today_and_leaves_the_finished_day(self):
++        self.book("S001", "Ada Holm", 2)
++        before = self.ok("report", "cash", "2031-04-01")
++        self.assertEqual(self.ok("correct", "B0001", "5.00", now="2031-04-08 11:00"), "B0001 corrected, 5.00 paid back\n")
++        self.assertEqual(self.booking("B0001")["payments"], [
++            {"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 2500}, {"at": "2031-04-08T09:00Z", "kind": "correction", "cents": -500}])
++        self.assertEqual(self.ok("report", "cash", "2031-04-01"), before)
++        self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-08").splitlines()], ["2031-04-08", "0.00", "-5.00", "-5.00"])
++        self.assertEqual((self.data / "journal.log").read_text().splitlines()[-1], "2031-04-08T09:00Z correct B0001 cents=-500")
++        self.assertIn("20.00 paid back", self.ok("cancel", "B0001", now="2031-04-08 12:00"))
++
++    def test_correct_after_closing_changes_only_money(self):
++        self.book("S001", "Ada Holm")
++        self.ok("checkin", "B0001", now="2031-05-01 09:00")
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        before = self.ok("manifest", "S001")
++        self.ok("correct", "B0001", "5.00", now="2031-05-08 11:00")
++        self.assertEqual(self.ok("manifest", "S001"), before)
++        self.assertEqual(self.booking("B0001")["status"], "checked_in")
++
++    def test_correct_refusals_change_nothing(self):
++        self.book("S001", "Ada Holm")
++        journal = (self.data / "journal.log").read_text()
++        self.assertIn("only 12.50 paid", self.refused("correct", "B0001", "12.55"))
++        for wrong in ("0", "0.02", "5.01", "x"):
++            self.refused("correct", "B0001", wrong, code=2)
++        self.refused("correct", "B0009", "5.00", code=3)
++        self.assertEqual(len(self.booking("B0001")["payments"]), 1)
++        self.assertEqual((self.data / "journal.log").read_text(), journal)
++        self.ok("correct", "B0001", "12.50")
++
+ 
+ class Waiting(Case):
+     def setUp(self):
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..5055e5a 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -12,6 +12,7 @@ class Exchange(Case):
+         self.book("S003", "Holm, Bo")
+         self.ok("change", "B0002", "S004")
+         self.ok("cancel", "B0001")
++        self.ok("correct", "B0002", "5.00")
+         self.assertEqual(self.ok("export", self.file), "2 bookings written\n")
+         other = self.folder / "other"
+         other.mkdir()

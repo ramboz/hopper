@@ -1,0 +1,121 @@
+diff --git a/README.md b/README.md
+index ee5cde6..a7c605a 100644
+--- a/README.md
++++ b/README.md
+@@ -45,8 +45,9 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++**Fares.** Fares go in steps of 0.05. Percentages are rounded to the nearest 0.05, halves up. Sailings advertised for a Saturday or Sunday cost 10 percent more. That is worked out
++and rounded for each person and for the vehicle separately, so a party pays what its people would each pay alone, added up, plus the vehicle. A refund percentage is taken once,
++of the whole amount paid. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+@@ -86,6 +87,8 @@ read into a folder with the same sailings and no bookings gives the same booking
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+ A data folder from an earlier version goes on working as it is.
++Bookings and waiting parties whose `rates` have a `weekend` other than 0 are from when the weekend percentage was taken of the whole amount; they keep that fare. In newer ones the
++weekend is already in each rate, and `weekend` is 0.
+ 
+ ## Exit codes
+ 
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..a4d9dd4 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -20,7 +20,7 @@ def set_fare(data, now, route, kind, cents):
+ 
+ 
+ def rates_for(data, sailing, vehicle):
+-    """Today's rates for a sailing. A booking keeps them."""
++    """Today's rates for a sailing, each with its own weekend supplement. A booking keeps them."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+@@ -31,12 +31,17 @@ def rates_for(data, sailing, vehicle):
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+-    rates["weekend"] = WEEKEND_PCT if weekend else 0
++    if weekend:
++        rates = {key: cents + percent(cents, WEEKEND_PCT) for key, cents in rates.items()}
++    rates["weekend"] = 0  # it is in the rates already
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
++    """What a party pays at these rates.
++
++    Only older bookings and waiting parties have a weekend rate: theirs was taken of the whole amount, and they keep that fare.
++    """
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..3d16eb6 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,11 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_adds_up_person_by_person(self):
++        self.world()
++        self.ok("fare", "set", "BRN-ULS", "infant", "0.25")
++        self.ok("fare", "set", "BRN-ULS", "bike", "3.25")
++        for party, price in ((("--children", 2), "27.55\n"), (("--children", 3), "34.45\n"), (("--infants", 2), "14.35\n"),
++                             (("--children", 1, "--vehicle", "bike:2"), "24.25\n")):
++            self.assertEqual(self.ok("quote", "S003", *party), price)
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..aee8ca9 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -92,3 +94,36 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++
++class OlderWeekendFares(Case):
++    """Made when the weekend percentage was taken of the whole amount: 27.50, not 27.55."""
++
++    RATES = {"adult": 1250, "child": 625, "infant": 0, "vehicle": 0, "weekend": 10}
++
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def age(self, name):
++        path = self.data / f"{name}.json"
++        items = json.loads(path.read_text())
++        items[-1]["rates"] = self.RATES
++        if name == "bookings":
++            items[-1]["payments"][0]["cents"] = 2750
++        path.write_text(json.dumps(items))
++
++    def test_booking_keeps_its_fare(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        self.age("bookings")
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++        self.assertIn("2.55 to pay", self.ok("change", "B0001", "S003"))
++        self.assertIn("Paid      27.55", self.ok("show", "B0001"))
++
++    def test_waiting_party_keeps_its_fare(self):
++        self.book("S003", "Ada Holm", 10)
++        self.book("S003", "Bo Lund", 1, "--children", 2, "--wait")
++        self.age("waitlist")
++        self.ok("cancel", "B0001")
++        self.assertIn("Paid      27.50", self.ok("show", "B0002"))

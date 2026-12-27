@@ -1,0 +1,120 @@
+diff --git a/README.md b/README.md
+index ee5cde6..2525f99 100644
+--- a/README.md
++++ b/README.md
+@@ -45,8 +45,9 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++**Fares.** Fares go in steps of 0.05. Sailings advertised for a Saturday or Sunday cost 10 percent more. That is added to the fare of each person, and of the vehicle, and
++rounded there, so a party pays what its people would each pay alone, added up, plus the vehicle. The part of a payment that goes back is taken once, of the whole amount. Every
++percentage is rounded to the nearest 0.05, halves up. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+@@ -86,6 +87,8 @@ read into a folder with the same sailings and no bookings gives the same booking
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+ A data folder from an earlier version goes on working as it is.
++Weekend bookings and waiting parties from when the 10 percent was taken of the whole amount have `weekend` 10 in their `rates`, and keep that fare. In newer ones the 10 percent is
++in the rates already, and `weekend` is 0.
+ 
+ ## Exit codes
+ 
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..c652b76 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -20,7 +20,7 @@ def set_fare(data, now, route, kind, cents):
+ 
+ 
+ def rates_for(data, sailing, vehicle):
+-    """Today's rates for a sailing. A booking keeps them."""
++    """Today's rates for a sailing, each with its own weekend surcharge in it. A booking keeps them."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+@@ -31,12 +31,17 @@ def rates_for(data, sailing, vehicle):
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+-    rates["weekend"] = WEEKEND_PCT if weekend else 0
++    if weekend:
++        rates = {key: cents + percent(cents, WEEKEND_PCT) for key, cents in rates.items()}
++    rates["weekend"] = 0  # nothing left to add to the whole
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
++    """What a party pays at these rates.
++
++    Only rates kept from before the surcharge went into each fare have a weekend percentage. It is taken of the whole, as it was then.
++    """
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..2833dbe 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,11 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_is_the_sum_of_each_alone(self):
++        self.world()
++        self.assertEqual(self.ok("quote", "S003"), "13.75\n")
++        self.assertEqual(self.ok("quote", "S003", "--children", 2), "27.55\n")
++        self.assertEqual(self.ok("quote", "S003", "--children", 3), "34.45\n")
++        self.ok("fare", "set", "BRN-ULS", "bike", "3.25")
++        self.assertEqual(self.ok("quote", "S003", "--children", 2, "--vehicle", "bike:2"), "31.15\n")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..75978f8 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,5 +1,9 @@
++import json
++
+ from tests.helpers import Case
+ 
++OLD_WEEKEND = {"adult": 1250, "child": 625, "infant": 0, "vehicle": 0, "weekend": 10}  # 10 percent of the whole amount
++
+ 
+ class Booking(Case):
+     def setUp(self):
+@@ -33,6 +37,17 @@ class Booking(Case):
+         self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+         self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+ 
++    def test_old_weekend_booking_keeps_its_fare(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        path = self.data / "bookings.json"
++        old = json.loads(path.read_text())
++        old[0]["rates"], old[0]["payments"][0]["cents"] = OLD_WEEKEND, 2750
++        path.write_text(json.dumps(old))
++        self.assertIn("Fare      27.50\n", self.ok("show", "B0001"))
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++        self.assertIn("2.55 to pay", self.ok("change", "B0001", "S003"))
++        self.assertIn("Fare      27.55\nPaid      27.55\n", self.ok("show", "B0001"))
++
+     def test_cancel_refund_tiers(self):
+         for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+             self.book("S001", "Ada Holm")
+@@ -92,3 +107,13 @@ class Waiting(Case):
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+         self.ok("cancel", "B0002")
+         self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
++
++    def test_old_weekend_waiting_party_keeps_its_fare(self):
++        self.book("S003", "Eva Dahl", 10)
++        self.book("S003", "Cleo Strand", 1, "--children", 2, "--wait")
++        path = self.data / "waitlist.json"
++        old = json.loads(path.read_text())
++        old[0]["rates"] = OLD_WEEKEND
++        path.write_text(json.dumps(old))
++        self.ok("cancel", "B0003")
++        self.assertEqual(self.files()["bookings"][3]["payments"][0]["cents"], 2750)

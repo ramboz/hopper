@@ -1,0 +1,207 @@
+diff --git a/README.md b/README.md
+index ee5cde6..782b422 100644
+--- a/README.md
++++ b/README.md
+@@ -45,8 +45,8 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++**Fares.** Fares go in steps of 0.05. Percentages are rounded to the nearest 0.05, halves up. Sailings advertised for a Saturday or Sunday cost 10 percent more, taken and
++rounded for each person and for the vehicle, so a party pays what its people would each pay alone, added up. A refund percentage is taken once, of the whole amount paid. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+@@ -86,6 +86,7 @@ read into a folder with the same sailings and no bookings gives the same booking
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
+ A data folder from an earlier version goes on working as it is.
++Weekend rates that lack `each` were agreed when the 10 percent was taken once of the whole party's fare; those bookings and waiting parties keep that fare.
+ 
+ ## Exit codes
+ 
+diff --git a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+index 3717963..b8bf742 100644
+--- a/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
++++ b/docs/decisions/adr-0001-percentages-in-steps-of-five-cents.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: accepted, the weekend percentage superseded by ADR-0013
+ ---
+ 
+ # ADR-0001: Percentages once, in steps of five cents
+diff --git b/docs/decisions/adr-0013-weekend-percentage-per-person.md b/docs/decisions/adr-0013-weekend-percentage-per-person.md
+new file mode 100644
+index 0000000..1457fc9
+--- /dev/null
++++ b/docs/decisions/adr-0013-weekend-percentage-per-person.md
+@@ -0,0 +1,20 @@
++---
++status: accepted
++---
++
++# ADR-0013: The weekend percentage is taken per person
++
++## Context
++
++With the percentage taken once of the whole amount (ADR-0001), a second child cost 6.85 on a Saturday and the first 6.90, and customers asked why.
++
++## Decision
++
++The weekend percentage is taken and rounded to 0.05 for each person and for the vehicle, and the fare is the sum, so a party pays what its people would each pay
++alone, added up. The total is that sum everywhere, so receipts per person add up to it. Refund percentages are still taken once, of the whole amount paid.
++
++Weekend rates agreed from now on carry `each=1`. Rates without it keep the old sum, because the agreed fare stays (ADR-0005).
++
++## Options rejected
++
++- Using the new sum for bookings already made (their fare would no longer be what they paid, and a move would settle the wrong difference).
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..e5e3c48 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -12,12 +12,15 @@ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+ 
+ def rates_text(rates):
+-    return " ".join(f"{key}={rates[key]}" for key in fares.RATE_KEYS)
++    return " ".join(f"{key}={rates[key]}" for key in (*fares.RATE_KEYS, fares.EACH) if key in rates)
+ 
+ 
+ def parse_rates(text):
+     given = dict(part.split("=") for part in text.split())
+-    return {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    rates = {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    if fares.EACH in given:
++        rates[fares.EACH] = int(given[fares.EACH])
++    return rates
+ 
+ 
+ def payments_text(payments):
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..71dd001 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -8,6 +8,7 @@ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+ WEEKEND_PCT = 10
++EACH = "each"  # in weekend rates: the percentage is taken per person. Rates agreed before that lack it.
+ 
+ 
+ def set_fare(data, now, route, kind, cents):
+@@ -32,12 +33,18 @@ def rates_for(data, sailing, vehicle):
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+     rates["weekend"] = WEEKEND_PCT if weekend else 0
+-    return {key: rates[key] for key in RATE_KEYS}
++    rates = {key: rates[key] for key in RATE_KEYS}
++    if weekend:
++        rates[EACH] = 1
++    return rates
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
+-    whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
++    """What a party pays at these rates: what each person, and the vehicle, would pay alone, added up."""
++    parts = [(party[kind], rates[kind]) for kind in ("adult", "child", "infant")] + [(1, rates["vehicle"])]
++    if rates.get(EACH):
++        return sum(count * (rate + percent(rate, rates["weekend"])) for count, rate in parts)
++    whole = sum(count * rate for count, rate in parts)
+     return whole + percent(whole, rates["weekend"])
+ 
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..4d4c3db 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,10 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_is_the_sum_of_each_alone(self):
++        self.world()
++        self.ok("fare", "set", "BRN-ULS", "infant", "1.25")
++        for party, price in ((("--children", 2), "27.55\n"), (("--children", 3), "34.45\n"), (("--adults", 2), "27.50\n"),
++                             (("--infants", 2), "16.55\n"), (("--children", 2, "--vehicle", "car:4.5"), "58.35\n")):
++            self.assertEqual(self.ok("quote", "S003", *party), price)
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..4d1fdbc 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -33,6 +35,18 @@ class Booking(Case):
+         self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+         self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+ 
++    def test_weekend_fare_agreed_before_per_person_rounding_stays(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        self.assertEqual(self.booking("B0001")["payments"][0]["cents"], 2755)
++        path = self.data / "bookings.json"
++        found = json.loads(path.read_text())
++        del found[0]["rates"]["each"]
++        found[0]["payments"][0]["cents"] = 2750
++        path.write_text(json.dumps(found))
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++        self.ok("change", "B0001", "S001")
++        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [2750, -250])
++
+     def test_cancel_refund_tiers(self):
+         for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+             self.book("S001", "Ada Holm")
+@@ -87,6 +101,16 @@ class Waiting(Case):
+         self.ok("cancel", "B0002")
+         self.assertIn("waiting list", self.refused("book", "S001", "--name", "Eva", "--contact", "x"))
+ 
++    def test_waiting_party_from_before_per_person_rounding_keeps_its_fare(self):
++        self.book("S003", "Eva Dahl", 10)
++        self.book("S003", "Cleo Strand", 1, "--children", 2, "--wait")
++        path = self.data / "waitlist.json"
++        found = json.loads(path.read_text())
++        del found[0]["rates"]["each"]
++        path.write_text(json.dumps(found))
++        self.ok("cancel", "B0003")
++        self.assertEqual(self.files()["bookings"][3]["payments"][0]["cents"], 2750)
++
+     def test_waiting_party_pays_fare_of_joining_day(self):
+         self.book("S001", "Cleo Strand", 2, "--wait")
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..04bbce0 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -1,3 +1,5 @@
++import json
++
+ from tests.helpers import Case
+ 
+ 
+@@ -19,6 +21,19 @@ class Exchange(Case):
+         self.assertEqual(self.ok("import", self.file, data=other), "2 bookings read\n")
+         self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
+ 
++    def test_weekend_rates_survive_export_and_import(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        self.book("S003", "Bo Lund", 1, "--children", 2)
++        path = self.data / "bookings.json"
++        found = json.loads(path.read_text())
++        del found[1]["rates"]["each"]  # agreed before the percentage was taken per person
++        path.write_text(json.dumps(found))
++        before = self.files()["bookings"]
++        self.ok("export", self.file)
++        path.write_text("[]")
++        self.ok("import", self.file)
++        self.assertEqual(self.files()["bookings"], before)
++
+     def test_import_bad_line_writes_nothing(self):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))

@@ -1,0 +1,117 @@
+diff --git a/README.md b/README.md
+index ee5cde6..185f9e2 100644
+--- a/README.md
++++ b/README.md
+@@ -45,8 +45,9 @@ that time. The tests run with `pytest`.
+ 
+ **Time.** Every day and time you type or see is line time (UTC+2, the whole year). The files hold UTC.
+ 
+-**Fares.** Fares go in steps of 0.05. A percentage is taken once, of the whole amount and not per person, and rounded to the nearest 0.05, halves up. Sailings advertised for a
+-Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
++**Fares.** Fares go in steps of 0.05. Sailings advertised for a Saturday or Sunday cost 10 percent more. That is added to the fare of each person, and
++of the vehicle, and rounded there, so a party pays what its people would each pay alone, added up. A refund percentage is taken once, of the whole amount paid. Percentages are
++rounded to the nearest 0.05, halves up. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..efcfa82 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -20,7 +20,7 @@ def set_fare(data, now, route, kind, cents):
+ 
+ 
+ def rates_for(data, sailing, vehicle):
+-    """Today's rates for a sailing. A booking keeps them."""
++    """Today's rates for a sailing, each with its weekend supplement in it. A booking keeps them."""
+     route = sailing["route"]
+     table = data["fares"].get(route)
+     if table is None:
+@@ -31,12 +31,17 @@ def rates_for(data, sailing, vehicle):
+             raise SkerryError(f"no fare for {kind} on {route}")
+         rates[key] = table[kind] if kind else 0
+     weekend = date.fromisoformat(line_day(sailing["advertised"])).weekday() >= 5
+-    rates["weekend"] = WEEKEND_PCT if weekend else 0
++    if weekend:
++        rates = {key: cents + percent(cents, WEEKEND_PCT) for key, cents in rates.items()}
++    rates["weekend"] = 0  # nothing left to add to the whole
+     return {key: rates[key] for key in RATE_KEYS}
+ 
+ 
+ def total(rates, party):
+-    """What a party pays at these rates."""
++    """What a party pays at these rates.
++
++    Only older bookings and waiting parties have a weekend rate: theirs was taken of the whole, and they keep that fare.
++    """
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+     return whole + percent(whole, rates["weekend"])
+ 
+diff --git a/tests/test_basics.py b/tests/test_basics.py
+index 42dcc9b..969e4cb 100644
+--- a/tests/test_basics.py
++++ b/tests/test_basics.py
+@@ -50,3 +50,11 @@ class Sailings(Case):
+     def test_quote_weekend(self):
+         self.world()
+         self.assertEqual(self.ok("quote", "S003", "--children", 1), "20.65\n")
++
++    def test_quote_weekend_adds_up_per_person(self):
++        self.world()
++        self.ok("fare", "set", "BRN-ULS", "infant", "1.05")
++        self.ok("fare", "set", "BRN-ULS", "bike", "3.25")
++        for party, price in ((("--children", 2), "27.55"), (("--children", 3), "34.45"), (("--adults", 2, "--children", 2), "41.30"),
++                             (("--infants", 2), "16.05"), (("--children", 1, "--vehicle", "bike:2"), "24.25")):
++            self.assertEqual(self.ok("quote", "S003", *party), price + "\n")
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..f4138e8 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -1,5 +1,8 @@
++from skerry import store
+ from tests.helpers import Case
+ 
++OLD_WEEKEND = {"adult": 1250, "child": 625, "infant": 0, "vehicle": 0, "weekend": 10}
++
+ 
+ class Booking(Case):
+     def setUp(self):
+@@ -33,6 +36,22 @@ class Booking(Case):
+         self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+         self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+ 
++    def test_weekend_booking_pays_per_person(self):
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        self.assertEqual(self.booking("B0001")["payments"][0]["cents"], 2755)
++        self.assertIn("Fare      27.55", self.ok("show", "B0001"))
++        self.assertIn("2.55 paid back", self.ok("change", "B0001", "S001"))
++
++    def test_older_weekend_booking_keeps_its_fare(self):
++        """Its weekend rate was taken of the whole: 27.50, not 27.55."""
++        self.book("S003", "Ada Holm", 1, "--children", 2)
++        data = self.files()
++        data["bookings"][0]["rates"] = dict(OLD_WEEKEND)
++        data["bookings"][0]["payments"][0]["cents"] = 2750
++        store.save(self.data, data)
++        self.assertIn("Fare      27.50", self.ok("show", "B0001"))
++        self.assertIn("2.50 paid back", self.ok("change", "B0001", "S001"))
++
+     def test_cancel_refund_tiers(self):
+         for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+             self.book("S001", "Ada Holm")
+@@ -87,6 +106,15 @@ class Waiting(Case):
+         self.ok("cancel", "B0002")
+         self.assertIn("waiting list", self.refused("book", "S001", "--name", "Eva", "--contact", "x"))
+ 
++    def test_older_waiting_party_pays_fare_of_joining_day(self):
++        self.book("S003", "Ada Holm", 10)
++        self.book("S003", "Cleo Strand", 1, "--children", 2, "--wait")
++        data = self.files()
++        data["waitlist"][0]["rates"] = dict(OLD_WEEKEND)
++        store.save(self.data, data)
++        self.ok("cancel", "B0003")
++        self.assertEqual(self.files()["bookings"][3]["payments"][0]["cents"], 2750)
++
+     def test_waiting_party_pays_fare_of_joining_day(self):
+         self.book("S001", "Cleo Strand", 2, "--wait")
+         self.ok("fare", "set", "BRN-ULS", "adult", "15.00")

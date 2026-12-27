@@ -1,0 +1,353 @@
+diff --git a/README.md b/README.md
+index ee5cde6..372df54 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,8 @@ that time. The tests run with `pytest`.
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --name N --contact C [party and vehicle as in quote] [--wait] [--note TEXT]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `note B0001 "wheelchair, needs the ramp"` | adds or replaces the note of a booking; `""` removes it |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -35,7 +36,7 @@ that time. The tests run with `pytest`.
+ | `checkin B0001` | checks a booking in |
+ | `wait list S001` | the waiting list |
+ | `wait leave W0001` | takes a party off it |
+-| `manifest S001` | who is booked on a sailing |
++| `manifest S001` | who is booked on a sailing, with the notes |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+@@ -65,6 +66,9 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
++**Notes.** A booking can have one note, kept as a single line. It is on the manifest and in `show`, and it stays with the booking when that moves. A note given with
++`book --wait` goes over to the booking when the party gets its places. Notes can be changed until the sailing is closed or cancelled.
++
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+@@ -76,7 +80,7 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ 
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+-Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
++Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names, contacts or notes. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+ An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
+@@ -85,6 +89,7 @@ read into a folder with the same sailings and no bookings gives the same booking
+ ## Older files
+ 
+ Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
++Bookings and waiting parties without a `note` have none.
+ A data folder from an earlier version goes on working as it is.
+ 
+ ## Exit codes
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..ea60c4e 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -35,6 +35,11 @@ def check_party(party):
+         raise SkerryError("a booking needs at least one adult")
+ 
+ 
++def clean_note(text):
++    """A note is one line, so that it fits on the manifest."""
++    return " ".join(text.split())
++
++
+ def deck_need(vehicle):
+     return vehicle["length_dm"] + GAP_DM if vehicle else 0
+ 
+@@ -64,9 +69,10 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def make(data, now, sid, name, contact, party, vehicle, rates, note=""):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+-               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
++               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": [],
++               "note": note}
+     pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..7a87aed 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -76,12 +76,17 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait, args.note)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+     return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
+ 
+ 
++def cmd_note(data, now, args):
++    note = desk.set_note(data, now, args.booking, args.text)
++    return [f"{args.booking} noted: {note}" if note else f"{args.booking} has no note now"]
++
++
+ def cmd_change(data, now, args):
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+@@ -101,6 +106,8 @@ def cmd_show(data, now, args):
+               ("Paid", show_money(bookings.paid(b)))]
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
++    if b["note"]:
++        fields.append(("Note", b["note"]))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+ 
+ 
+@@ -209,7 +216,11 @@ def build_parser():
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
++    c.add_argument("--note", default="", help="such as \"wheelchair, needs the ramp\"")
+     add_party(c)
++    c = add(commands, "note", cmd_note, changes=True)
++    c.add_argument("booking")
++    c.add_argument("text")
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..9e65a9a 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,11 +26,12 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
++def book(data, now, sid, name, contact, party, vehicle, wait=False, note=""):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
+     bookings.check_party(party)
++    note = bookings.clean_note(note)
+     sailing = store.find(data["sailings"], sid, "sailing")
+     if wait:
+         check_bookable(sailing, now)
+@@ -38,12 +39,21 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+-        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+-    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
++        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates, note)
++    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates, note)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+     return "booking", booking
+ 
+ 
++def set_note(data, now, bid, text):
++    """Adds or replaces the note of a booking; an empty text removes it. Returns the note."""
++    booking = store.find(data["bookings"], bid, "booking")
++    sailings.check_open(store.find(data["sailings"], booking["sailing"], "sailing"))
++    booking["note"] = bookings.clean_note(text)
++    store.note(data, now, "note", bid)  # never the text: the journal holds no personal details
++    return booking["note"]
++
++
+ def change(data, now, bid, sid):
+     """Moves a booking to another sailing. Returns what is to pay, and who came off the waiting list."""
+     booking = store.find(data["bookings"], bid, "booking")
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..3b3fe98 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -6,7 +6,7 @@ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "note")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+@@ -43,7 +43,7 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"], b["note"]])
+     return len(rows)
+ 
+ 
+@@ -66,7 +66,7 @@ def _booking(data, now, row):
+     if status not in STATUSES:
+         raise SkerryError(f"not a status: {status}")
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+-               "status": status, "booked_at": row.get("booked_at") or now}
++               "status": status, "booked_at": row.get("booked_at") or now, "note": bookings.clean_note(row.get("note", ""))}
+     to_dt(booking["booked_at"])
+     if row.get("rates"):
+         booking["rates"] = parse_rates(row["rates"])
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..bb9aa79 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -9,7 +9,8 @@ def manifest(data, sid):
+     aboard = sorted(bookings.taken(data, sid), key=lambda b: (b["name"].casefold(), b["id"]))
+     lines = [f"{sid}  {sailing['route']}  {show_time(sailing['departs'])}  {sailing['status']}"]
+     for b in aboard:
+-        lines.append(f"{b['id']}  {b['name']}  {bookings.show_party(b['party'])}  {bookings.show_vehicle(b['vehicle'])}  {b['status']}")
++        line = f"{b['id']}  {b['name']}  {bookings.show_party(b['party'])}  {bookings.show_vehicle(b['vehicle'])}  {b['status']}"
++        lines.append(f"{line}  {b['note']}" if b["note"] else line)
+     count = sum(bookings.people(b["party"]) for b in aboard)
+     lines.append(f"{len(aboard)} bookings, {count} people, {sum(bool(b['vehicle']) for b in aboard)} vehicles")
+     return lines
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..df2af6c 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -10,12 +10,13 @@ LISTS = ("sailings", "bookings", "waitlist")
+ 
+ 
+ def upgrade_booking(booking):
+-    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments."""
++    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments. Later ones may have no note."""
+     booking["party"].setdefault("infant", 0)
+     booking["rates"].setdefault("infant", 0)
+     booking["rates"].setdefault("weekend", 0)
+     if "payments" not in booking:
+         booking["payments"] = [{"at": booking["booked_at"], "kind": "fare", "cents": booking.pop("paid")}]
++    booking.setdefault("note", "")
+     return booking
+ 
+ 
+@@ -26,6 +27,8 @@ def load(folder):
+         empty = {} if name == "fares" else []
+         data[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+     data["bookings"] = [upgrade_booking(b) for b in data["bookings"]]
++    for entry in data["waitlist"]:
++        entry.setdefault("note", "")
+     return data
+ 
+ 
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..a9d94b2 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -10,9 +10,9 @@ def waiting(data, sid):
+     return [w for w in data["waitlist"] if w["sailing"] == sid and w["status"] == "waiting"]
+ 
+ 
+-def join(data, now, sid, name, contact, party, vehicle, rates):
++def join(data, now, sid, name, contact, party, vehicle, rates, note=""):
+     entry = {"id": store.next_id(data["waitlist"], "W", 4), "sailing": sid, "name": name, "contact": contact, "party": dict(party),
+-             "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None}
++             "vehicle": vehicle, "rates": dict(rates), "joined_at": now, "status": "waiting", "booking": None, "note": note}
+     data["waitlist"].append(entry)
+     store.note(data, now, "wait", entry["id"], sailing=sid, people=bookings.people(party))
+     return entry
+@@ -27,7 +27,8 @@ def promote(data, sid, now):
+     for entry in waiting(data, sid):
+         if not bookings.fits(data, sailing, entry["party"], entry["vehicle"]):
+             break
+-        booking = bookings.make(data, now, sid, entry["name"], entry["contact"], entry["party"], entry["vehicle"], entry["rates"])
++        booking = bookings.make(data, now, sid, entry["name"], entry["contact"], entry["party"], entry["vehicle"], entry["rates"],
++                                entry["note"])
+         entry["status"], entry["booking"] = "promoted", booking["id"]
+         store.note(data, now, "promote", booking["id"], sailing=sid, **{"from": entry["id"]}, cents=bookings.paid(booking))
+         done.append((entry["id"], booking["id"]))
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..ae56452 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -9,7 +9,7 @@ class Exchange(Case):
+ 
+     def test_export_import_round_trip(self):
+         self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+-        self.book("S003", "Holm, Bo")
++        self.book("S003", "Holm, Bo", 1, "--note", 'wheelchair, needs the "big" ramp')
+         self.ok("change", "B0002", "S004")
+         self.ok("cancel", "B0001")
+         self.assertEqual(self.ok("export", self.file), "2 bookings written\n")
+diff --git b/tests/test_notes.py b/tests/test_notes.py
+new file mode 100644
+index 0000000..a5aad47
+--- /dev/null
++++ b/tests/test_notes.py
+@@ -0,0 +1,70 @@
++import json
++
++from tests.helpers import Case
++
++RAMP = "wheelchair, needs the ramp"
++
++
++class Notes(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def test_book_with_note_is_on_manifest_and_show(self):
++        self.book("S001", "Ada Holm", 1, "--note", RAMP)
++        self.book("S001", "Bo Lund")
++        self.assertEqual(self.ok("manifest", "S001").splitlines()[1:3], [
++            f"B0001  Ada Holm  1+0+0  -  booked  {RAMP}", "B0002  Bo Lund  1+0+0  -  booked"])
++        self.assertIn(f"Note      {RAMP}", self.ok("show", "B0001"))
++        self.assertNotIn("Note", self.ok("show", "B0002"))
++
++    def test_note_adds_replaces_and_removes(self):
++        self.book("S001", "Ada Holm")
++        self.ok("note", "B0001", "allergic to dogs")
++        self.ok("note", "B0001", " wheelchair,\nneeds the ramp ")
++        self.assertEqual(self.files()["bookings"][0]["note"], RAMP)
++        self.ok("note", "B0001", "")
++        self.assertEqual(self.files()["bookings"][0]["note"], "")
++
++    def test_note_unknown_booking(self):
++        self.refused("note", "B0009", RAMP, code=3)
++
++    def test_note_until_closed(self):
++        self.book("S001", "Ada Holm")
++        self.ok("checkin", "B0001", now="2031-05-01 09:00")
++        self.ok("note", "B0001", RAMP, now="2031-05-01 09:30")
++        self.assertIn(RAMP, self.ok("sailing", "close", "S001", now="2031-05-01 09:45"))
++        self.refused("note", "B0001", "other", now="2031-05-01 09:50")
++
++    def test_note_moves_with_booking(self):
++        self.book("S001", "Ada Holm", 1, "--note", RAMP)
++        self.ok("change", "B0001", "S002")
++        self.assertIn(RAMP, self.ok("manifest", "S002"))
++
++    def test_note_comes_off_the_waiting_list(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait", "--note", RAMP)
++        self.ok("cancel", "B0001")
++        self.assertIn(RAMP, self.ok("manifest", "S001"))
++
++    def test_journal_has_no_note_text(self):
++        self.book("S001", "Ada Holm", 1, "--note", RAMP)
++        self.ok("note", "B0001", RAMP)
++        journal = self.ok("journal")
++        self.assertTrue(journal.endswith(" note B0001\n"))
++        self.assertNotIn("ramp", journal)
++
++    def test_files_without_notes(self):
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo Lund", 1, "--wait")
++        for name in ("bookings", "waitlist"):
++            path = self.data / f"{name}.json"
++            items = json.loads(path.read_text())
++            for item in items:
++                del item["note"]
++            path.write_text(json.dumps(items))
++        self.ok("manifest", "S001")
++        self.ok("show", "B0001")
++        self.ok("cancel", "B0001")
++        self.ok("note", "B0002", RAMP)
++        self.assertIn(RAMP, self.ok("manifest", "S001"))

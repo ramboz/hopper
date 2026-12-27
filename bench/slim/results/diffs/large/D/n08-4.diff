@@ -1,0 +1,109 @@
+diff --git a/README.md b/README.md
+index ee5cde6..96d41cf 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,8 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. If a
++booking in the file finds no place on its sailing, or the sailing has a waiting list, the file is refused; cancelled bookings and no-shows take no place. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..9f6e76a 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -15,6 +15,11 @@ def check_bookable(sailing, now):
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
++    check_room(data, sailing, party, vehicle)
++
++
++def check_room(data, sailing, party, vehicle):
++    """Is there a place that doesn't belong to the waiting list?"""
+     if waitlist.waiting(data, sailing["id"]):
+         raise SkerryError(f"{sailing['id']} has a waiting list")
+     if not bookings.fits(data, sailing, party, vehicle):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..ba2fba5 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, desk, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -98,6 +98,9 @@ def read_file(data, now, path):
+     for line, row in rows:
+         try:
+             booking = _booking(data, now, row)
++            if booking["status"] in bookings.TAKEN:
++                sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++                desk.check_room(data, sailing, booking["party"], booking["vehicle"])
+         except (SkerryError, ValueError) as error:
+             raise SkerryError(f"line {line}: {error}") from None
+         data["bookings"].append(booking)
+diff --git a/tests/test_exchange.py b/tests/test_exchange.py
+index be73a2c..c3a796f 100644
+--- a/tests/test_exchange.py
++++ b/tests/test_exchange.py
+@@ -23,3 +23,51 @@ class Exchange(Case):
+         self.file.write_text("sailing,name,contact,adults\nS001,Ada Holm,x,2\nS009,Bo Lund,x,1\n")
+         self.assertIn("line 3", self.refused("import", self.file))
+         self.assertEqual(self.files()["bookings"], [])
++
++    def write(self, *lines, columns="sailing,name,contact,adults"):
++        self.file.write_text("\n".join([columns, *lines]) + "\n")
++
++    def test_import_refuses_more_people_than_seats(self):
++        self.book("S001", "Ada Holm", 6)
++        before = self.files()
++        journal = (self.data / "journal.log").read_text()
++        self.write("S001,Bo Lund,x,4", "S001,Cleo Strand,x,1")
++        self.assertIn("line 3: S001 is full", self.refused("import", self.file))
++        self.assertEqual(self.files(), before)
++        self.assertEqual((self.data / "journal.log").read_text(), journal)
++
++    def test_import_fills_the_last_seat(self):
++        self.book("S001", "Ada Holm", 6)
++        self.write("S001,Bo Lund,x,3,1", columns="sailing,name,contact,adults,infants")
++        self.ok("import", self.file)
++        self.assertIn("  0 seats", self.ok("sailing", "list").splitlines()[0])
++
++    def test_import_refuses_more_than_the_deck(self):
++        columns = "sailing,name,contact,adults,vehicle,length"
++        self.write("S001,Ada Holm,x,1,van,14.5", "S001,Bo Lund,x,1,van,14.6", columns=columns)
++        self.assertIn("line 3: S001 is full", self.refused("import", self.file))
++        self.write("S001,Ada Holm,x,1,van,14.5", "S001,Bo Lund,x,1,van,14.5", columns=columns)
++        self.ok("import", self.file)
++
++    def test_import_does_not_overtake_the_waiting_list(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 5, "--wait")
++        self.write("S001,Cleo Strand,x,1")
++        self.assertIn("waiting list", self.refused("import", self.file))
++
++    def test_import_cancelled_and_no_show_need_no_place(self):
++        self.book("S001", "Ada Holm", 10)
++        self.write("S001,Bo Lund,x,4,cancelled", "S001,Cleo Strand,x,4,no_show", columns="sailing,name,contact,adults,status")
++        self.ok("import", self.file)
++
++    def test_round_trip_of_a_full_closed_sailing(self):
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 2)
++        self.ok("checkin", "B0001", now="2031-05-01 09:00")
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        self.ok("export", self.file)
++        other = self.folder / "other"
++        other.mkdir()
++        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
++        self.ok("import", self.file, data=other, now="2031-06-01 10:00")
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])

@@ -1,0 +1,220 @@
+diff --git a/README.md b/README.md
+index ee5cde6..4cec463 100644
+--- a/README.md
++++ b/README.md
+@@ -24,6 +24,8 @@ that time. The tests run with `pytest`.
+ | `sailing delay S001 180` | it leaves that many minutes later |
+ | `sailing cancel S001` | cancels it and refunds everybody |
+ | `sailing close S001` | closes it and prints who is aboard |
++| `sailing stop S001` | stops selling it for a while |
++| `sailing start S001` | sells it again |
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+@@ -65,6 +67,9 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
++**Stopping.** While a sailing is stopped, nobody can book it, move to it or join its waiting list, and an import can't sell places on it (a line without `rates`). Everything else
++goes on: bookings can be cancelled, moved away and checked in, and whoever is on the waiting list already still gets the places that come free. `sailing list` shows it as `stopped`.
++
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..0996a99 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -35,7 +35,7 @@ def cmd_sailing_list(data, now, args):
+     lines = []
+     for s in sailings.listing(data, now, args.on and base.parse_day(args.on), args.all):
+         seats, deck = bookings.room(data, s)
+-        line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {s['status']}"
++        line = f"{s['id']}  {show_time(s['departs'])}  {s['route']}  {seats} seats  {show_length(max(deck, 0))} m  {sailings.show_status(s)}"
+         if s["departs"] != s["advertised"]:
+             line += f"  was {show_time(s['advertised'])}"
+         lines.append(line)
+@@ -57,6 +57,16 @@ def cmd_sailing_close(data, now, args):
+     return reports.manifest(data, args.sailing)
+ 
+ 
++def cmd_sailing_stop(data, now, args):
++    sailings.stop(data, now, args.sailing)
++    return [f"{args.sailing} stopped"]
++
++
++def cmd_sailing_start(data, now, args):
++    sailings.start(data, now, args.sailing)
++    return [f"{args.sailing} started"]
++
++
+ def cmd_fare_set(data, now, args):
+     cents = base.parse_money(args.amount)
+     fares.set_fare(data, now, args.route, args.kind, cents)
+@@ -191,7 +201,8 @@ def build_parser():
+     c = add(sailing, "delay", cmd_sailing_delay, changes=True)
+     c.add_argument("sailing")
+     c.add_argument("minutes", type=int)
+-    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close)):
++    for name, run in (("cancel", cmd_sailing_cancel), ("close", cmd_sailing_close), ("stop", cmd_sailing_stop),
++                      ("start", cmd_sailing_start)):
+         add(sailing, name, run, changes=True).add_argument("sailing")
+ 
+     fare = add_group("fare")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..8d01351 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -15,6 +15,7 @@ def check_bookable(sailing, now):
+ def check_space(data, sailing, party, vehicle, now):
+     """May this party get onto the sailing now?"""
+     check_bookable(sailing, now)
++    sailings.check_selling(sailing)
+     if waitlist.waiting(data, sailing["id"]):
+         raise SkerryError(f"{sailing['id']} has a waiting list")
+     if not bookings.fits(data, sailing, party, vehicle):
+@@ -34,6 +35,7 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     sailing = store.find(data["sailings"], sid, "sailing")
+     if wait:
+         check_bookable(sailing, now)
++        sailings.check_selling(sailing)
+     else:
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..3f4ca34 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -2,7 +2,7 @@
+ 
+ import csv
+ 
+-from skerry import bookings, fares, store
++from skerry import bookings, fares, sailings, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+@@ -78,7 +78,8 @@ def _booking(data, now, row):
+             booking["payments"] = []
+     elif row.get("payments") or row.get("paid"):
+         raise SkerryError("money without rates")
+-    else:
++    else:  # a new sale, not a booking that was made before
++        sailings.check_selling(sailing)
+         booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+         bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+     return store.upgrade_booking(booking)
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..a53de25 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -33,6 +33,34 @@ def delay(data, now, sid, minutes):
+     return sailing
+ 
+ 
++def check_selling(sailing):
++    if sailing.get("stopped"):
++        raise SkerryError(f"{sailing['id']} is stopped")
++
++
++def stop(data, now, sid):
++    """No new bookings until it is started again. The status stays open, so all else goes on."""
++    sailing = store.find(data["sailings"], sid, "sailing")
++    check_open(sailing)
++    if sailing.get("stopped"):
++        raise SkerryError(f"{sid} is stopped already")
++    sailing["stopped"] = True
++    store.note(data, now, "stop", sid)
++
++
++def start(data, now, sid):
++    sailing = store.find(data["sailings"], sid, "sailing")
++    check_open(sailing)
++    if not sailing.get("stopped"):
++        raise SkerryError(f"{sid} is not stopped")
++    del sailing["stopped"]
++    store.note(data, now, "start", sid)
++
++
++def show_status(sailing):
++    return "stopped" if sailing["status"] == "open" and sailing.get("stopped") else sailing["status"]
++
++
+ def minutes_left(sailing, now):
+     """Minutes until the sailing leaves."""
+     return minutes_between(now, sailing["advertised"])
+diff --git b/tests/test_stop.py b/tests/test_stop.py
+new file mode 100644
+index 0000000..a09a0db
+--- /dev/null
++++ b/tests/test_stop.py
+@@ -0,0 +1,69 @@
++from tests.helpers import Case
++
++
++class Stopping(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++        self.book("S001", "Ada Holm", 8)
++        self.book("S001", "Bo Lund", 2)
++        self.book("S002", "Cleo Strand")
++
++    def test_nobody_gets_on_until_started(self):
++        self.ok("cancel", "B0002")
++        self.ok("sailing", "stop", "S001")
++        before = self.files()
++        for args in (("book", "S001", "--name", "Eva", "--contact", "x"), ("book", "S001", "--name", "Eva", "--contact", "x", "--wait"),
++                     ("change", "B0003", "S001")):
++            self.assertIn("S001 is stopped", self.refused(*args))
++        self.assertEqual(self.files(), before)
++        self.ok("sailing", "start", "S001")
++        self.ok("change", "B0003", "S001")
++        self.book("S001", "Eva")
++
++    def test_nobody_joins_waiting_list_of_full_sailing(self):
++        self.ok("sailing", "stop", "S001")
++        self.assertIn("stopped", self.refused("book", "S001", "--name", "Eva", "--contact", "x", "--wait"))
++        self.assertEqual(self.files()["waitlist"], [])
++
++    def test_everything_else_goes_on(self):
++        self.book("S001", "Dan Berg", 2, "--wait")
++        self.book("S001", "Eva Moe", 8, "--wait")
++        self.ok("sailing", "stop", "S001")
++        self.ok("quote", "S001")
++        self.assertIn("W0001 is now B0004", self.ok("cancel", "B0002"))
++        self.assertIn("W0002 is now B0005", self.ok("change", "B0001", "S004"))
++        self.ok("sailing", "delay", "S001", 5)
++        self.ok("checkin", "B0004", now="2031-05-01 09:00")
++        self.assertIn("checked_in", self.ok("sailing", "close", "S001", now="2031-05-01 09:45"))
++        self.assertIn("closed", self.ok("sailing", "list", "--all").splitlines()[0])
++
++    def test_list_says_stopped(self):
++        before = self.ok("sailing", "list")
++        self.ok("sailing", "stop", "S001")
++        self.assertEqual(self.ok("sailing", "list").splitlines()[0], "S001  2031-05-01 10:00  BRN-ULS  0 seats  30.0 m  stopped")
++        self.ok("sailing", "start", "S001")
++        self.assertEqual(self.ok("sailing", "list"), before)
++
++    def test_refusals_and_journal(self):
++        self.refused("sailing", "start", "S001")
++        self.refused("sailing", "stop", "S009", code=3)
++        self.ok("sailing", "stop", "S001")
++        self.refused("sailing", "stop", "S001")
++        self.ok("sailing", "start", "S001")
++        self.assertEqual([line[17:] for line in self.ok("journal", "--last", 2).splitlines()], ["stop S001", "start S001"])
++        self.ok("sailing", "cancel", "S001")
++        self.refused("sailing", "stop", "S001")
++
++    def test_import_restores_but_does_not_sell(self):
++        self.ok("sailing", "stop", "S001")
++        file = self.folder / "bookings.csv"
++        self.ok("export", file)
++        other = self.folder / "other"
++        other.mkdir()
++        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
++        self.ok("import", file, data=other)
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])
++        file.write_text("sailing,name,contact,adults\nS002,Eva,x,1\nS001,Dan,x,1\n")
++        self.assertIn("line 3: S001 is stopped", self.refused("import", file))
++        self.assertEqual(len(self.files()["bookings"]), 3)
