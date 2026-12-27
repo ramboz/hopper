@@ -15,7 +15,7 @@ python3 "$(find -L "${CODEX_HOME:-$HOME/.codex}/plugins/cache" -maxdepth 5 -path
 ```
 
 In place of `run`: `run --all` takes one slice after the other until none can be started. `status` costs nothing and changes nothing: what is claimed,
-stopped or stuck and why, what is next, what was spent today, and whether `servo` or the plugin isn't found.
+stopped or stuck and why, what is next, what was spent today, and what is missing on the computer: macOS, the plugin, `servo`, `gh`, or a Claude Code that is new enough.
 
 
 - **It costs money.** Each try may cost up to `max_usd`, a slice has two, and two more with the model and `max_usd` of `escalate` if that is set. Each is reviewed, and all runs of a day on this computer up to `max_usd_per_day`. Start it only when the
@@ -23,8 +23,8 @@ stopped or stuck and why, what is next, what was spent today, and whether `servo
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
   them unless the user asks. In Claude Code, the skill `setup` does it with them.
 - **`local_servers` in `hopper.json`** lets the worker open a port, and so reach all that listens on this computer. Don't turn it on unless the user asks for it.
-- **The computer needs** `git`, a `gh` that is logged in, Claude Code with the plugin `jig-lean`, and the `servo` command. `$HOPPER_SERVO` names
-  another command for servo, and `$HOPPER_JIG` another folder for the plugin.
+- **The computer needs** macOS, `git`, a `gh` that is logged in, Claude Code 2.1.326 or later with the plugin `jig-lean`, and the `servo` command.
+  `$HOPPER_SERVO` names another command for servo, `$HOPPER_GH` one for `gh`, and `$HOPPER_JIG` another folder for the plugin.
 - It first looks after pull requests that wait for the user: if none can be merged and one is behind main, it merges main into the first one and pays for a new review.
 - If GitHub ends the check without a verdict (cancelled, say), hopper asks it once to run it again, and waits.
 - It takes a while: for each try up to `minutes` for the worker, the same again for `setup`, and then the check and the review. Wait for it in the

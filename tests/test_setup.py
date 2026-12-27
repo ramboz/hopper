@@ -66,7 +66,7 @@ def prove(tmp_path):
         (bin_ / name).chmod(0o755)
     (bin_ / "lsof").symlink_to("/usr/bin/true")
     (tmp_path / "plugin/.claude-plugin").mkdir(parents=True)
-    (tmp_path / "plugin/.claude-plugin/plugin.json").write_text("{}")
+    (tmp_path / "plugin/.claude-plugin/plugin.json").write_text('{"name": "jig-lean"}')
     (tmp_path / "pretend.sh").write_text(TEST)
     git("init", "-q", "-b", "trunk", str(top), cwd=tmp_path)  # not every default branch is called main
     git("commit", "-q", "--allow-empty", "-m", "the project", cwd=top)

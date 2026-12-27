@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_01.py
 ---
 
@@ -42,3 +42,13 @@ If several things are missing, `status` names each, in this order: the system, j
 - `test_the_status` in `tests/test_all.py` names a `gh` that isn't there. Its list gets the new line.
 - The fixture `prove` in `tests/test_setup.py` writes a `plugin.json` without a name. It gets `{"name": "jig-lean"}`, as `prove.py` looks for the plugin the same way. No other test of today has to change.
 - README.md and `skills/hopper/SKILL.md` say what `hopper status` shows if it isn't found. Both get the new things. README's "You need" gets the oldest version of Claude Code.
+
+## Notes
+
+- `run` looks for what is missing right after it has read the project, before it deletes the branches of merged slices.
+- `claude --version` is run in `check_claude` in `hopper/run.py`. Slice 02 needs the numbers that it reads there, and they aren't returned yet.
+- `hopper/` has 1223 lines now, so the limit is 1300.
+- Built in a sandbox that can't write to `/tmp`. `test_the_pretend_slice_has_a_spec_like_a_real_one` in `tests/test_setup.py` fails there, with and without this change, as `prove.py` needs `/tmp`.
+  The tests that `tests/conftest.py` skips behind the walls were not run either.
+- `servo review` hasn't run yet, as nothing is pushed.
+
