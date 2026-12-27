@@ -13,7 +13,7 @@
 
 One new session for each task, behind hopper's walls, with the same model and the same cap ($3). What it leaves is accepted as it is. The slim setup is made from a copy of the plugin when a run starts, so jig itself isn't changed. It goes into jig only if it passes the [bars](bars.md).
 
-One thing in that copy is mended: as jig ships it now, Codex 0.180.0 refuses what the start hook prints, because it has a key for Copilot beside the one for Codex. The model then sees neither the rules nor the decisions.
+One thing in that copy is mended: as jig had it then (bccf736), Codex 0.180.0 refuses what the start hook prints, because it has a key for Copilot beside the one for Codex. The model then sees neither the rules nor the decisions.
 
 ## Models and hosts
 
