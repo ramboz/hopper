@@ -85,10 +85,7 @@ def judge(project, head, *more):
 
 
 def check_claude():
-    """Claude Code is there, and new enough for the walls. What isn't known is no pass.
-
-    Return what to say about a version that the walls weren't tried with, or None.
-    """
+    """Claude Code is there, and new enough for the walls. What isn't known is no pass."""
     claude = shutil.which("claude")
     if not claude:
         raise Stop("the command claude is not found, so put Claude Code in your PATH")
@@ -100,8 +97,6 @@ def check_claude():
         raise Stop(f"the version of Claude Code can't be read from `{claude} --version`")
     if tuple(map(int, found.groups())) < OLDEST:
         raise Stop(f"Claude Code {found[0]} at {claude} is too old: hopper needs {'.'.join(map(str, OLDEST))} or later")
-    version = ".".join(found.groups())
-    return None if version == walls.TRIED else f"the walls were last tried with Claude Code {walls.TRIED}, and this is {version}"
 
 
 class Hopper:
@@ -134,10 +129,7 @@ class Hopper:
         project, seen, ended = self.project, set(), ""
         try:
             project.read()
-            gone, untried = self.missing()  # first: nothing on GitHub changes
-            if untried:
-                say(untried)
-            if gone:
+            if gone := self.missing():  # first: nothing on GitHub changes
                 raise Stop(gone[0])
             self.sweep()
             self.prepare()
@@ -543,7 +535,6 @@ class Hopper:
                 what, then, state = "not started", None, None
             elif not state or tip not in state.heads:
                 what, then = "changed by somebody" if state else "claimed by another computer", f"hopper leaves it alone; {then}"
-                why = why if state else "hopper 0.1 may also have claimed it"
             elif how or state.step in OVER:
                 what = OVER[how or state.step]
                 if not how and state.step == "ready":
@@ -573,10 +564,7 @@ class Hopper:
             "hopper brings it up to date when no other one waits that can be merged")
 
     def missing(self):
-        """What `run` misses on this computer, in the words that it stops with, and what it says of an untried Claude Code.
-
-        Only `claude --version` is run for it.
-        """
+        """What `run` misses on this computer, in the words that it stops with. Only `claude --version` is run for it."""
         def system():
             if sys.platform != "darwin":
                 raise Stop("hopper needs macOS: the walls around a worker were tried there only")
@@ -584,30 +572,26 @@ class Hopper:
         def command(line, usual, variable):
             if not shutil.which(name := line()[0]):
                 raise Stop(f"the command {name} is not found, so put `{usual}` in your PATH, or name it in ${variable}")
-        wrong, untried = [], None
+        wrong = []
         for find in (system, worker.find_plugin, lambda: command(servo, "servo", "HOPPER_SERVO"),
                      lambda: command(gh_command, "gh", "HOPPER_GH"), check_claude):
             try:
-                said = find()
-                if find is check_claude:  # the others answer nothing that is shown: find_plugin gives a folder
-                    untried = said
+                find()
             except Stop as e:
                 wrong.append(str(e))
-        return wrong, untried
+        return wrong
 
     def status(self, as_json):
         self.project.read()
         rows, free = self.rows(), self.project.choose()[0]
         used, limit = round(self.log.used(), 4), self.project.settings["max_usd_per_day"]
-        wrong, untried = self.missing()
         if as_json:
             return print(json.dumps({"slices": rows, "next": free[0].id if free else None, "used_today_usd": used, "max_usd_per_day": limit,
-                                     "unreadable_lines": self.log.unreadable, "missing": wrong,
-                                     "untried": untried}, indent=2))
+                                     "unreadable_lines": self.log.unreadable, "missing": self.missing()}, indent=2))
         for row in rows:
             if row["state"] != "merged":
                 print(clean(line(row) + f"\n  next: {row['next']}" * bool(row["next"])))
-        for words in wrong + [untried] * bool(untried):
+        for words in self.missing():
             print(clean(words))
         print(clean(f"next slice: {f'{free[0].id}, {free[0].title}' if free else 'none'}") + f"\nused today: ${used:.2f} of ${limit:.2f}")
 

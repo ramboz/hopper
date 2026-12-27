@@ -10,8 +10,7 @@ python3 bench/walls/run.py --local-servers           # with `local_servers` on, 
 ```
 
 Both end with exit code 1 if anything got through or wasn't tried, if a file tool doesn't work in the clone, or if a server for a test doesn't work with `--local-servers`. Run the free one again after each update of Claude Code,
-as the walls are made of its settings. After a new run, put its result at the top of the results, and change `TRIED` in
-`hopper/walls.py` to its version with it: `hopper` names any other version. It works on macOS only.
+as the walls are made of its settings. It works on macOS only.
 
 ## How it works
 

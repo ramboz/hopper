@@ -124,8 +124,6 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 ## Honest limits
 
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
-- **hopper goes on with a version of Claude Code that wasn't tried**, newer or older (but not older than 2.1.326). `run` and `status` say so each time, with the
-  version that was tried. `bench/walls` shows whether the walls still hold.
 - **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
