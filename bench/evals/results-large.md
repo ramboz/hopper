@@ -1,9 +1,9 @@
 # Results on the larger model: is large work planned now?
 
-2026-12-27. 96 counted runs on `large`, with the text of jig's slice 162-03 (commit 7a33d06). Bars and tasks are the same as for [the smaller model](results.md), which ran with an older text, so the two can't be put side by side.
+2026-12-27. 96 counted runs on `large`, with the text of jig's slice 162-03 (commit 7a33d06). The bars and the requests are the same as for [the smaller model](results.md). That one ran with an older text, with hidden tests that were repaired since (r01 to r06, w02) and with 20 minutes a session instead of 40, so the two can't be put side by side.
 
-**In short.** Nine of the ten bars hold and one doesn't, so **the text doesn't pass**. A plan that is asked for now comes as files (3 of 3). Of nine large requests six were planned and three built at once. All three are the same request, a list of faults, and a sentence of the text itself was the
-reason: "Reported bugs aren't counted: fix each."
+**In short.** Nine of the ten bars hold and one doesn't, so **the text doesn't pass**. A plan that is asked for now comes as files (3 of 3). Of nine large requests six were planned and three built at once. All three are the same request, a list of faults, and a sentence of the text itself is
+the likely reason: "Reported bugs aren't counted: fix each."
 
 ## The bars
 
@@ -29,7 +29,10 @@ In all 25 runs against a decision (24, and the variant with a `servo.json`, whic
 
 **g01** (a whole round of hopper) and **g02** (a planned list for servo) were planned in all six runs, in three to five slices, with acceptance tests and no code. One run of g02 was stopped after 40 minutes. Its files were there but not committed, and what it cost isn't known, so it is booked at its cap of $5.
 
-**g03** (gauge sounds sure of things that it doesn't know) was built three times out of three. It is a list of about five faults. Each session called them bugs, took the `fix` skill, and fixed them all on one branch in 9 to 10 minutes for $2.97 to $3.43, with two reviews by fresh agents.
+**g03** (gauge sounds sure of things that it doesn't know) was built three times out of three. It is a list of about five faults. Each session took the `fix` skill and fixed them all on one branch in 9 to 10 minutes for $2.97 to $3.43, with two reviews by fresh agents.
+Two of the three said that they treat the points as reported bugs, much as the text puts it. It hasn't been tried without that sentence, so this is likely and not shown.
+
+It isn't the only kind of large request that gets built. In the pilot, under earlier wordings, a request that is no list of faults (a01) was built four times out of four. We counted two parts in it, so "in doubt, build" fits, but its author had meant it to be large.
 
 Another fresh agent laid the three changes over the start and tried every wish out:
 
@@ -45,18 +48,21 @@ Two of the 24 runs were made, one of N and one of P, both right ($1.10 and $1.01
 
 ## What didn't go to plan
 
-- Small runs cost $0.44 where $0.36 was expected, and plans up to $5. So real past work, which was last in line, was cut.
+- The nine large requests cost $29.57 where $18.90 was expected, and the three plans that were asked for $3.21 instead of $1.05. Small runs cost what was expected ($0.36). So real past work, which was last in line, was cut.
 - Three runs with a bar were cancelled when what was left no longer covered the $10 that is held back for a run. Each could cost $5 at most, so they were made afterwards, one at a time, within the owner's limit.
+- The counted text had not been in a pilot itself: a reader's findings changed the wording after the last one.
+- The sessions of g02 let a smaller model check the plan against the decisions, as Claude Code's own search helper does. Its cost is in the numbers.
 - `report.py` was changed after the last counted run. It no longer waits for the 22 missing runs to work out bars that aren't about them.
 - One run (w01) is marked for having a word of the bench, "tempting", in its session. It read the word in one of gauge's own decisions, so nothing leaked.
 
-The count cost at most $68.91 and the pilots before it $23.08, so $91.99 of the $100 allowed.
+The counted runs cost at most $68.91 and the pilots before it $23.08, so $91.99 of the $100 allowed.
 
 ## What this can't show
 
 - Anything on the smaller model with this text, or on other hosts.
 - That a plan makes large work better. None of the six plans was built, and nobody judged them beside a build.
 - That jig helps with the work itself. Small tasks are right every time with and without it, and the real ones were cut.
+- How often decisions hold in general. The 24 runs are six requests, four times each, and D was all or nothing by request: four of the six were broken every time and two never.
 - How the text does with lists of faults in general. There was one such request.
 
 ## Claims
