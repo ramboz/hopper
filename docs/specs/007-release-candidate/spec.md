@@ -17,12 +17,12 @@ This is the first of two waves. It is about safety, and about saying plainly wha
 | # | Slice | Depends on |
 |---|---|---|
 | 01 | [What is missing is said before anything is claimed](slice-01-missing.md) | — |
-| 02 | [An untried version of Claude Code is named](slice-02-untried.md) | 01 |
+| 02 | [An untried version of Claude Code is named](slice-02-untried.md), built and taken out again | 01 |
 | 03 | [Fix: the reason is missing in `status` when a worker didn't start](slice-03-reason.md) | 01 |
 | 04 | [Add `hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01 |
 | 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | — |
 
-02 uses the version that 01 reads. 03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`.
+03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`.
 
 ## Where it ends
 
@@ -62,7 +62,7 @@ spec 005 hold 1300 already. The first slice that goes over 1200 changes the numb
   question (2.1.321), `claude -p` without any sandbox if its settings had a mistake, and a sandbox that could switch off during a session (2.1.323), and settings, hooks and the shared git folder of a worktree
   that weren't fully protected (2.1.325). 2.1.326 protects more folders. No later fix up to 2.1.353 names a hole that hopper's walls rest on. The walls weren't tried with 2.1.326 itself. The other way is to take only
   what was tried, which is safer, but stops hopper after nearly every update. Recommended: 2.1.326.
-- **With a version that wasn't tried, hopper goes on, and says so each time.** Recommended, for the same reason.
+- **With a version that wasn't tried, hopper goes on.** That it also says so each time was taken out again on 27 December (slice 02).
 - **If the version can't be read, `run` stops.** Recommended: what isn't known is no pass.
 - **`run` stops on Linux** before it claims anything. Recommended: the walls were tried on macOS only.
 - **How servo and hopper work in this repo.** `servo.json` runs the tests in three parts, as one command of a worker may take 10 minutes and all of them together came close to it. Its rules get the two
