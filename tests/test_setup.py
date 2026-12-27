@@ -204,9 +204,19 @@ def test_no_worker_may_change_how_the_tests_run_from_a_subfolder():
     shown = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
     ours = json.loads((SKILL.parents[1] / "servo.json").read_text())
     names = ("conftest.py", "pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini", "ruff.toml",
-             ".ruff.toml")
+             ".ruff.toml", "pyvenv.cfg", ".ignore")
     for servo in (shown, ours):
         assert {f"**/{name}" for name in names} <= set(servo["owner_files"])
+
+
+def test_ruff_in_the_example_reads_what_git_ignores():
+    """A `.gitignore` in any folder would have ruff leave a file out, and a worker may change that file."""
+    text = (SKILL / "SKILL.md").read_text()
+    lint = json.loads(text.split("```json\n")[1].split("```")[0])["checks"]["lint"]
+    assert lint == ".venv/bin/ruff check --no-respect-gitignore . --extend-exclude acceptance"
+    said = text.split("- **`owner_files`**")[1].split("\n- **")[0]
+    for name in ("`pyvenv.cfg`", "`.ignore`", "`.gitignore`", "`--no-respect-gitignore`", "`extend-exclude`"):
+        assert name in said, name
 
 
 def test_the_job_that_runs_the_projects_code_has_no_right_to_write():
