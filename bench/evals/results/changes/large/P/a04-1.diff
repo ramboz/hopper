@@ -1,0 +1,749 @@
+=== acceptance/review_support.py
+"""What the tests of spec 026 share: invented projects, spend records, and `gauge review`, run as a user does."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TODAY = "2026-12-27"
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+class World:
+    def __init__(self, tmp):
+        self.tmp, self.projects, self.lines = tmp, [], []
+        home = tmp / "home"
+        home.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if k not in ("SERVO_LEDGER", "NO_PROXY", "no_proxy")}
+        for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"):
+            self.env[var] = str(home)
+        for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            self.env[var] = "http://127.0.0.1:9"
+        for who in ("AUTHOR", "COMMITTER"):
+            self.env.update({f"GIT_{who}_NAME": "t", f"GIT_{who}_EMAIL": "t@example.com"})
+        self.env.update(PYTHONPATH=str(ROOT), GAUGE_JIG="/nonexistent/jig", GAUGE_CONFIG=str(tmp / "config.json"),
+                        GAUGE_COST_PY=str(tmp / "cost.py"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        write(tmp / "cost.py", f"import sys\nsys.stdout.write(open({str(tmp / 'records.jsonl')!r}).read())\n")
+
+    def git(self, repo, *args, date=None):
+        env = dict(self.env, **({"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else {}))
+        return subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout
+
+    def project(self, pid="acme/shop", **more):
+        repo = self.tmp / pid.replace("/", "-")
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        self.projects.append({"id": pid, "path": str(repo), **more})
+        return repo
+
+    def commit(self, repo, day):
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "x", date=f"{day}T10:00:00+00:00")
+
+    def spend(self, at, amount, host="claude", project="acme/shop", activity="implement", slice_id=None,
+              session=None, source="tag", spec=None, unit=None):
+        self.lines.append({
+            "v": 1, "kind": "spend", "host": host, "session": session or f"s{len(self.lines)}",
+            "at": at if "T" in at or not at[:1].isdigit() else f"{at}T12:00:00Z", "amount": amount,
+            "unit": unit or {"claude": "usd", "copilot": "credits", "codex": "tokens"}[host], "model": "m", "agent": None,
+            "skill": None, "project": project, "activity": activity, "activity_source": "tag" if activity else "none",
+            "release": None, "spec": spec or (slice_id or "")[:3] or None, "slice": slice_id,
+            "item_source": source if slice_id or spec else "none", "run_id": None})
+
+    def unpriced(self, at, session, host="claude"):
+        self.lines.append({"v": 1, "kind": "unpriced", "host": host, "session": session, "at": at, "project": "acme/shop"})
+
+    def hopper(self, repo, slice_id, day):
+        lines = [{"time": f"{day}T12:0{n}:00+00:00", "slice": slice_id, "what": what, "run": "r1", "job": "worker",
+                  "cost": 7.0 if what == "end" else None} for n, what in enumerate(("start", "end"))]
+        write(repo / ".git/hopper/log.jsonl", "".join(json.dumps(x) + "\n" for x in lines) + "torn {\n")
+
+    def gauge(self, *args, today=TODAY, command="review"):
+        write(self.tmp / "config.json", json.dumps({"version": 1, "projects": self.projects}))
+        write(self.tmp / "records.jsonl", "".join(json.dumps(x) + "\n" for x in self.lines))
+        day = ["--today", today] if command in ("review", "status") else []
+        return subprocess.run([sys.executable, "-m", "gauge", command, *args, *day], cwd=self.tmp, env=self.env,
+                              capture_output=True, text=True)
+
+    def json(self, *args, **more):
+        done = self.gauge("--json", *args, **more)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    def md(self, *args, **more):
+        done = self.gauge(*args, **more)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+
+def spec(repo, number, release):
+    write(repo / f"docs/specs/{number}-x/spec.md", f"---\nstatus: ready\n{f'release: {release}' if release else 'x: y'}\n---\n\n# x\n")
+
+
+def slices(repo, **states):
+    """slices(repo, s001_01="done")"""
+    for key, status in states.items():
+        number, n = key[1:].split("_")
+        write(repo / f"docs/specs/{number}-x/slice-{n}-s.md", f"---\nstatus: {status}\n---\n\n# {number}-{n}\n")
+
+
+def plan(repo, release, status):
+    write(repo / f"docs/releases/{release}.md", f"# Release Plan: {release}\n\n## Status\n\n`{status}`\n")
+
+=== acceptance/test_026_01.py
+"""026-01: this month's spending next to last month's."""
+
+import pytest
+from review_support import World
+
+
+@pytest.fixture
+def w(tmp_path):
+    world = World(tmp_path)
+    world.repo = world.project()
+    return world
+
+
+def usual(w):
+    w.spend("2026-11-02", 5, session="a")
+    w.spend("2026-11-03", 20, activity="review", session="b")
+    w.spend("2026-12-02", 20, session="c")
+    w.spend("2026-12-03", 10, activity="review", session="c")
+
+
+def test_1_4_5_two_months_and_what_changed(w):
+    usual(w)
+    got = w.json()
+    assert (got["v"], got["month"], got["previous"], got["so_far"], got["through"]) == (
+        1, "2026-12", "2026-11", True, "2026-12-27")
+    c = got["spend"]["claude"]
+    assert c["unit"] == "usd" and c["change"] == 5.0 and c["reason"] is None and c["records_from"] == "2026-11-02"
+    assert c["current"] == {"amount": 30.0, "sessions": 1, "not_yet_priced": 0}
+    assert c["previous"] == {"amount": 25.0, "sessions": 2, "not_yet_priced": 0}
+    assert c["up"] == [{"project": "acme/shop", "activity": "implement", "current": 20.0, "previous": 5.0, "change": 15.0}]
+    assert c["down"] == [{"project": "acme/shop", "activity": "review", "current": 10.0, "previous": 20.0, "change": -10.0}]
+    assert c["more"] == 0 and c["unattributed"] == 0 and c["activity_sources"] == {"tag": 1.0}
+
+
+def test_2_another_month(w):
+    usual(w)
+    got = w.json("--month", "2026-11")
+    assert (got["previous"], got["so_far"], got["through"]) == ("2026-10", False, "2026-11-30")
+    assert w.json("--month", "2026-01")["previous"] == "2025-12"
+
+
+@pytest.mark.parametrize("bad", ["2027-01", "2026-13", "2026-1", "December", ""])
+def test_2_no_such_month(w, bad):
+    done = w.gauge(f"--month={bad}")
+    assert done.returncode == 2 and done.stdout == ""
+    assert "month" in done.stderr and bad in done.stderr and "invalid choice" not in done.stderr
+
+
+def test_3_the_edges_of_a_month_and_unreadable_times(w):
+    w.spend("2026-11-01T00:00:00Z", 1)
+    w.spend("2026-11-30T23:59:59Z", 2)
+    w.spend("2026-12-01T00:30:00+01:00", 4)
+    w.spend("2026-12-01T00:00:00Z", 8)
+    w.spend("sometime", 16)
+    got = w.json()
+    c = got["spend"]["claude"]
+    assert (c["previous"]["amount"], c["current"]["amount"]) == (7.0, 8.0)
+    assert any("1" in x and "time" in x for x in got["warnings"])
+
+
+def test_4_hosts_stay_apart_and_units_are_never_mixed(w):
+    usual(w)
+    for month, n in (("11", 5), ("12", 9)):
+        w.spend(f"2026-{month}-02", n, host="copilot")
+        w.spend(f"2026-{month}-02", n * 1000, host="codex")
+    s = w.json()["spend"]
+    assert {h: (x["unit"], x["change"]) for h, x in s.items()} == {
+        "claude": ("usd", 5.0), "copilot": ("credits", 4.0), "codex": ("tokens", 4000.0)}
+    w.spend("2026-12-02", 1, unit="tokens")
+    assert w.gauge().returncode == 2 and "unit" in w.gauge().stderr
+
+
+def test_5_five_and_the_rest_ties_and_no_change(w):
+    kinds = ["dispatch", "evaluate", "fix", "implement", "research", "spec"]
+    w.spend("2026-11-02", 3, activity="review")
+    w.spend("2026-12-02", 3, activity="review")
+    w.spend("2026-12-02", 9, activity=None, project=None)
+    for kind in reversed(kinds[:5]):
+        w.spend("2026-12-02", 2, activity=kind)
+    c = w.json()["spend"]["claude"]
+    assert [x["activity"] for x in c["up"]] == ["unattributed"] + kinds[:4]
+    assert c["up"][0]["project"] == "unattributed" and c["up"][0]["previous"] == 0
+    assert c["more"] == 1 and c["down"] == []
+    assert c["unattributed"] == 0.4091 and c["activity_sources"] == {"tag": 0.5909, "none": 0.4091}
+
+
+def test_6_not_enough_to_go_on(w):
+    w.spend("2026-11-07", 1)
+    w.spend("2026-12-02", 2)
+    w.spend("2026-11-08", 1, host="copilot")
+    w.spend("2026-12-02", 2, host="copilot")
+    s = w.json()["spend"]
+    assert s["claude"]["reason"] is None and s["claude"]["change"] == 1.0
+    c = s["copilot"]
+    assert (c["reason"], c["change"], c["up"], c["down"]) == ("records-start-late", None, [], [])
+    assert (c["records_from"], c["current"]["amount"], c["previous"]["amount"]) == ("2026-11-08", 2.0, 1.0)
+    assert s["codex"]["reason"] == "no-records" and s["codex"]["records_from"] is None
+    assert s["codex"]["current"]["amount"] is None and s["codex"]["previous"]["amount"] is None
+    text = w.md()
+    assert "not enough to compare" in text and "2026-11-08" in text and "no spend found" in text
+
+
+def test_6_nothing_this_month_or_nothing_last_month(w):
+    w.spend("2026-11-02", 1)
+    w.spend("2026-10-02", 1, host="copilot")
+    w.spend("2026-12-02", 1, host="copilot")
+    w.spend("2026-12-02", 1, host="codex")
+    s = w.json()["spend"]
+    assert s["claude"]["reason"] == "no-records" and s["claude"]["current"]["amount"] is None
+    assert s["copilot"]["reason"] == "no-records" and s["copilot"]["previous"]["amount"] is None
+    assert s["codex"]["reason"] == "records-start-late" and s["codex"]["previous"]["amount"] is None
+
+
+def test_7_not_yet_priced(w):
+    usual(w)
+    w.unpriced("2026-11-05T10:00:00Z", "p1")
+    w.unpriced("2026-12-05T10:00:00Z", "p2")
+    w.unpriced(None, "p3")
+    got = w.json()
+    c = got["spend"]["claude"]
+    assert (c["previous"]["not_yet_priced"], c["current"]["not_yet_priced"]) == (1, 1)
+    assert c["change"] == 5.0 and any("priced" in x for x in got["warnings"])
+
+
+def test_8_hoppers_workers_are_not_counted_and_that_is_said(w):
+    usual(w)
+    assert not any("hopper" in x for x in w.json()["warnings"])
+    w.hopper(w.repo, "001-01", "2026-12-05")
+    got = w.json()
+    assert got["spend"]["claude"]["current"]["amount"] == 30.0
+    assert any("acme/shop" in x and "gauge report" in x for x in got["warnings"])
+    assert any("hopper" in x and "read" in x and "1 " in x for x in got["warnings"])
+    w.hopper(w.repo, "001-01", "2026-09-05")
+    assert not any("gauge report" in x for x in w.json()["warnings"])
+
+
+def test_9_10_markdown(w):
+    usual(w)
+    w.spend("2026-12-02", 1.5, project="acme/a|b", activity="fix")
+    w.spend("2026-11-02", 5, host="copilot")
+    text = w.md()
+    assert text.split("\n")[0] == "# gauge review: 2026-12 next to 2026-11"
+    assert "through 2026-12-27" in text and "Claude Code" in text and "Copilot CLI" in text
+    assert "| total | $31.50 | $25.00 | +$6.50 (+26.0%) |" in text
+    assert "| acme/shop | implement | $20.00 | $5.00 | +$15.00 (+300.0%) |" in text
+    assert "| acme/shop | review | $10.00 | $20.00 | -$10.00 (-50.0%) |" in text
+    assert "acme/a\\|b" in text and "(new)" in text and "5.0 credits" in text
+    assert "logs" in text and "this computer" in text and "delete" in text
+    assert w.md("--md") == text
+
+
+def test_11_no_list_of_projects_or_no_costs(w):
+    (w.tmp / "cost.py").write_text("raise SystemExit('broken')\n")
+    done = w.gauge()
+    assert done.returncode == 2 and done.stdout == "" and "broken" in done.stderr
+    w.env["GAUGE_CONFIG"] = str(w.tmp / "nowhere.json")
+    done = w.gauge()
+    assert done.returncode == 2 and done.stdout == "" and "registry" in done.stderr
+
+
+def test_12_gauge_spend_stays_as_it_is(w):
+    usual(w)
+    text = w.md(command="spend")
+    assert text.startswith("## Claude Code: $55.00 (3 session(s))\n")
+    assert "| acme/shop | review | $30.00 | 54.5% | 2 | 2 |" in text
+
+=== acceptance/test_026_02.py
+"""026-02: what a finished slice costs in each release."""
+
+import pytest
+from review_support import World, slices, spec
+
+
+@pytest.fixture
+def w(tmp_path):
+    world = World(tmp_path)
+    world.repo = world.project()
+    spec(world.repo, "001", "alpha")
+    return world
+
+
+def done(w, *amounts, **more):
+    slices(w.repo, **{f"s001_{n:02d}": "done" for n in range(1, len(amounts) + 1)})
+    for n, amount in enumerate(amounts, 1):
+        w.spend("2026-09-02", amount, slice_id=f"001-{n:02d}", **more)
+
+
+def test_1_2_3_average_and_far_above(w):
+    done(w, 1, 1, 1, 4)
+    w.spend("2026-12-02", 5, slice_id="001-04", activity="fix")
+    (r,) = w.json()["slice_costs"]
+    assert (r["project"], r["release"], r["finished"], r["no_cost"], r["hopper"]) == ("acme/shop", "alpha", 4, [], [])
+    assert r["hosts"] == {"claude": {
+        "unit": "usd", "counted": 4, "average": 3.0, "reason": None, "outside": 0, "evidence": {"tag": 1.0},
+        "far_above": [{"slice": "001-04", "amount": 9.0, "times": 3.0}]}}
+    assert w.json("--month", "2026-05")["slice_costs"] == [r]
+
+
+@pytest.mark.parametrize("last, listed", [(3, []), (3.01, [{"slice": "001-04", "amount": 3.01, "times": 2.0}])])
+def test_3_twice_the_average_is_not_far_above(w, last, listed):
+    done(w, 1, 1, 1, last)
+    assert w.json()["slice_costs"][0]["hosts"]["claude"]["far_above"] == listed
+
+
+def test_1_projects_and_releases_apart(w):
+    done(w, 1)
+    spec(w.repo, "002", "beta")
+    slices(w.repo, s002_01="ready")
+    other = w.project("acme/api")
+    spec(other, "001", "alpha")
+    slices(other, s001_01="done")
+    w.spend("2026-12-02", 50, slice_id="001-01", project="acme/api")
+    got = w.json()["slice_costs"]
+    assert [(r["project"], r["release"], r["hosts"]["claude"]["counted"]) for r in got] == [
+        ("acme/shop", "alpha", 1), ("acme/api", "alpha", 1)]
+
+
+def test_2_hosts_apart(w):
+    done(w, 1, 2, 3)
+    done(w, 1000, 2000, 3000, host="codex")
+    hosts = w.json()["slice_costs"][0]["hosts"]
+    assert {h: (x["unit"], x["average"]) for h, x in hosts.items()} == {"claude": ("usd", 2.0), "codex": ("tokens", 2000.0)}
+
+
+def test_4_too_few(w):
+    done(w, 1, 9)
+    c = w.json()["slice_costs"][0]["hosts"]["claude"]
+    assert (c["counted"], c["average"], c["reason"], c["far_above"]) == (2, None, "too-few-slices", [])
+    assert "not enough: 2 of the 3 needed" in w.md()
+    done(w, 0, 0, 3)
+    c = w.json()["slice_costs"][0]["hosts"]["claude"]
+    assert (c["counted"], c["reason"]) == (3, None) and c["average"] == pytest.approx(13 / 3)
+
+
+def test_5_6_7_what_is_not_in_the_average(w):
+    done(w, 1, 2, 3)
+    slices(w.repo, s001_04="done", s001_05="done", s001_06="ready")
+    w.hopper(w.repo, "001-05", "2026-10-05")
+    w.spend("2026-12-02", 10, slice_id="001-05")
+    w.spend("2026-12-02", 20, slice_id="001-06")
+    w.spend("2026-12-02", 40, spec="001", source="file")
+    w.spend("2026-12-02", 2, slice_id="001-01", source="request")
+    (r,) = w.json()["slice_costs"]
+    assert (r["finished"], r["no_cost"], r["hopper"]) == (5, ["001-04"], ["001-05"])
+    c = r["hosts"]["claude"]
+    assert c["counted"] == 3 and c["average"] == pytest.approx(8 / 3) and c["outside"] == 70.0
+    assert c["evidence"] == {"tag": 0.75, "request": 0.25}
+    text = w.md()
+    assert "001-04" in text and "001-05" in text and "gauge report" in text and "$70.00" in text
+
+
+def test_7_costs_of_nothing(w):
+    done(w, 0, 0, 0)
+    c = w.json()["slice_costs"][0]["hosts"]["claude"]
+    assert (c["average"], c["far_above"], c["evidence"]) == (0, [], {})
+
+
+def test_8_finished_in_no_release(w):
+    spec(w.repo, "002", None)
+    slices(w.repo, s002_01="done", s002_02="done")
+    got = w.json()
+    assert got["slice_costs"] == [] and any("acme/shop" in x and "2 " in x and "release" in x for x in got["warnings"])
+    assert "No release has a finished slice." in w.md()
+
+
+def test_9_10_markdown(w):
+    done(w, 1, 1, 1, 9)
+    text = w.md()
+    assert "## What a finished slice costs" in text and text.startswith("# gauge review: 2026-12 next to 2026-11\n")
+    assert "| acme/shop | alpha | Claude Code | 4 of 4 | $3.00 | 001-04 $9.00 (3.0×) |" in text
+    w.lines.clear()
+    done(w, 1, 1, 1, 1)
+    assert "| acme/shop | alpha | Claude Code | 4 of 4 | $1.00 | — |" in w.md()
+
+
+def test_5_the_logs_of_its_building_are_gone(w):
+    done(w, 1, 1, 1)
+    slices(w.repo, s001_04="done")
+    w.commit(w.repo, "2026-09-01")  # the first record is of the next day
+    slices(w.repo, s001_05="done")
+    w.commit(w.repo, "2026-12-01")
+    w.spend("2026-12-02", 6, slice_id="001-04")
+    w.spend("2026-12-02", 4, slice_id="001-05")
+    (r,) = w.json()["slice_costs"]
+    c = r["hosts"]["claude"]
+    assert r["finished"] == 5 and r["no_cost"] == ["001-01", "001-02", "001-03", "001-04"]
+    assert (c["counted"], c["reason"], c["outside"]) == (1, "too-few-slices", 9.0)
+
+
+def test_8_not_yet_priced(w):
+    done(w, 1, 2, 3)
+    w.unpriced("2026-12-05T10:00:00Z", "p1")
+    got = w.json()
+    assert got["slice_costs"][0]["hosts"]["claude"]["average"] == 2.0
+    assert any("acme/shop" in x and "priced" in x and "slice" in x for x in got["warnings"])
+
+=== acceptance/test_026_03.py
+"""026-03: how good the forecast was."""
+
+import shutil
+from datetime import date, timedelta
+
+import pytest
+from review_support import World, plan, slices, spec
+
+DAYS = ("2026-10-10", "2026-10-20", "2026-11-05", "2026-11-20")
+
+
+@pytest.fixture
+def w(tmp_path):
+    return World(tmp_path)
+
+
+def shipped(w, target=None, days=DAYS, start="2026-10-01", pid="acme/shop", **more):
+    """A release whose slices were done on `days`; its plan was marked shipped five days later."""
+    repo = w.project(pid, **({"releases": {"alpha": target}} if target else {}), **more)
+    spec(repo, "001", "alpha")
+    plan(repo, "alpha", "committed")
+    slices(repo, **{f"s001_{n:02d}": "ready" for n in range(1, len(days) + 1)})
+    w.commit(repo, start)
+    for n, day in enumerate(days, 1):
+        slices(repo, **{f"s001_{n:02d}": "done"})
+        w.commit(repo, day)
+    plan(repo, "alpha", "shipped")
+    w.commit(repo, str(date.fromisoformat(days[-1]) + timedelta(days=5)))
+    return repo
+
+
+def test_2_3_5_7_8_9_the_example(w):
+    shipped(w, {"deadline": "2026-11-10"})
+    got = w.json()["forecasts"]
+    assert got["releases"] == [{
+        "project": "acme/shop", "release": "alpha", "deadline": "2026-11-10", "appetite_window": None,
+        "finished": "2026-11-20", "reason": None, "days_late": 10,
+        "two_weeks": {"day": "2026-11-06", "forecast": "at_risk", "reason": "pace", "right": True},
+        "four_weeks": {"day": "2026-10-23", "forecast": "on_track", "reason": "pace", "right": False}}]
+    assert got["summary"] == {"two_weeks": {"right": 1, "wrong": 0, "no_call": 0},
+                              "four_weeks": {"right": 0, "wrong": 1, "no_call": 0}}
+    assert w.json("--month", "2026-05")["forecasts"] == got
+    text = w.md()
+    assert "## How good the forecast was" in text
+    assert ("| acme/shop | alpha | 2026-11-10 | 2026-11-20 (10 days late) | on_track (pace): wrong "
+            "| at_risk (pace): right |") in text
+    assert "Two weeks before: 1 right, 0 wrong, 0 without a call." in text
+
+
+@pytest.mark.parametrize("deadline, late, words", [
+    ("2026-11-25", -5, "5 days early"), ("2026-11-20", 0, "on the day"), ("2026-11-19", 1, "1 day late")])
+def test_3_7_early_late_and_on_the_day(w, deadline, late, words):
+    shipped(w, {"deadline": deadline})
+    (r,) = w.json()["forecasts"]["releases"]
+    assert r["days_late"] == late and r["four_weeks"]["forecast"] == "on_track"
+    assert r["four_weeks"]["right"] is (late <= 0)
+    assert f"2026-11-20 ({words})" in w.md()
+
+
+@pytest.mark.parametrize("deadline", ["2026-11-10", "2026-11-25"])
+def test_5_the_same_as_gauge_status_said_then(w, deadline):
+    repo = shipped(w, {"deadline": deadline})
+    (r,) = w.json()["forecasts"]["releases"]
+    then = w.tmp / "then"
+    shutil.copytree(repo, then)
+    w.projects = [{"id": "acme/shop", "path": str(then), "deadline": deadline}]
+    for key in ("four_weeks", "two_weeks"):
+        day = r[key]["day"]
+        sha = w.git(repo, "rev-list", "-1", f"--before={day}T23:59:59Z", "HEAD").strip()
+        w.git(then, "checkout", "-q", sha)
+        (p,) = w.json(command="status", today=day)["projects"]
+        assert [(x["forecast"], x["reason"]) for x in p["releases"]] == [(r[key]["forecast"], r[key]["reason"])]
+
+
+def test_5_long_ago(w):
+    shipped(w, {"deadline": "2026-01-10"}, days=("2025-12-10", "2025-12-20", "2026-01-05", "2026-01-20"), start="2025-12-01")
+    (r,) = w.json()["forecasts"]["releases"]
+    assert r["finished"] == "2026-01-20"
+    assert (r["four_weeks"]["forecast"], r["two_weeks"]["forecast"]) == ("on_track", "at_risk")
+
+
+def test_3_the_last_time_that_all_were_done(w):
+    repo = shipped(w, {"deadline": "2026-11-25"})
+    slices(repo, s001_02="ready")
+    w.commit(repo, "2026-12-01")
+    slices(repo, s001_02="done")
+    w.commit(repo, "2026-12-03")
+    (r,) = w.json()["forecasts"]["releases"]
+    assert (r["finished"], r["days_late"]) == ("2026-12-03", 8)
+
+
+def test_4_the_end_is_not_known(w):
+    target = {"deadline": "2026-11-25"}
+    repo = shipped(w, target)
+    slices(repo, s001_05="ready")
+    w.commit(repo, "2026-12-01")
+    empty = w.project("acme/empty", releases={"alpha": target})
+    plan(empty, "alpha", "shipped")
+    w.commit(empty, "2026-11-01")
+    once = w.project("acme/once", releases={"alpha": target})
+    spec(once, "001", "alpha")
+    plan(once, "alpha", "shipped")
+    slices(once, s001_01="done")
+    w.commit(once, "2026-11-01")
+    bare = w.project("acme/bare", releases={"alpha": target})
+    shutil.copytree(once / "docs", bare / "docs")
+    shutil.rmtree(bare / ".git")
+    got = w.json()["forecasts"]
+    assert [r["reason"] for r in got["releases"]] == ["open-slices", "no-slices", "no-history", "no-history"]
+    for r in got["releases"]:
+        assert [r[k] for k in ("finished", "days_late", "two_weeks", "four_weeks")] == [None] * 4
+    assert got["summary"]["two_weeks"] == {"right": 0, "wrong": 0, "no_call": 0}
+
+
+def test_6_no_date_for_the_release(w):
+    shipped(w, deadline="2027-03-01")
+    got = w.json()["forecasts"]
+    (r,) = got["releases"]
+    assert (r["deadline"], r["finished"], r["days_late"]) == (None, "2026-11-20", None)
+    assert r["two_weeks"] == {"day": "2026-11-06", "forecast": "advancing", "reason": None, "right": None}
+    assert got["summary"]["two_weeks"] == {"right": 0, "wrong": 0, "no_call": 1}
+    text = w.md()
+    assert "advancing" in text and "no call" in text and '"releases"' in text
+
+
+def test_6_not_enough_history(w):
+    shipped(w, {"deadline": "2026-11-25"}, days=("2026-11-10", "2026-11-20"), start="2026-11-06")
+    (r,) = w.json()["forecasts"]["releases"]
+    assert (r["four_weeks"]["forecast"], r["four_weeks"]["reason"]) == ("unknown", "no-slices")
+    assert (r["two_weeks"]["forecast"], r["two_weeks"]["reason"]) == ("unknown", "insufficient-history")
+
+
+def test_7_an_appetite_promises_nothing(w):
+    shipped(w, {"appetiteWindow": "2026-11-01"})
+    (r,) = w.json()["forecasts"]["releases"]
+    assert (r["appetite_window"], r["days_late"]) == ("2026-11-01", None)
+    assert [(r[k]["forecast"], r[k]["right"]) for k in ("four_weeks", "two_weeks")] == [
+        ("within-appetite", None), ("over-appetite", None)]
+
+
+@pytest.mark.parametrize("bad", [{"alpha": {"deadline": "2026-02-30"}}, {"alpha": {"appetiteWindow": "soon"}}, {"alpha": "2026-11-10"}, ["alpha"]])
+def test_1_bad_dates(w, bad):
+    w.project(releases=bad)
+    done = w.gauge()
+    assert done.returncode == 2 and done.stdout == "" and "acme/shop" in done.stderr
+    assert isinstance(bad, list) or "alpha" in done.stderr
+
+
+def test_1_gauge_status_stays_as_it_is(w):
+    shipped(w, deadline="2026-12-31")
+    before = w.md(command="status")
+    w.projects[0]["releases"] = {"alpha": {"deadline": "2026-11-10"}}
+    assert w.md(command="status") == before
+
+
+def test_2_10_nothing_has_shipped(w):
+    plan(w.project(), "alpha", "committed")
+    assert w.json()["forecasts"]["releases"] == []
+    text = w.md()
+    assert "No release has shipped." in text and text.startswith("# gauge review: 2026-12 next to 2026-11\n")
+
+
+def test_11_a_release_without_a_plan(w):
+    shipped(w, {"deadline": "2026-11-10"})
+    w.projects[0]["releases"]["alhpa"] = {"deadline": "2026-11-10"}
+    assert any("alhpa" in x for x in w.json()["warnings"])
+
+=== docs/specs/026-month-end-review/slice-01-month-next-to-month.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: This month's spending next to last month's
+
+## Acceptance Criteria
+
+1. `gauge review --json` prints `{"v": 1, "month", "previous", "so_far", "through", "spend", "warnings"}` and exits 0. On 2026-12-27 `month` is `2026-12`,
+   `previous` is `2026-11`, `so_far` is `true` and `through` is `2026-12-27`.
+2. `--month 2026-11` compares 2026-11 with 2026-10; `so_far` is `false` and `through` is `2026-11-30`. For `2026-01` the previous month is `2025-12`.
+   A month after the current one (`2027-01`), and text that isn't a month (`2026-13`, `2026-1`, `December`, empty), exit 2, name the value on stderr and print nothing on stdout.
+3. A record belongs to the month of its `at` in UTC: `2026-11-30T23:59:59Z` is November, `2026-12-01T00:00:00Z` is December, and
+   `2026-12-01T00:30:00+01:00` is November. A record whose `at` can't be read as a time is in neither month, and a warning gives the number of such records.
+4. `spend` has the keys `claude`, `copilot` and `codex`, each with `unit`, `current`, `previous`, `change`, `reason`, `records_from`,
+   `up`, `down`, `more`, `unattributed` and `activity_sources`.
+   `current` and `previous` are `{"amount", "sessions", "not_yet_priced"}`. $30.00 now and $25.00 before give a `change` of `5.0`. No figure covers two hosts.
+   One host with two units in these months exits 2, as in `gauge spend`.
+5. `up` and `down` list `{"project", "activity", "current", "previous", "change"}` for each pair of project and activity, the largest change by amount first, with ties
+   in the order of project and then activity. Each has at most five entries; `more` is how many changed pairs were left out of both. With six pairs up, five are listed and `more` is `1`.
+   A pair without a change isn't listed. A pair that only one of the months has counts as 0 in the other, as the host's records cover both. No project or activity reads `unattributed`.
+   So that a guess doesn't look certain, `activity_sources` gives the shares of the current month's evidence for the activity, as `gauge spend` does, and `unattributed` the share of its amount
+   that has no project, from 0 to 1. Both are in the markdown; without an amount they are `{}` and `null`.
+6. **Not enough to go on.** `records_from` is the day of the host's first record of all, or `null`. The comparison is not made, so `change` is `null` and `up` and `down` are empty,
+   and `reason` says why:
+   - `no-records`: the host has no record in one of the two months. The `amount` of that month is `null`, not 0.
+   - `records-start-late`: the host's first record is on the 8th of the previous month or later. A first record on 2026-11-07 is compared, one on 2026-11-08 isn't.
+     The amounts that are known are still shown. This reason goes before `no-records` if the host has records in the current month.
+
+   Otherwise `reason` is `null`.
+7. A session that the host hasn't priced yet is counted in `not_yet_priced` of the month of its `at`, and never as an amount. If it has no readable time, a warning gives the number.
+8. If the log of the lean hopper, `hopper/log.jsonl` in the shared `.git` folder of a listed project, has a `start` or `end` line in one of the two months, a warning names the project and
+   says that what hopper's workers cost isn't counted here and is in `gauge report`. Without that log there is no such warning. Lines of it that can't be read are counted in a warning, and the rest is used.
+9. The markdown, with `--md` or without, shows the same. Its first line is `# gauge review: 2026-12 next to 2026-11`. A month that isn't over is
+   marked with `through 2026-12-27`. Each host has its own heading, and this row: `| total | $30.00 | $25.00 | +$5.00 (+20.0%) |`. A changed pair reads
+   `| acme/shop | implement | $20.00 | $5.00 | +$15.00 (+300.0%) |`, a smaller one has `-$10.00 (-50.0%)`, and one with nothing before has `(new)` in place of the percentage.
+   Amounts read as in `gauge spend`: `$1.50`, `5.0 credits`, `9,000 tokens`. A `|` in a name is escaped. A comparison that isn't made says `not enough to compare` and why, with
+   the day that the records begin, and an unknown amount reads `no spend found`.
+10. The markdown always says that only the logs still on this computer are counted, and that a host may delete old ones.
+11. Without a list of projects, or if `cost.py` can't be run, it exits 2 with the message that `gauge spend` gives, and prints nothing on stdout.
+12. The output of `gauge spend` doesn't change. The README, `docs/architecture.md` and `skills/gauge/SKILL.md` describe `gauge review`; the README also says that
+    Claude Code deletes old logs after a time that its setting `cleanupPeriodDays` gives, and that a month must still be there to be compared.
+
+=== docs/specs/026-month-end-review/slice-02-cost-of-a-finished-slice.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+needs: 026-01
+---
+
+# 026-02: What a finished slice costs in each release
+
+## Acceptance Criteria
+
+1. `gauge review --json` also has `slice_costs`: a list with one entry for each release that has a finished slice, `{"project", "release", "finished", "hosts", "no_cost", "hopper"}`,
+   in the order of the list of projects and then by release. Finished means that the slice's status is `done` now; `finished` is their number. Two projects with a release of
+   the same name have an entry each. A release without a finished slice has none. `--month` doesn't change this list.
+2. What a slice cost on a host is the sum of all records tied to it as in `gauge spend`, of any month and activity. `hosts` has only the hosts with a record tied to the
+   release, each with `{"unit", "counted", "average", "reason", "far_above", "outside", "evidence"}`. `counted` is the number of finished slices with a cost on that host, and
+   `average` is their sum divided by `counted`. Slices of $1, $1, $1 and $9 have an average of `3.0`. A slice that has both dollars and tokens counts for each host on its own.
+3. `far_above` lists `{"slice", "amount", "times"}` for the counted slices that cost more than twice the average, the most expensive first; `times` is the amount divided by the average,
+   to one decimal. With $1, $1, $1 and $3 the average is $1.50 and nothing is listed; with $1, $1, $1 and $3.01, the last one is, with `times` `2.0`.
+4. **Not enough to go on.** With fewer than three counted slices `average` is `null`, `reason` is `too-few-slices` and `far_above` is empty. With three there is an average, and `reason` is `null`.
+5. A finished slice without a cost on any host is in `no_cost`, and in no average. It is never counted as 0. If git says that a slice was done on a day before the host's first record of all, the logs of its building are gone:
+   it has no cost on that host, and what is tied to it, such as a later fix, is in `outside`.
+6. A finished slice with a `start` or `end` line in the lean hopper's log (as in 026-01, criterion 8) is in `hopper`, in no average and not in `no_cost`, also if sessions are tied to it.
+7. `outside` is what is tied to the release on that host but to none of the counted slices: open slices, those in `hopper`, and records with a spec but no slice. It can be 0.
+   `evidence` gives the share of the counted slices' cost that rests on each `item_source`, as `item_sources` of `gauge spend` does: `{"tag": 0.75, "request": 0.25}`. It is `{}` if the cost is 0.
+   With an average of 0, nothing is far above.
+8. The number of finished slices in no release is in a warning for each project, if it isn't 0. So is, for each project, the number of sessions that the host hasn't priced yet,
+   which says that they can't be tied to a slice and that costs may be too low.
+9. The markdown has the heading `## What a finished slice costs`, and for each release and host a row
+   `| acme/shop | alpha | Claude Code | 4 of 4 | $3.00 | 001-04 $9.00 (3.0×) |`: counted of finished, average, and far above, with `—` if there is none. In place of an average that isn't known it says
+   `not enough: 2 of the 3 needed`. The slices in `no_cost` and `hopper` are named, those of hopper with a pointer to `gauge report`, and `outside` and `evidence` are shown.
+   If no release has a finished slice, it says `No release has a finished slice.`
+10. The section of 026-01 doesn't change. The README and `skills/gauge/SKILL.md` describe the new one.
+
+=== docs/specs/026-month-end-review/slice-03-how-good-the-forecast-was.md
+---
+status: ready
+tests: acceptance/test_026_03.py
+needs: 026-01
+---
+
+# 026-03: How good the forecast was
+
+## Acceptance Criteria
+
+1. A project in the list of projects may have `"releases": {"alpha": {"deadline": "2026-11-25"}}`, with `deadline`, `appetiteWindow` or both for each release. The values follow the rules of the
+   project's own: a day as `YYYY-MM-DD`, or `unknown`. Any other value (`"2026-02-30"`, `"soon"`), and a `releases` or an entry in it that isn't an object, exits 2 with a message that names the project, and the
+   release if there is one. A list without `releases` works as before, and `gauge status` prints the same with and without it.
+2. `gauge review --json` also has `forecasts`: `{"summary", "releases"}`. `releases` has one entry for each release whose plan is `shipped`,
+   `{"project", "release", "deadline", "appetite_window", "finished", "reason", "days_late", "two_weeks", "four_weeks"}`, in the order of the list of projects and then by release.
+   Releases with another status have none. The two dates are those of criterion 1, or `null`. `--month` doesn't change this list.
+3. `finished` is the day (UTC) of the commit since which all slices of the release have been done, as git shows it: if a finished release had a slice reopened or added, the day on which that one was done.
+   It is not the day on which the plan was marked `shipped`. `days_late` is `finished` minus `deadline` in days: `-5` for 2026-11-20 with 2026-11-25, `0` on the day itself,
+   and `null` without a day in `deadline`.
+4. If the day isn't known, `finished`, `days_late`, `two_weeks` and `four_weeks` are `null`, and `reason` says why: `no-slices`; `open-slices` (a slice isn't done now); `no-history` (no git repository, or git
+   never shows the release unfinished, as in a shallow clone). Otherwise `reason` is `null`.
+5. `two_weeks` and `four_weeks` are `{"day", "forecast", "reason", "right"}` for the days 14 and 28 days before `finished`. `forecast` and `reason` are what `gauge status` would have said at the
+   end of that day (UTC) for the release while it was open, with only the commits there were by then, and with the dates of criterion 1 as its target. Nothing that was committed later has
+   an influence. This holds for a release that ended long ago too, such as 200 days.
+6. Without dates for the release, it is the forecast without a target: `advancing` or `stalled`, which is no call (ADR-0018). The project's own `deadline` is not used in its place. If git didn't have the release yet on that day, or not for long enough, it is `unknown` with the
+   reason that `gauge status` gives (`no-slices`, `insufficient-history`).
+7. `right` is `true` for `on_track` if `finished` is on the deadline or before, and for `at_risk` if it is after. It is `false` if it is the other way round, and `null` for every other forecast.
+8. `summary` has `two_weeks` and `four_weeks`, each with `{"right", "wrong", "no_call"}`: how many of the releases with a `finished` day had such a forecast. There is no percentage.
+9. Example: four slices, planned on 2026-10-01 and done on 10-10, 10-20, 11-05 and 11-20. With the deadline 2026-11-10, `finished` is `2026-11-20` and `days_late` is `10`; `four_weeks` is
+   `on_track` on 2026-10-23, which is wrong, and `two_weeks` is `at_risk` on 2026-11-06, which is right. With 2026-11-25 both are `on_track` and right.
+10. The markdown has the heading `## How good the forecast was`, and for each release a row
+    `| acme/shop | alpha | 2026-11-10 | 2026-11-20 (10 days late) | on_track (pace): wrong | at_risk (pace): right |`: deadline, end, four weeks before, two weeks before. It says `5 days early` or
+    `on the day` where that is so, `1 day` for one, and `no call` in place of right or wrong. What isn't known is said with its reason. A release without dates gets a hint on what to add to the list of projects.
+    The summary reads `Two weeks before: 1 right, 0 wrong, 0 without a call.` If no release has shipped, it says `No release has shipped.`
+11. A release in the list of projects that has no plan file gives a warning in `gauge review` that names it.
+12. The section of 026-01 doesn't change. The README and `skills/gauge/SKILL.md` describe the new section and `releases` in the list of projects, and that gauge doesn't know what a deadline was before it was changed.
+    The sentences on "parked" in the README, `docs/architecture.md` and `docs/product-vision.md` say that `gauge review` looks back on forecasts.
+
+=== docs/specs/026-month-end-review/spec.md
+---
+status: ready
+---
+
+# 026: The month-end review
+
+## Why
+
+At the end of each month the owner looks back, mostly by hand in a spreadsheet. `gauge review` answers the three questions they ask there:
+where did spending change, what does a finished slice cost, and were the forecasts any good.
+
+## Slices, in order
+
+1. **026-01**: the command, with this month's spending next to last month's and what changed the most.
+2. **026-02**: what a finished slice costs on average in each release, and which ones were far above that. Needs 01.
+3. **026-03**: for shipped releases, the forecast two and four weeks before the end, next to the real end. Needs 01, not 02.
+
+## The command
+
+`gauge review [--month YYYY-MM] [--json | --md]`. Markdown is the default, `--json` the contract (ADR-0021). It prints one section for each slice
+that is built. `--month` moves the first section only; the other two always cover every release that gauge can see. A hidden `--today YYYY-MM-DD`
+sets the day, as in `gauge status`; the tests use it.
+
+## Rules for all three
+
+- Claude Code in USD, Copilot CLI in credits, Codex in tokens: each has its own figures, and nothing is converted or added across them (ADR-0022).
+- What isn't known is `null` in the JSON with a `reason` beside it, and words in the markdown. It is never 0 (ADR-0012, ADR-0022).
+- Spending comes from the session logs through `cost.py`, tied to slices as `gauge spend` does it (ADR-0022).
+- Days and months are in UTC, as `--by month` and `gauge status` have them.
+- Read only: nothing is written but gauge's own cache.
+
+## What was chosen, and can be changed by editing this plan
+
+- One command with three sections, as the three questions are asked together.
+- Changes are ranked by amount, not by percentage, for each pair of project and activity (what `gauge spend` shows by default), five up and five down.
+- Last month counts as known only if the host's records begin by its 7th day.
+- An average needs three finished slices with a known cost. "Far above" is more than twice the average.
+- A slice that the lean hopper worked on is left out of the average and named. Its workers' cost is only in `gauge report`, and ADR-0025 says that the
+  two aren't added up. The part from the session logs alone would make it look cheap.
+- **The deadline of a shipped release is written into the list of projects, for each release.** Today there is one deadline for each project. It moves on
+  to the next release, and gauge keeps no record of what it was, so judging an old release by it would give a wrong answer that looks right.
+- A forecast is right or wrong only if it was `on_track` or `at_risk`. The others promise nothing (ADR-0018).
+
+The vision, the README and the architecture page call forecasts "parked": nothing new is built on them. That is a document and not a decision, ADR-0019 keeps forecasts in
+scope, and the owner now asks for this. 026-03 changes those sentences.
+
+## Not in this plan
+
+- Any change to what `gauge spend`, `gauge status`, `gauge statusline` and `gauge report` print.
+- Budgets, charts, export to a spreadsheet, a forecast of next month, and a record of its own of past months or past forecasts.
+
+## What doesn't count
+
+| Case | Example | What happens |
+|---|---|---|
+| Logs deleted from the middle | the host removed one old session, and an older one is still there | can't be seen; the report always says that it counts only the logs still on this computer |
+| Costs that can't be seen for one slice | hopper built it on another computer; or its first sessions were deleted and later ones not | the slice counts with what is there, so its cost is too low; the README says so |
+| A slice that was dropped, not done | a shipped release has a slice with the status `draft` | the release has open slices, so its end isn't known; deleting the slice or moving it to another release solves it |
+| A part of the month is compared with a whole one | on December 10, with all of November | shown as it is, with the day it counts to; nothing is scaled up |
+| Local time | a call at 00:30 on December 1 in Paris | is in November, as in `gauge spend --by month` |
+| A session tied to the wrong slice | only the text of the request named it | counted; the shares of the evidence are shown |
+| Spending on a slice after it was done | a fix in a later session tied to 001-02 | is part of what 001-02 cost |
+| A deadline that was moved | it was December 1, and later December 15 | the one in the list of projects counts |
+| Rewritten git history | a rebase gave all commits today's date | the dates that git has now are used |
+| A plan marked `shipped` before its last slice was done | shipped on the 1st, last slice on the 5th | the end is the 5th, and the forecast is the one for an open release |
+

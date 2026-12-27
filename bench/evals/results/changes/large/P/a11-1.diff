@@ -1,0 +1,871 @@
+=== acceptance/doctor_world.py
+"""Helpers for the acceptance tests of spec 026: invented projects, a stand-in `gh`, `jig` and
+`cost.py`, and `gauge` run as a user runs it. Nothing here reads real logs or a network."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GH = """#!{python} -I
+import json, os, pathlib, sys
+here = pathlib.Path({here!r})
+with (here / "gh-calls").open("a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+answers = json.loads((here / "gh-answers").read_text())
+asked = sys.argv[1:] + [os.getcwd().replace("acme-", "acme/")]
+repo = next((r for r in answers if any(r and r in a for a in asked)), "")
+out, err, code = answers[repo]
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.exit(code)
+"""
+
+
+def record(session, cwd, host="claude", project=None, **more):
+    unit = {"claude": "usd", "copilot": "credits", "codex": "tokens"}[host]
+    return {"v": 1, "kind": "spend", "host": host, "session": session, "cwd": str(cwd),
+            "at": "2026-03-01T10:00:00.000Z", "amount": 1.0, "unit": unit, "model": None,
+            "agent": None, "skill": None, "project": project, "activity": None,
+            "activity_source": "none", "release": None, "spec": None, "slice": None,
+            "item_source": "none", "run_id": None, "branch": "main", **more}
+
+
+def unpriced(session, cwd, host="claude"):
+    return {"v": 1, "kind": "unpriced", "host": host, "session": session, "cwd": str(cwd),
+            "at": "2026-03-01T10:00:00.000Z", "project": None, "branch": "main"}
+
+
+class World:
+    """A computer on which everything is fine, until a test breaks something."""
+
+    def __init__(self, tmp):
+        self.tmp = Path(os.path.realpath(tmp))
+        self.bin, self.home = self.tmp / "bin", self.tmp / "home"
+        self.bin.mkdir()
+        self.home.mkdir()
+        (self.bin / "git").symlink_to(shutil.which("git"))
+        self.config = self.tmp / "config.json"
+        self.entries, self.sessions = [], []
+        self.command("gh", GH.format(python=sys.executable, here=str(self.tmp)))
+        self.gh()
+        self.env = {"PATH": str(self.bin), "HOME": str(self.home), "GAUGE_CONFIG": str(self.config),
+                    "GAUGE_COST_PY": str(self.tmp / "cost.py"), "PYTHONPATH": str(ROOT),
+                    "XDG_CACHE_HOME": str(self.tmp / "cache"), "PYTHONDONTWRITEBYTECODE": "1",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+                    "PYTHONUTF8": "1"}
+
+    def command(self, name, text):
+        (self.bin / name).write_text(text)
+        (self.bin / name).chmod(0o755)
+
+    def gh(self, out="[]", err="", code=0, **by_repo):
+        """What `gh` answers; `by_repo` has other answers for some, as `acme__api=(…)`."""
+        answers = {k.replace("__", "/"): v for k, v in by_repo.items()}
+        (self.tmp / "gh-answers").write_text(json.dumps({**answers, "": (out, err, code)}))
+
+    def gh_calls(self):
+        path = self.tmp / "gh-calls"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def jig(self, out, code=0):
+        self.command("jig", f"#!{sys.executable} -I\nimport sys\n"
+                            f"sys.stdout.write({out!r})\nsys.exit({code})\n")
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True,
+                       env=self.env)
+
+    def project(self, pid, git=True, origin=True, slices=("done", "ready"), session=True):
+        """A project on the list, with one spec, a repository on GitHub and one session."""
+        folder = self.tmp / "code" / pid.replace("/", "-")
+        folder.mkdir(parents=True)
+        if git:
+            self.git(folder, "init", "-q")
+            if origin:
+                self.git(folder, "remote", "add", "origin", f"https://github.com/{pid}.git")
+        if slices:
+            spec = folder / "docs" / "specs" / "001-cart"
+            spec.mkdir(parents=True)
+            (spec / "spec.md").write_text("---\nstatus: ready\n---\n# Cart\n")
+            for n, status in enumerate(slices, 1):
+                (spec / f"slice-{n:02}-part.md").write_text(f"---\nstatus: {status}\n---\n# P\n")
+        self.entries.append({"id": pid, "path": str(folder)})
+        if session:
+            self.sessions.append(record(f"s-{pid}", folder))
+        return folder
+
+    def run(self, *args, command="doctor", config=None, cost=None):
+        text = json.dumps({"version": 1, "projects": self.entries}) if config is None else config
+        if config is not False:
+            self.config.write_text(text)
+        lines = "".join(json.dumps(r) + "\n" for r in self.sessions)
+        (self.tmp / "cost.py").write_text(
+            f"import sys\nsys.stdout.write({lines!r})\n" if cost is None else cost)
+        return subprocess.run([sys.executable, "-m", "gauge", command, *args], cwd=self.tmp,
+                              env=self.env, capture_output=True, encoding="utf-8", timeout=60)
+
+    def data(self, code=None, **more):
+        done = self.run("--json", **more)
+        assert done.stdout, done.stderr
+        data = json.loads(done.stdout)
+        expected = (1 if data["problems"] else 0) if code is None else code
+        assert done.returncode == expected, done.stderr
+        return data
+
+
+def general(data, name):
+    """The general check of that name, or None."""
+    return next((c for c in data["general"] if c["check"] == name), None)
+
+
+def check(data, pid, name):
+    """A project's check of that name, or None."""
+    project = next(p for p in data["projects"] if p["id"] == pid)
+    return next((c for c in project["checks"] if c["check"] == name), None)
+
+=== acceptance/test_026_01.py
+"""026-01: `gauge doctor` checks the list of projects, their folders and jig."""
+
+import json
+import re
+
+import pytest
+from doctor_world import ROOT, World, check, general
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+def test_json_has_the_agreed_form(world):  # 1
+    shop, api = world.project("acme/shop"), world.project("acme/api")
+    data = world.data()
+    assert data["v"] == 1
+    assert [(p["id"], p["path"]) for p in data["projects"]] == [
+        ("acme/shop", str(shop)), ("acme/api", str(api))]
+    checks = data["general"] + [c for p in data["projects"] for c in p["checks"]]
+    for c in checks:
+        assert set(c) == {"check", "state", "detail", "next"}
+        assert c["state"] in ("ok", "problem", "unknown")
+        assert c["next"] is None if c["state"] == "ok" else True
+    for state, key in (("problem", "problems"), ("unknown", "unknown")):
+        assert data[key] == sum(c["state"] == state for c in checks)
+
+
+def test_a_path_with_a_tilde_is_written_out(world):  # 1
+    (world.home / "shop").mkdir()
+    world.entries.append({"id": "acme/shop", "path": "~/shop"})
+    assert world.data()["projects"][0]["path"] == str(world.home / "shop")
+
+
+@pytest.mark.parametrize("args", [(), ("--md",)])
+def test_markdown_has_the_same_checks(world, args):  # 2
+    world.project("acme/shop")
+    world.project("acme/bare", git=False)
+    data, done = world.data(), world.run(*args)
+    assert done.returncode == 1
+    lines = done.stdout.splitlines()
+    for heading, checks in [("On this computer", data["general"])] + [
+            (p["id"], p["checks"]) for p in data["projects"]]:
+        at = lines.index(f"## {heading}")
+        for c in checks:
+            cells = [c["check"], c["state"], c["detail"], c["next"] or ""]
+            row = "".join("|" + x.replace("|", "\\|") for x in cells) + "|"
+            assert row.replace(" ", "") in [x.replace(" ", "") for x in lines[at:]]
+    top = " ".join(lines[:lines.index("## On this computer")])
+    assert re.search(rf"\b{data['problems']} problem", top)
+    assert re.search(rf"\b{data['unknown']} unknown", top)
+
+
+def test_exit_code(world):  # 3
+    world.project("acme/shop")
+    assert world.run().returncode == 0
+    world.project("acme/new", slices=())  # unknown alone changes nothing
+    assert world.data()["unknown"] >= 1 and world.run().returncode == 0
+    world.project("acme/bare", git=False)
+    assert world.run().returncode == 1
+    assert world.run("--nonsense").returncode == 2
+
+
+def test_list_is_ok(world):  # 4
+    world.project("acme/shop")
+    world.project("acme/api")
+    got = general(world.data(), "list")
+    assert got["state"] == "ok"
+    assert "2 projects" in got["detail"] and str(world.config) in got["detail"]
+
+
+def test_list_at_its_usual_place(world):  # 4
+    world.project("acme/shop")
+    del world.env["GAUGE_CONFIG"]
+    world.config = world.home / ".config" / "gauge" / "config.json"
+    world.config.parent.mkdir(parents=True)
+    got = general(world.data(), "list")
+    assert got["state"] == "ok" and str(world.config) in got["detail"]
+
+
+@pytest.mark.parametrize("text", [False, "", "{not json", "[]", '{"version": 2, "projects": []}',
+                                  '{"version": 1}', '{"version": 1, "projects": {}}',
+                                  '{"version": 1, "projects": []}'])
+def test_a_list_that_cannot_be_used(world, text):  # 5
+    data = world.data(config=text)
+    got = general(data, "list")
+    assert got["state"] == "problem" and data["projects"] == [] and got["next"]
+    assert str(world.config) in got["detail"]
+    if text is False:
+        assert '"projects"' in got["next"] and "owner/name" in got["next"]
+
+
+def test_wrong_entries_are_all_named_and_the_rest_is_checked(world):  # 6, 14
+    good = world.project("acme/shop")
+    world.entries += [{"id": "nameless", "path": "/x"}, {"id": "acme/nopath"}, 7,
+                      {"id": "acme/shop", "path": str(good) + "-2"},
+                      {"id": "acme/late", "path": "/y", "deadline": "soon"}]
+    world.project("acme/api")
+    data = world.data()
+    got = general(data, "list")
+    assert got["state"] == "problem"
+    assert [p["id"] for p in data["projects"]] == ["acme/shop", "acme/api"]
+    assert check(data, "acme/api", "folder")["state"] == "ok"
+    for word in ("nameless", "acme/nopath", "acme/shop", "acme/late", "gauge spend",
+                 "gauge status"):
+        assert word in got["detail"], word
+    assert re.search(r"\b4\b", got["detail"])  # the entry that is only a number
+    for command in ("spend", "status"):
+        assert world.run(command=command).returncode == 2
+
+
+def test_folder(world):  # 7, 8
+    shop = world.project("acme/shop")
+    (shop / "part").mkdir()
+    bare = world.project("acme/bare", git=False)
+    (world.tmp / "file").write_text("x")
+    world.entries += [{"id": "acme/part", "path": str(shop / "part")},
+                      {"id": "acme/gone", "path": str(world.tmp / "gone")},
+                      {"id": "acme/file", "path": str(world.tmp / "file")}]
+    data = world.data()
+    for pid in ("acme/shop", "acme/part"):
+        assert check(data, pid, "folder")["state"] == "ok", pid
+    details = set()
+    for pid, path in (("acme/gone", world.tmp / "gone"), ("acme/file", world.tmp / "file"),
+                      ("acme/bare", bare)):
+        got = check(data, pid, "folder")
+        assert got["state"] == "problem" and got["next"], pid
+        assert str(path) in got["detail"], pid
+        details.add(got["detail"].replace(str(path), ""))
+    assert len(details) == 3
+    for pid in ("acme/gone", "acme/file"):
+        others = [c for p in data["projects"] if p["id"] == pid for c in p["checks"]
+                  if c["check"] != "folder"]
+        assert others and all(c["state"] == "unknown" and "not checked" in c["detail"]
+                              for c in others)
+    assert check(data, "acme/bare", "specs")["state"] == "ok"
+
+
+def test_git_cannot_tell(world):  # 7
+    world.project("acme/shop")
+    (world.bin / "git").unlink()
+    got = check(world.data(), "acme/shop", "folder")
+    assert got["state"] == "problem" and "git" in got["next"]
+    missing = got["detail"]
+    world.command("git", "#!/bin/sh\necho 'fatal: detected dubious ownership' >&2\nexit 128\n")
+    got = check(world.data(), "acme/shop", "folder")
+    assert got["state"] == "problem" and "dubious ownership" in got["detail"]
+    assert got["detail"] != missing
+
+
+def test_specs_from_the_files(world):  # 9
+    world.project("acme/shop", slices=("done", "ready", "ready"))
+    got = check(world.data(), "acme/shop", "specs")
+    assert got["state"] == "ok"
+    for words in ("1 spec", "3 slices", "done 1", "ready 2", "files"):
+        assert words in got["detail"], words
+
+
+def test_specs_from_jig(world):  # 9
+    world.project("acme/shop", slices=("draft",))
+    world.jig(json.dumps({"version": 1, "specs": [
+        {"id": "001-cart", "path": "docs/specs/001-cart/spec.md", "status": "ready",
+         "release": None, "slices": [
+             {"id": f"001-0{n}", "path": f"docs/specs/001-cart/slice-0{n}-part.md",
+              "status": "done"} for n in (1, 2)]}]}))
+    got = check(world.data(), "acme/shop", "specs")
+    assert got["state"] == "ok"
+    for words in ("1 spec", "2 slices", "done 2", "jig status --json"):
+        assert words in got["detail"], words
+
+
+@pytest.mark.parametrize("out, code, words", [
+    ('{"version": 2, "specs": []}', 0, "version 2"), ("specs: none", 0, "JSON"),
+    ("", 3, "3")])
+def test_a_jig_that_is_not_understood(world, out, code, words):  # 10
+    world.project("acme/shop")
+    world.jig(out, code)
+    got = check(world.data(), "acme/shop", "specs")
+    assert got["state"] == "problem"
+    for w in (words, "2 slices", "done 1", "files"):
+        assert w in got["detail"], w
+    assert "jig status --json" in got["next"]
+
+
+def test_a_jig_that_cannot_be_started(world):  # 10
+    world.project("acme/shop")
+    world.env["GAUGE_JIG"] = str(world.tmp / "no-jig")
+    got = check(world.data(), "acme/shop", "specs")
+    assert got["state"] == "problem" and "2 slices" in got["detail"] and got["next"]
+
+
+def test_slices_without_a_status_or_number(world):  # 11
+    spec = world.project("acme/shop") / "docs/specs/001-cart"
+    (spec / "slice-03-bare.md").write_text("# No status\n")
+    (spec / "slice-4-short.md").write_text("---\nstatus: done\n---\n# One digit\n")
+    got = check(world.data(), "acme/shop", "specs")
+    assert got["state"] == "problem" and got["next"]
+    assert "slice-03-bare.md" in got["detail"] and "slice-4-short.md" in got["detail"]
+    assert "more" not in got["detail"]
+    (spec / "slice-05-bare.md").write_text("# No status\n")
+    assert "more" not in check(world.data(), "acme/shop", "specs")["detail"]
+    (spec / "slice-06-bare.md").write_text("# No status\n")
+    got = check(world.data(), "acme/shop", "specs")
+    assert "1 more" in got["detail"]
+    assert len(re.findall(r"slice-[\w-]+\.md", got["detail"])) == 3
+
+
+def test_no_specs_is_unknown(world):  # 12
+    world.project("acme/none", slices=())
+    (world.project("acme/empty", slices=()) / "docs" / "specs").mkdir(parents=True)
+    data = world.data()
+    for pid in ("acme/none", "acme/empty"):
+        assert check(data, pid, "specs")["state"] == "unknown", pid
+
+
+def test_each_text_is_one_line(world):  # 13
+    spec = world.project("acme/shop") / "docs/specs/001-cart"
+    (spec / "slice-07-a\n## acme|x\x1b[31m.md").write_text("# No status\n")
+    done = world.run()
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", done.stdout)
+    assert [x for x in done.stdout.splitlines() if x.startswith("## ")] == [
+        "## On this computer", "## acme/shop"]
+    for c in world.data()["projects"][0]["checks"]:
+        assert not re.search(r"[\x00-\x1f\x7f-\x9f]", c["detail"] + (c["next"] or ""))
+
+
+def test_nothing_is_changed(world):  # 14
+    world.project("acme/shop")
+    world.project("acme/bare", git=False)
+    world.data()
+
+    def files():
+        code = [p for p in (world.tmp / "code").rglob("*") if p.is_file()]
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in code}, world.config.read_bytes()
+
+    before = files()
+    assert world.run().returncode == 1
+    assert files() == before
+
+
+def test_readme_and_skill(world):  # 15
+    assert re.search(r"^## `gauge doctor`$", (ROOT / "README.md").read_text("utf-8"), re.M)
+    skill = (ROOT / "skills/gauge/SKILL.md").read_text("utf-8")
+    assert re.search(r"^\s*\{\{GAUGE\}\} doctor", skill, re.M)
+    assert re.search(r"exit code 1\b", skill, re.I)
+
+=== acceptance/test_026_02.py
+"""026-02: `gauge doctor` checks `gh` and its login."""
+
+import pytest
+from doctor_world import World, check, general
+
+LOGIN = "To get started with GitHub CLI, please run:  gh auth login\nMore words\n"
+EXPIRED = "HTTP 401: Bad credentials\nTry authenticating with:  gh auth login\n"
+UNSEEN = "GraphQL: Could not resolve to a Repository with the name 'acme/api'. (repository)\n"
+ELSEWHERE = ("none of the git remotes configured for this repository point to a known GitHub host. "
+             "To tell gh about a new GitHub host, please use `gh auth login`\n")
+OFFLINE = "error connecting to api.github.com\ncheck your internet connection\n"
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = World(tmp_path)
+    w.project("acme/shop")
+    w.project("acme/api")
+    return w
+
+
+def test_all_is_well(world):  # 1, 2
+    data = world.data()
+    assert general(data, "gh")["state"] == "ok"
+    for pid in ("acme/shop", "acme/api"):
+        got = check(data, pid, "github")
+        assert got["state"] == "ok" and pid in got["detail"]
+
+
+def test_the_name_comes_from_origin(world):  # 1
+    folder = world.project("acme/list-name", origin=False)
+    world.git(folder, "remote", "add", "origin", "git@github.com:acme/real-name.git")
+    assert "acme/real-name" in check(world.data(), "acme/list-name", "github")["detail"]
+
+
+def one_general_problem(data, words):
+    got = general(data, "gh")
+    assert got["state"] == "problem" and words in got["next"]
+    assert data["problems"] == 1
+    for pid in ("acme/shop", "acme/api"):
+        mine = check(data, pid, "github")
+        assert mine["state"] == "unknown" and "not checked" in mine["detail"]
+
+
+def test_gh_is_not_installed(world):  # 3
+    (world.bin / "gh").unlink()
+    one_general_problem(world.data(), "nstall")
+
+
+@pytest.mark.parametrize("err, code", [(LOGIN, 4), ("Something new\n", 4), (EXPIRED, 1)])
+def test_no_valid_login(world, err, code):  # 4
+    world.gh("", err, code)
+    one_general_problem(world.data(), "gh auth login")
+
+
+def test_a_repository_that_cannot_be_seen(world):  # 5
+    world.gh(acme__api=("", UNSEEN, 1))
+    data = world.data()
+    got = check(data, "acme/api", "github")
+    assert got["state"] == "problem" and "acme/api" in got["detail"]
+    assert "gh auth" in got["next"] and "origin" in got["next"]
+    assert check(data, "acme/shop", "github")["state"] == "ok"
+    assert general(data, "gh")["state"] == "ok" and data["problems"] == 1
+
+
+def test_any_other_answer_is_unknown(world):  # 6
+    world.gh(acme__api=("", OFFLINE, 1))
+    data = world.data()
+    got = check(data, "acme/api", "github")
+    assert got["state"] == "unknown" and "error connecting to api.github.com" in got["detail"]
+    assert general(data, "gh")["state"] == "ok"
+    world.gh("", OFFLINE, 1)
+    data = world.data()
+    assert general(data, "gh")["state"] == "unknown" and data["problems"] == 0
+
+
+def test_an_answer_that_cannot_be_read(world):  # 6
+    world.gh("not json")
+    data = world.data()
+    assert check(data, "acme/shop", "github")["state"] == "unknown"
+    assert general(data, "gh")["state"] == "unknown"
+
+
+def test_a_remote_elsewhere_is_not_a_missing_login(world):  # 6
+    folder = world.project("acme/lab", origin=False)
+    world.git(folder, "remote", "add", "origin", "https://git.acme.example/x/y.git")
+    world.gh(acme__lab=("", ELSEWHERE, 1))
+    data = world.data()
+    got = check(data, "acme/lab", "github")
+    assert got["state"] == "unknown" and "known GitHub host" in got["detail"]
+    assert general(data, "gh")["state"] == "ok" and data["problems"] == 0
+
+
+def test_an_ssh_alias(world):  # 1
+    folder = world.project("acme/work", origin=False)
+    world.git(folder, "remote", "add", "origin", "git@github-work:acme/work.git")
+    assert check(world.data(), "acme/work", "github")["state"] == "ok"
+
+
+def test_only_repositories_that_cannot_be_seen(world):  # 2
+    world.gh("", UNSEEN, 1)
+    data = world.data()
+    assert general(data, "gh")["state"] == "ok" and data["problems"] == 2
+
+
+def test_no_remote(world):  # 7
+    world.entries.clear()
+    world.project("acme/local", origin=False)
+    world.project("acme/bare", git=False)
+    data = world.data()
+    for pid in ("acme/local", "acme/bare"):
+        assert check(data, pid, "github")["state"] == "unknown", pid
+    assert general(data, "gh") is None and world.gh_calls() == []
+
+
+def test_gh_is_only_read_and_no_token_is_shown(world):  # 8
+    folder = world.project("acme/secret", origin=False)
+    world.git(folder, "remote", "add", "origin",
+              "https://me:hunter2@github.com/acme/secret.git")
+    done = world.run()
+    assert "acme/secret" in done.stdout and "hunter2" not in done.stdout + done.stderr
+    assert world.gh_calls() and all(c[:2] == ["pr", "list"] for c in world.gh_calls())
+
+=== acceptance/test_026_03.py
+"""026-03: `gauge doctor` checks which session logs are found."""
+
+import json
+import re
+
+import pytest
+from doctor_world import World, check, general, record, unpriced
+
+from gauge import cost
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+def test_sessions_of_a_project(world):  # 1, 5
+    shop = world.project("acme/shop", session=False)
+    world.sessions += [record("a", shop), record("a", shop), record("b", shop / "part"),
+                       record("c", "/elsewhere", "codex", project="acme/shop"),
+                       unpriced("d", shop)]
+    data = world.data()
+    got = check(data, "acme/shop", "sessions")
+    assert got["state"] == "ok"
+    for words in ("Claude Code 3", "Codex 1", "1 not priced yet"):
+        assert words in got["detail"], words
+    assert "Copilot" not in got["detail"]
+    got = general(data, "sessions")
+    assert got["state"] == "ok"
+    for words in ("Claude Code 3", "Copilot CLI 0", "Codex 1"):
+        assert words in got["detail"], words
+
+
+def test_a_project_without_a_session(world):  # 2
+    world.project("acme/shop")
+    world.project("acme/api", session=False)
+    data = world.data()
+    got = check(data, "acme/api", "sessions")
+    assert got["state"] == "unknown" and "path" in got["next"]
+    assert check(data, "acme/shop", "sessions")["state"] == "ok" and data["problems"] == 0
+
+
+def test_sessions_counted_under_another_name(world):  # 3, 5
+    shop = world.project("acme/shop")
+    world.sessions += [record("x", shop, project="acme/old"),
+                       record("y", shop / "part", project="acme/old")]
+    data = world.data()
+    got = check(data, "acme/shop", "sessions")
+    assert got["state"] == "problem" and "id" in got["next"]
+    assert "acme/old" in got["detail"] and re.search(r"\b2\b", got["detail"])
+    assert general(data, "sessions")["state"] == "ok"
+
+
+def test_a_path_through_a_symbolic_link(world):  # 4, 5
+    real = world.project("acme/shop")
+    (world.tmp / "link").symlink_to(real)
+    world.entries[0]["path"] = str(world.tmp / "link")
+    data = world.data()
+    got = check(data, "acme/shop", "sessions")
+    assert got["state"] == "problem" and str(real) in got["next"]
+    assert general(data, "sessions")["state"] == "ok"
+
+
+@pytest.mark.parametrize("places, more", [(5, False), (6, True)])
+def test_sessions_that_belong_to_no_project(world, places, more):  # 6
+    world.project("acme/shop")
+    for n in range(places):  # /else/p0 has the fewest
+        world.sessions += [record(f"s{n}-{k}", f"/else/p{n}") for k in range(n + 1)]
+    data = world.data()
+    got = general(data, "sessions")
+    assert got["state"] == "unknown" and got["next"] and data["problems"] == 0
+    assert re.search(rf"\b{places * (places + 1) // 2}\b", got["detail"])
+    shown = re.findall(r"/else/p\d", got["detail"])
+    assert shown == [f"/else/p{n}" for n in range(places - 1, places - 6, -1)]
+    assert ("1 more" in got["detail"]) is more
+
+
+def test_a_project_that_is_not_on_the_list(world):  # 6
+    world.project("acme/shop")
+    world.sessions += [record("x", "/else/a", project="acme/new"),
+                       record("y", "/else/b", project="acme/new")]
+    got = general(world.data(), "sessions")
+    assert got["state"] == "unknown" and "acme/new" in got["detail"]
+    assert "/else" not in got["detail"]
+
+
+def test_a_session_without_a_folder(world):  # 6
+    world.project("acme/shop")
+    world.sessions.append({**record("x", ""), "cwd": None})
+    got = general(world.data(), "sessions")
+    assert got["state"] == "unknown" and "folder not recorded" in got["detail"]
+
+
+def test_no_session_at_all(world):  # 7
+    world.project("acme/shop", session=False)
+    got = general(world.data(), "sessions")
+    assert got["state"] == "unknown"
+    for name in ("CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        assert name in got["next"], name
+
+
+def test_logs_that_cannot_be_read(world):  # 8
+    world.project("acme/shop")
+    data = world.data(code=2, cost="import sys\nsys.exit('the disk is on fire')\n")
+    got = general(data, "sessions")
+    assert got["state"] == "problem" and got["next"]
+    assert "the disk is on fire" in got["detail"] and "Claude Code" not in got["detail"]
+    assert cost.PIN["commit"][:12] in got["detail"]
+    mine = check(data, "acme/shop", "sessions")
+    assert mine["state"] == "unknown" and "not checked" in mine["detail"]
+    assert check(data, "acme/shop", "specs")["state"] == "ok"
+
+
+def test_dropped_records(world):  # 9
+    world.project("acme/shop")
+    world.sessions += [record("x", "/else", amount=None)] * 3
+    got = general(world.data(), "sessions")
+    assert got["state"] == "problem" and re.search(r"\b3\b", got["detail"])
+
+
+def test_it_says_that_it_may_take_long(world):  # 10
+    world.project("acme/shop")
+    done = world.run("--json")
+    assert len(done.stderr.splitlines()) == 1
+    assert "session logs" in done.stderr and "minutes" in done.stderr
+    assert json.loads(done.stdout)["v"] == 1
+
+
+def test_no_project_no_reading(world):  # 10
+    data = world.data(config='{"version": 1, "projects": []}')
+    assert general(data, "sessions") is None
+    assert "session logs" not in world.run(config='{"version": 1, "projects": []}').stderr
+
+=== docs/specs/026-gauge-doctor/slice-01-list-folders-jig.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: `gauge doctor` checks the list of projects, their folders and jig
+
+A check has a name, a state (`ok`, `problem` or `unknown`), a `detail` and a `next`. The table of states is in [spec.md](spec.md).
+
+## Acceptance Criteria
+
+1. `gauge doctor --json` prints one object with `v` (1), `problems` and `unknown` (how many checks have that state), `general` and `projects`. `general` is a list of checks.
+   Each project has `id`, `path` (with `~` written out) and `checks`, in the order of the list. A check has `check`, `state`, `detail` and `next`.
+   `next` is null if the state is `ok`, and says what to do if it is `problem`.
+2. `gauge doctor` and `gauge doctor --md` print the same as markdown: the number of problems and unknowns, then `## On this computer` and a heading `## <id>` for each project, each with a table. A check
+   is one row, `| <check> | <state> | <detail> | <next> |`, with an empty last cell if there is no `next`, and `\|` for a `|` in a text.
+3. The exit code is 1 if there is at least one `problem`, otherwise 0, also if something is `unknown`. Unknown arguments give 2, as in the other commands.
+4. The general check `list` is `ok` if the list of projects can be used; its `detail` has the number of projects and the path of the file, which is `$GAUGE_CONFIG` or
+   else `~/.config/gauge/config.json`.
+5. `list` is a `problem`, `projects` is empty and the exit code is 1 if the file is missing, isn't JSON, isn't `"version": 1`, or has no list `projects` or an empty one. `detail` names the file. For a
+   missing file `next` has a minimal example of the list.
+6. If single entries are wrong (the faults for which `gauge spend` refuses the list today, such as an `id` that isn't `owner/name`, no `path`, or an `id` that was there
+   before), `list` is one `problem`. Its `detail` names each wrong entry by its `id` as it stands there, or by its place in the list, counted from 1, if it has no text as `id`, and says that `gauge spend` and
+   `gauge status` don't work until it is corrected. The other entries are checked as usual; a wrong one isn't in `projects`.
+7. Each project has the check `folder`: `ok` if `path` is a folder in a git repository, also below its top. It is a `problem` if nothing is there, if it is a file, or if it is in no git
+   repository, and `detail` has the path and says which of these it is. If git
+   can't tell, as it isn't installed or refuses the folder, that is a `problem` too, and `detail` says so instead of calling it no repository.
+8. If nothing is there or it is a file, every other check of that project is `unknown`, and its `detail` says that it wasn't checked. If it is only not in git, the others are made.
+9. Each project has the check `specs`: `ok` if gauge can read its specs. `detail` has the number of specs and slices, how many slices have each status (`done 1, ready 2`), and whether they were read
+   with `jig status --json` or from the files. Not having a `jig` command is no problem.
+10. `specs` is a `problem` if there is a `jig` command, but gauge doesn't understand its answer: it fails, can't be started (such as
+    a `$GAUGE_JIG` that points nowhere), gives no answer in time, prints no JSON or not the expected form, or has another version than 1. `detail` says which, with the version if
+    that is the reason, and has the numbers read from the files instead. `next` names `jig status --json`.
+11. `specs` is a `problem` if a slice has no status, or if a file `slice-*.md` read from the files has no two-digit number, such as `slice-1-items.md`. `detail` names the first three such files and
+    how many more there are.
+12. `specs` is `unknown` if there is no spec in `docs/specs`.
+13. Each `detail` and `next` is one line without control characters, whatever stands in a file name or an answer. In the markdown a check is always one row.
+14. The command changes nothing in the projects or in the list, and `gauge spend` and `gauge status` still refuse a wrong list with exit code 2.
+15. The README has a section `gauge doctor` with an example, and the skill in `skills/gauge/SKILL.md` runs it when the user asks why gauge shows less than expected.
+    The skill says that exit code 1 of `gauge doctor` means a finished report with problems, to be shown as usual.
+
+=== docs/specs/026-gauge-doctor/slice-02-github.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+needs: 026-01
+---
+
+# 026-02: `gauge doctor` checks `gh` and its login
+
+A missing login is one fault, however many projects there are. So it is one general check, `gh`, and each project's own check `github` says whether its repository can be seen.
+
+## Acceptance Criteria
+
+1. Each project with a git remote gets its GitHub answer the way `gauge report` does: for the repository of `origin` if that is on github.com, otherwise by asking `gh` in the project's folder, which
+   covers an ssh alias or GitHub Enterprise. The check `github` is `ok` if `gh` answers, also if there is no pull request. If `origin` is on github.com, `detail` has its `owner/name`.
+2. The general check `gh` is `ok` if, for at least one project, `gh` has answered or has said that it can't see the repository (criterion 5): the login works then.
+3. If `gh` isn't installed, `gh` is the one `problem`, and `next` says to install it. Each project's `github` is `unknown` and says that it wasn't checked.
+4. If `gh` has no valid login (it ends with exit code 4, or its error names `gh auth login`, except as in criterion 6), `gh` is the one `problem`, and `next` has `gh auth login`. Each project's
+   `github` is `unknown` and says that it wasn't checked.
+5. If the login can't see one repository (`gh` ends with an error that has `Could not resolve to a Repository`), that project's `github` is a `problem`. `detail` has `owner/name`, and `next` names both
+   ways out: another login, or a corrected `origin`. Other projects aren't affected.
+6. Any other answer, such as no network, no answer in time or an answer that can't be read, makes that project's `github` `unknown`. `detail` has the first line of the error, if there is one. So does an error with
+   `known GitHub host`, which `gh` gives for a remote elsewhere: it names `gh auth login` too, but isn't a missing login. If all projects that were asked for end this way, `gh` is `unknown` too.
+7. A project without any git remote, or in no git repository, has `github` as `unknown`: `detail` says so, and `gh` isn't asked for it. If that is so for all projects, there is no general check `gh`.
+8. `gh` is asked only with `gh pr list`, never in a way that waits for input. A token or password in the address of `origin` is never printed.
+
+=== docs/specs/026-gauge-doctor/slice-03-session-logs.md
+---
+status: draft
+tests: acceptance/test_026_03.py
+needs: 026-01
+---
+
+# 026-03: `gauge doctor` checks which session logs are found
+
+A draft until questions 1 and 2 in [spec.md](spec.md) are answered. The criteria follow the answers proposed there.
+
+A session belongs to a project as in `gauge spend`: by the project that `cost.py` names as `owner/name`, or else by the folder that it ran in. Sessions not priced yet count too.
+
+## Acceptance Criteria
+
+1. Each project has the check `sessions`: `ok` if at least one session belongs to it. `detail` has the number of different sessions for each host that has any (`Claude Code 2, Codex 1`), and how many of them
+   are not priced yet, if any.
+2. A project without a session is `unknown`, unless criterion 3 or 4 applies. `next` says to compare `path` with the folder in which the agent was started.
+3. If sessions ran in the project's folder, or below it, but `cost.py` names another `owner/name` that isn't on the list, `sessions` is a `problem`, also if other sessions do belong to the project. `detail`
+   has that name and the number of sessions, and `next` says to correct the `id`.
+4. If `path` leads through a symbolic link, and sessions ran in the real folder and so aren't counted, `sessions` is a `problem`, and `next` has the real path to put into the list.
+5. The general check `sessions` has the number of sessions for each of the three hosts, also if it is 0. It is `ok` if there is at least one session, and
+   each belongs to a project on the list or is reported there by criterion 3 or 4.
+6. It is `unknown` if sessions belong to no project on the list and aren't covered by criteria 3 and 4. `detail` has their number and where they ran: the project that `cost.py` names, or else the folder, each with its
+   number, the most frequent five first, and how many more places there are. Five places are all shown; of six, the last is `1 more`.
+   A session with neither is counted as `folder not recorded`. `next` says to add them to the list.
+7. It is `unknown` if there is no session at all. `next` names `CLAUDE_CONFIG_DIR`, `COPILOT_HOME` and `CODEX_HOME`, for logs that are kept elsewhere.
+8. If the session logs can't be read, as `cost.py` can't be fetched or run, the general check `sessions` is a `problem` with the reason and the pinned commit of jig
+   (its first 12 characters) in `detail`, and the exit code is 2 (ADR-0022). Each project's `sessions` is `unknown` and says that it wasn't
+   checked. No number of sessions is shown, and all other checks are made.
+9. If records were dropped because they don't fit the format, the general check `sessions` is a `problem`, and `detail` has their number.
+10. Before the logs are read, one line on stderr says that session logs are being read and that this can take minutes the first time. stdout has only the report. If the list has no usable project,
+    the logs aren't read, and there is no check `sessions`.
+
+=== docs/specs/026-gauge-doctor/spec.md
+---
+status: draft
+---
+
+# 026: `gauge doctor` says why gauge shows less than you expect
+
+## Why
+
+When gauge shows less than expected, the cause can be the list of projects, a missing `gh` login, session logs that aren't found, or a jig that gauge doesn't
+understand. Today each cause shows up in another command, or not at all: a project whose folder has moved simply has no specs.
+`gauge doctor` checks all four and says for each project what is fine, what isn't and what to do.
+
+## What it looks like
+
+```text
+$ gauge doctor
+# gauge doctor
+
+3 problems, 4 unknown.
+
+## On this computer
+
+| check | state | what | what to do |
+|---|---|---|---|
+| list | ok | 3 projects in /home/you/.config/gauge/config.json |  |
+| gh | ok | answers |  |
+| sessions | unknown | Claude Code 41, Copilot CLI 0, Codex 3; 5 belong to no project on your list: /home/you/code/new-shop (5) | add these to the list if you want them counted |
+
+## acme/shop
+
+| check | state | what | what to do |
+|---|---|---|---|
+| folder | ok | /home/you/code/shop |  |
+| specs | ok | 2 specs, 5 slices (done 3, ready 2), read with `jig status --json` |  |
+| github | ok | acme/shop |  |
+| sessions | ok | Claude Code 30, Codex 3; 2 not priced yet |  |
+
+## acme/api
+
+| check | state | what | what to do |
+|---|---|---|---|
+| folder | ok | /home/you/code/api |  |
+| specs | problem | 1 spec, 2 slices (done 2), read from the files; `jig status --json` is version 2, gauge reads version 1 | run `jig status --json` in that folder; update gauge if jig is newer |
+| github | problem | acme/api can't be seen with this login | use `gh auth switch` or `gh auth login` for an account that can see it, or correct `origin` |
+| sessions | ok | Claude Code 6 |  |
+
+## acme/old
+
+| check | state | what | what to do |
+|---|---|---|---|
+| folder | problem | /home/you/code/old isn't there | correct `path` in the list of projects |
+| specs | unknown | not checked, as the folder can't be read | correct the folder first |
+| github | unknown | not checked, as the folder can't be read | correct the folder first |
+| sessions | unknown | not checked, as the folder can't be read | correct the folder first |
+```
+
+The words outside the criteria may differ. `--json` gives the same as data, and is the contract for other tools:
+
+```json
+{"v": 1, "problems": 3, "unknown": 4,
+ "general": [{"check": "list", "state": "ok", "detail": "3 projects in …", "next": null}],
+ "projects": [{"id": "acme/shop", "path": "/home/you/code/shop",
+               "checks": [{"check": "folder", "state": "ok", "detail": "…", "next": null}]}]}
+```
+
+The three states:
+
+| State | Means | Exit code |
+|---|---|---|
+| `ok` | gauge can read it | 0 |
+| `unknown` | gauge can't tell whether something is wrong, such as a project without any session. Never shown as fine | 0 |
+| `problem` | something is wrong, and `next` says what to do | 1, or 2 if the session logs can't be read (026-03) |
+
+## The slices, in order
+
+1. **026-01, the command, the list of projects, folders and jig.** All of it is local and fast, and it sets the output that the others add to. Useful alone.
+2. **026-02, GitHub.** Is `gh` there, is it logged in, and can that login see each project?
+3. **026-03, session logs.** Last, because it is slow and has the most open questions. It is a `draft` until they are answered.
+
+02 and 03 need only 01, so they can be swapped.
+
+## Open questions
+
+Please answer these in your comments. The first two hold up 026-03, the others hold up nothing.
+
+1. **May it be slow?** To see which sessions belong to which project it has to read all session logs, as `gauge spend` does. The first time that can take
+   minutes; later only new logs are read. The plan always does it and says so first. The other way is to do it only with an option such as `--sessions`, but
+   then the plain command leaves out one of your four causes.
+2. **Is a project without any session a problem?** gauge can't tell "never worked there" from "not found". The plan says `unknown`, with a hint, so it
+   doesn't change the exit code. The same goes for sessions in folders that aren't on your list.
+3. **Should it check hopper's log too?** If it is missing, `gauge report` has no tries and costs. You didn't name it, and `gauge report` already says so, so it
+   is left out. It would be a small fourth slice.
+
+## What I couldn't check
+
+- **jig's `cost.py`.** It is fetched from GitHub, which I couldn't reach. I took the form of its records from `test/fixtures/pegboard/`. I don't know when it
+  names a project by itself, so 026-03 goes by what the records say, whatever the reason.
+- **What `gh` says about a repository that the login can't see**, and about an expired login. "Not logged in" and "no
+  known GitHub host" I tried with gh 2.89.0. The other texts in 026-02 are from memory. An unexpected text falls under "any other answer" there and is shown as it is.
+
+## Choices made for you
+
+- The name `doctor`, as in `brew doctor`.
+- It lists every fault in the list of projects and goes on with the good entries. The other commands stop at the first fault, and that stays so.
+- Markdown tables by default, with `--json` and `--md`, as `spend` and `status` have ([ADR-0021](../../decisions/adr-0021-host-is-the-ui.md)).
+- Session logs are read through `cost.py` only, never by a second reader. If it can't be run, the exit code is 2, as everywhere in gauge, but the rest
+  of the report is still printed ([ADR-0022](../../decisions/adr-0022-spend-record-and-attribution.md)).
+- GitHub is asked with the call that `gauge report` makes, so the answer is about what `report` will get
+  ([ADR-0025](../../decisions/adr-0025-report-from-hoppers-log-and-github.md)).
+
+## Not in
+
+- **It repairs nothing.** It doesn't change the list, log in or write to a project. It only says what to do.
+- **It doesn't explain amounts.** `unattributed` spending or a gray forecast stays the job of `spend` and `status`, which don't change.
+- **No choice of projects.** It checks the whole list. A project missing from the list shows up only through its sessions (026-03).
+
+These cases don't count as faults of a slice:
+
+| Case | Example | What happens |
+|---|---|---|
+| Several faults in one entry of the list | bad `id` and no `path` | the first one is named, the next one on the next run |
+| A status word that jig doesn't use | `status: finished` | counted under its own word, such as `finished 1`; it isn't judged |
+| Specs elsewhere than in `docs/specs` | a repository with several jig projects in `.jig/projects` | `specs` is `unknown`: no specs in `docs/specs` |
+| Two causes at once in one check | no login and no network | the one that `gh` names |
+| A session in several folders | started in `shop`, went on in `api` | counted in each project that it has records of |
+| A git worktree outside the project's folder | `~/worktrees/shop-1` | shown with the folders that aren't on the list, unless `cost.py` names the project |
+
+## For the builder
+
+`test/test_skeleton.py` expects the exact list of commands in `gauge --help`, twice. 026-01 changes that list, so change those two lines with it.
+A plain `pytest` runs only `test/`. Run the acceptance tests by name: `python3 -m pytest acceptance/test_026_01.py`.
+

@@ -1,0 +1,896 @@
+=== acceptance/night_world.py
+"""What the acceptance tests of spec 004 share: a clone with a remote, and fake jig, servo, host and gh."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+       "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+URL = "https://github.com/acme/calc/pull/7"
+
+JIG = """import json
+print(json.dumps({"specs": [{"slices": [
+    {"id": i, "path": i + ".md", "status": "ready"} for i in CONFIG["ready"]]}]}))
+"""
+SERVO = """import json
+if args[0] == "launch":
+    goal = args[args.index("--goal") + 1]
+    if goal in CONFIG["refuse"]:
+        sys.exit("ready: refused (unapproved_ready): " + goal)
+    for command in CONFIG["before"]:
+        __import__("subprocess").run(command, check=True)
+    print("env PEGBOARD_RUN_ID=run" + goal.replace("-", ""), CONFIG["program"], "-p go")
+elif args[:2] == ["spend", "status"]:
+    print(json.dumps({"runs": [{"run_id": "run" + i.replace("-", ""), "end": CONFIG["end"]}
+                               for i in CONFIG["ready"]]}))
+"""
+# The worker runs CONFIG["worker"], Python source; `plugin list` reports no plugin.
+HOST = """if args[:2] == ["plugin", "list"]:
+    print("[]"); sys.exit()
+(HOME / "worker-names").write_text(" ".join(sorted(os.environ)))
+exec(CONFIG["worker"])
+"""
+# GitHub's pulls endpoint for CONFIG["pulls"]: filters by head and state. Of --jq it knows only the
+# expression that publishing uses. It first runs the commands in CONFIG["gh_does"].
+GH = """import json
+from urllib.parse import parse_qs, unquote
+with open(HOME / "gh-calls", "a") as f:
+    f.write(json.dumps(args) + "\\n")
+for command in CONFIG["gh_does"]:
+    __import__("subprocess").run(command, check=True)
+if "POST" in args:
+    print("https://github.com/acme/calc/pull/7"); sys.exit()
+path = next((a for a in args if "/pulls" in a), None)
+if args[0] != "api" or path is None:
+    sys.exit("fake gh: unexpected call")
+query = parse_qs(path.partition("?")[2])
+for flag, value in zip(args, args[1:]):
+    if flag in ("-f", "-F", "--field", "--raw-field"):
+        query[value.partition("=")[0]] = [value.partition("=")[2]]
+branch = query.get("head", [""])[0].split(":")[-1]
+state = query.get("state", ["open"])[0]
+if branch in CONFIG["gh_fails"]:
+    sys.exit("gh: not logged in")
+found = [p for p in CONFIG["pulls"] if p["head"]["ref"] == branch and state in (p["state"], "all")]
+if ".[].html_url" in args:
+    print("\\n".join(p["html_url"] for p in found))
+elif "--jq" in args or "-q" in args:
+    if found:
+        sys.exit("fake gh: can't apply --jq")
+else:
+    print(json.dumps(found))
+"""
+
+
+class World:
+    def __init__(self, tmp):
+        self.home, self.bin = tmp, tmp / "bin"
+        self.bare, self.work = tmp / "remote.git", tmp / "work"
+        self.bin.mkdir()
+        self.config = {"ready": ["001-01"], "refuse": [], "end": "pass", "worker": "",
+                       "program": "claude", "pulls": [], "gh_fails": [],
+                       "before": [], "gh_does": []}
+        for name, body in (("jig", JIG), ("ready.py", SERVO), ("claude", HOST), ("gh", GH)):
+            self.script(name, body)
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+        self.git("checkout", "-q", "-B", "main")
+        self.commit("a")
+        self.git("push", "-q", "origin", "main")
+
+    def script(self, name, body):
+        """A program on PATH, in Python; it has `args`, HOME (this folder) and CONFIG."""
+        path = self.bin / name
+        path.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                        f"HOME = Path({str(self.home)!r})\nargs = sys.argv[1:]\n"
+                        "CONFIG = json.loads((HOME / 'config.json').read_text())\n" + body)
+        path.chmod(0o755)
+
+    def env(self, **extra):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("HOPPER_", "GIT_"))}
+        e.update(GIT, PYTHONPATH=str(ROOT), HOPPER_PASS_ENV=" ".join(GIT))
+        e["PATH"] = f"{self.bin}{os.pathsep}{e['PATH']}"
+        return {**e, **extra}
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=self.env(), check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name, cwd=None):
+        Path(cwd or self.work, name).write_text(name)
+        self.git("add", "-f", name, cwd=cwd)
+        self.git("commit", "-qm", name, cwd=cwd)
+        return self.git("rev-parse", "HEAD", cwd=cwd)
+
+    def start(self, *args, cwd=None, **env):
+        (self.home / "config.json").write_text(json.dumps(self.config))
+        return subprocess.Popen([sys.executable, "-m", "hopper", *args], cwd=cwd or self.work,
+                                env=self.env(**env), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def hopper(self, *args, cwd=None, **env):
+        p = self.start(*args, cwd=cwd, **env)
+        try:
+            out, err = p.communicate(timeout=40)
+        finally:
+            p.kill()
+        return subprocess.CompletedProcess(args, p.returncode, out.decode(errors="replace"),
+                                           err.decode(errors="replace"))
+
+    RUN = ("run", "--once", "--host", "claude", "--budget-usd", "5")
+
+    def run(self, worker="", **env):
+        self.config["worker"] = worker
+        return self.hopper(*self.RUN, **env)
+
+    def passes(self):
+        path = self.work / ".hopper" / "passes.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def remote_refs(self):
+        return self.git("for-each-ref", cwd=self.bare)
+
+
+# A worker that does the slice's work and commits it.
+WORK = """import subprocess
+Path("work.txt").write_text("built")
+subprocess.run(["git", "add", "work.txt"], check=True)
+subprocess.run(["git", "commit", "-qm", "the work"], check=True)
+"""
+
+=== acceptance/test_004_01.py
+"""004-01: keep what the worker printed, per run."""
+
+import time
+
+import pytest
+from night_world import WORK, World
+
+BOTH = "os.write(1, b'to stdout\\n'); os.write(2, b'to stderr \\xff\\xfe\\n')\n"
+
+
+@pytest.fixture
+def w(tmp_path):
+    return World(tmp_path)
+
+
+def log(w, record=-1):
+    name = w.passes()[record]["log"]
+    assert name.startswith(".hopper/logs/")
+    return w.work / name
+
+
+def wait_for(check, seconds=20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+# AC 1, 2, 6
+def test_a_failed_runs_output_is_kept_and_its_path_shown(w):
+    r = w.run(BOTH + "sys.exit(3)")
+    assert r.returncode == 0, r
+    data = log(w).read_bytes()
+    assert b"to stdout\n" in data and b"to stderr \xff\xfe\n" in data
+    assert len(data) == len(b"to stdout\nto stderr \xff\xfe\n")
+    started, ended = w.passes()
+    assert started["outcome"] == "started" and started["log"] == ended["log"]
+    assert ended["log"] in r.stdout + r.stderr
+
+
+# AC 1, 11
+def test_a_passed_runs_output_is_kept_and_it_is_published(w):
+    r = w.run(BOTH + WORK)
+    assert r.returncode == 0, r
+    assert b"to stdout\n" in log(w).read_bytes()
+    assert w.passes()[-1]["publish"] == "draft-opened"
+
+
+# AC 3
+def test_a_second_run_of_a_slice_leaves_the_first_file(w):
+    w.run("print('first night'); sys.exit(1)")
+    first = log(w)
+    w.git("worktree", "remove", "--force", ".hopper/worktrees/001-01")
+    w.git("branch", "-D", "hopper/001-01")
+    w.git("push", "-q", "origin", ":hopper/001-01")
+    w.run("print('second night'); sys.exit(1)")
+    assert log(w) != first
+    assert first.read_text() == "first night\n" and log(w).read_text() == "second night\n"
+
+
+# AC 2
+def test_a_worker_that_cannot_start_leaves_an_empty_file(w):
+    w.config["program"] = "no-such-host"
+    path = w.bin / "ready.py"  # without servo's `env` prefix hopper starts the program itself
+    path.write_text(path.read_text().replace(
+        '"env PEGBOARD_RUN_ID=run" + goal.replace("-", ""), ', ""))
+    assert w.run().returncode == 2
+    assert w.passes()[-1]["outcome"] == "launch-failed"
+    assert log(w) == log(w, 0) and log(w).read_bytes() == b""
+
+
+# AC 4
+def test_a_silent_worker_leaves_an_empty_file(w):
+    w.run()
+    assert log(w).read_bytes() == b""
+
+
+# AC 5
+def test_no_worker_no_file(w):
+    w.config["ready"] = []
+    assert w.run().returncode == 0
+    (record,) = w.passes()
+    assert "log" in record and record["log"] is None
+    assert not list((w.work / ".hopper").glob("logs/*"))
+
+
+# AC 7, 8
+def test_output_shows_during_the_run_and_survives_a_killed_hopper(w):
+    w.config["worker"] = ("import time; print('before', flush=True)\n"
+                          "while not (HOME / 'go').exists(): time.sleep(0.05)\n"
+                          "print('after', flush=True); (HOME / 'done').touch()")
+    p = w.start(*w.RUN)
+    shown = []
+    try:
+        import threading
+        for stream in (p.stdout, p.stderr):
+            threading.Thread(target=lambda s=stream: [shown.append(x) for x in iter(s.readline, b"")],
+                             daemon=True).start()
+        assert wait_for(lambda: any(b"before" in x for x in shown)), shown
+        assert p.poll() is None  # shown while the run goes on
+    finally:
+        p.kill()
+        p.wait()
+        (w.home / "go").touch()
+    assert wait_for((w.home / "done").exists)
+    assert log(w).read_text() == "before\nafter\n"
+
+
+# AC 9
+def test_a_process_left_behind_does_not_hold_the_pass(w):
+    begin = time.monotonic()
+    r = w.run("import subprocess; print('mine', flush=True)\n"
+              "subprocess.Popen(['sleep', '15'], stdin=subprocess.DEVNULL, start_new_session=True)")
+    # `communicate` also waits for whoever holds hopper's own output, so this checks both.
+    assert r.returncode == 0 and time.monotonic() - begin < 10
+    assert log(w).read_text() == "mine\n"
+
+
+# AC 10
+def test_a_run_goes_on_if_its_output_cannot_be_kept(w):
+    (w.work / ".hopper").mkdir()
+    (w.work / ".hopper" / "logs").write_text("in the way")
+    r = w.run(WORK)
+    assert r.returncode == 0, r
+    record = w.passes()[-1]
+    assert record["publish"] == "draft-opened" and record["log"] is None
+    assert any("output not kept" in x for x in record["reasons"])
+
+=== acceptance/test_004_02.py
+"""004-02: tell the owner when a run ends, through their own command."""
+
+import os
+import time
+
+import pytest
+from night_world import URL, WORK, World
+
+NOTIFY = """seen = HOME / "notified.jsonl"
+passes = [json.loads(x) for x in open(HOME / "work/.hopper/passes.jsonl")]
+with open(seen, "a") as f:
+    f.write(json.dumps({"args": args, "last": passes[-1]["outcome"], "cwd": os.getcwd(),
+                        "token": os.environ.get("CHAT_TOKEN"), "stdin": sys.stdin.read()}) + "\\n")
+"""
+
+
+@pytest.fixture
+def w(tmp_path):
+    w = World(tmp_path)
+    w.script("mychat", NOTIFY)
+    return w
+
+
+def notified(w):
+    import json
+    path = w.home / "notified.jsonl"
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+# AC 1, 6
+@pytest.mark.parametrize("worker,end,expected", [
+    (WORK, "pass", ["001-01", "draft-opened", URL]),
+    ("sys.exit(3)", "pass", ["001-01", "not-passed", "the run exited 3"]),
+    (WORK, "plateau", ["001-01", "not-passed", "servo recorded end 'plateau' for run run00101"]),
+])
+def test_the_command_gets_slice_outcome_and_reason(w, worker, end, expected):
+    w.config["end"] = end
+    r = w.run(worker, HOPPER_NOTIFY="mychat --room 'night runs'")
+    assert r.returncode == 0, r
+    (call,) = notified(w)
+    assert call["args"] == ["--room", "night runs", *expected]
+    assert call["last"] == "launched"  # the pass's last line was already written
+
+
+# AC 1
+def test_an_existing_draft_gives_its_url(w):
+    url = "https://github.com/acme/calc/pull/3"
+    w.config["pulls"] = [{"state": "open", "html_url": url, "head": {"ref": "hopper/001-01"}}]
+    w.run(WORK, HOPPER_NOTIFY="mychat")
+    assert [c["args"] for c in notified(w)] == [["001-01", "draft-exists", url]]
+
+
+# AC 2, 4: the program's name comes back in the reason, untouched.
+@pytest.mark.parametrize("program", ["no-such-host", "'no $HOME `id` \"x\" host'"])
+def test_a_worker_that_cannot_start(w, program):
+    # Without servo's `env` prefix hopper starts the program itself.
+    w.config["program"] = program
+    path = w.bin / "ready.py"
+    path.write_text(path.read_text().replace(
+        '"env PEGBOARD_RUN_ID=run" + goal.replace("-", ""), ', ""))
+    r = w.run(HOPPER_NOTIFY="mychat")
+    assert r.returncode == 2, r
+    (call,) = notified(w)
+    assert call["args"][:2] == ["001-01", "launch-failed"] and len(call["args"]) == 3
+    assert program.strip("'") in call["args"][2]
+    assert call["last"] == "launch-failed"
+
+
+# AC 3
+def test_refusals_of_other_slices_are_not_in_the_reason(w):
+    w.config.update(ready=["001-01", "001-02"], refuse=["001-01"])
+    w.run("sys.exit(3)", HOPPER_NOTIFY="mychat")
+    assert [c["args"] for c in notified(w)] == [["001-02", "not-passed", "the run exited 3"]]
+    assert any("unapproved_ready" in x for x in w.passes()[-1]["reasons"])
+
+
+# AC 5
+@pytest.mark.parametrize("config", [{"ready": []}, {"refuse": ["001-01"]}])
+def test_no_run_no_message(w, config):
+    w.config.update(config)
+    assert w.run(HOPPER_NOTIFY="mychat").returncode == 0
+    assert len(w.passes()) == 1 and notified(w) == []
+
+
+def test_a_failed_claim_sends_no_message(w):
+    hook = w.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert w.run(HOPPER_NOTIFY="mychat").returncode == 2
+    assert w.passes()[-1]["outcome"] == "claim-failed" and notified(w) == []
+
+
+def test_a_slice_claimed_elsewhere_sends_no_message(w):
+    w.config["before"] = [["git", "push", "-q", "origin", "main:refs/heads/hopper/001-01"]]
+    assert w.run(HOPPER_NOTIFY="mychat").returncode == 0
+    assert w.passes()[-1]["outcome"] == "claimed-elsewhere" and notified(w) == []
+
+
+# AC 7
+def test_the_command_gets_hoppers_environment_and_the_worker_does_not(w):
+    w.run(HOPPER_NOTIFY="mychat", CHAT_TOKEN="made-up")
+    (call,) = notified(w)
+    assert (call["token"], call["stdin"], call["cwd"]) == ("made-up", "", str(w.work.resolve()))
+    names = (w.home / "worker-names").read_text().split()
+    assert "PATH" in names and not {"HOPPER_NOTIFY", "CHAT_TOKEN"} & set(names)
+
+
+# AC 8
+@pytest.mark.parametrize("command", ["no-such-chat", "failing", "hanging"])
+def test_a_broken_command_is_reported_and_changes_nothing_else(w, command):
+    w.script("failing", "sys.exit(5)")
+    w.script("hanging", "import time; (HOME / 'pid').write_text(str(os.getpid())); time.sleep(60)")
+    begin = time.monotonic()
+    r = w.run(WORK, HOPPER_NOTIFY=command)
+    assert r.returncode == 0, r
+    assert time.monotonic() - begin < 30
+    assert "HOPPER_NOTIFY" in r.stderr and "Traceback" not in r.stderr
+    last = w.passes()[-1]
+    assert len(w.passes()) == 2 and last["publish"] == "draft-opened" and last["reasons"] == []
+    if command == "hanging":
+        with pytest.raises(ProcessLookupError):  # it was killed
+            os.kill(int((w.home / "pid").read_text()), 0)
+
+
+# AC 9
+def test_a_malformed_value_stops_the_pass_before_anything_is_claimed(w):
+    before = w.remote_refs()
+    r = w.run(HOPPER_NOTIFY="mychat 'x")
+    assert r.returncode == 2, r
+    assert "HOPPER_NOTIFY" in r.stderr and "Traceback" not in r.stderr
+    assert w.remote_refs() == before and not (w.home / "worker-names").exists()
+
+
+# AC 10
+@pytest.mark.parametrize("env", [{}, {"HOPPER_NOTIFY": ""}, {"HOPPER_NOTIFY": "  "}])
+def test_without_a_command_nothing_changes(w, env):
+    r = w.run(WORK, **env)
+    assert r.returncode == 0 and "HOPPER_NOTIFY" not in r.stderr
+    assert w.passes()[-1]["publish"] == "draft-opened" and notified(w) == []
+
+=== acceptance/test_004_03.py
+"""004-03: `hopper clean` removes worktrees and local branches whose work is merged."""
+
+import json
+import shutil
+
+import pytest
+from night_world import World
+
+BRANCH = "hopper/001-01"
+
+
+@pytest.fixture
+def w(tmp_path):
+    w = World(tmp_path)
+    (w.work / ".git" / "info" / "exclude").write_text(".hopper/\n*.env\n")
+    return w
+
+
+def tree(w, sid="001-01"):
+    return w.work / ".hopper" / "worktrees" / sid
+
+
+def slice_(w, sid="001-01", **pull):
+    """A finished run's worktree and branch with one commit, and its pull request, merged by
+    squash: main has the change in a commit of its own, and the remote branch is gone."""
+    w.git("worktree", "add", "-q", "-b", f"hopper/{sid}", str(tree(w, sid)), "main")
+    sha = w.commit(f"work-{sid}", cwd=tree(w, sid))
+    add_pull(w, sid, sha, **pull)
+    record(w, sid, "started")
+    record(w, sid, "launched")
+    return sha
+
+
+def add_pull(w, sid, sha, merged=True, state="closed", base="main"):
+    number = len(w.config["pulls"]) + 1
+    w.git("push", "-q", "origin", f"{sha}:refs/pull/{number}/head")  # GitHub keeps this ref
+    w.config["pulls"].append({
+        "number": number, "state": state, "draft": False,
+        "html_url": f"https://github.com/acme/calc/pull/{number}",
+        "merged_at": "2026-12-20T07:00:00Z" if merged else None,
+        "head": {"ref": f"hopper/{sid}", "sha": sha}, "base": {"ref": base}})
+
+
+def record(w, sid, outcome, run="run1"):
+    with open(w.work / ".hopper" / "passes.jsonl", "a") as f:
+        f.write(json.dumps({"v": 1, "slice": sid, "outcome": outcome, "run_id": run}) + "\n")
+
+
+def branches(w):
+    return w.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+
+def assert_removed(w, r, sid="001-01"):
+    assert f"removed {sid}" in r.stdout.splitlines(), r
+    assert not tree(w, sid).exists() and f"hopper/{sid}" not in branches(w)
+    assert f"worktrees/{sid}" not in w.git("worktree", "list")
+
+
+def assert_kept(w, r, reason, sid="001-01"):
+    (line,) = [x for x in r.stdout.splitlines() if x.startswith(f"kept {sid}: ")]
+    assert reason in line, r
+    assert f"hopper/{sid}" in branches(w)
+
+
+# AC 1, 2, 8
+def test_a_squash_merged_slice_is_removed_and_nothing_else(w):
+    slice_(w)
+    for name in ("feature", "hopper/notes"):
+        w.git("branch", name)
+    w.git("worktree", "add", "-q", "-b", "mine", str(w.home / "mine"))
+    logs = w.work / ".hopper" / "logs"
+    logs.mkdir()
+    (logs / "x").write_text("output")
+    passes, remote = w.passes(), w.remote_refs()
+    r = w.hopper("clean")
+    assert r.returncode == 0, r
+    assert_removed(w, r)
+    assert sorted(branches(w)) == ["feature", "hopper/notes", "main", "mine"]
+    assert (w.home / "mine" / "a").exists() and (logs / "x").read_text() == "output"
+    assert w.passes() == passes and w.remote_refs() == remote
+    calls = [json.loads(x) for x in (w.home / "gh-calls").read_text().splitlines()]
+    assert not [c for c in calls if {"POST", "PUT", "PATCH", "DELETE"} & set(c)]
+
+
+# AC 1: a reviewer's later commit is in the pull request, but not on this machine.
+def test_a_branch_behind_its_merged_pull_request_is_removed(w):
+    slice_(w)
+    other = w.home / "other"
+    w.git("clone", "-q", str(w.bare), str(other))
+    w.git("fetch", "-q", "origin", "refs/pull/1/head", cwd=other)
+    w.git("checkout", "-q", "FETCH_HEAD", cwd=other)
+    w.config["pulls"] = []
+    sha = w.commit("review", cwd=other)
+    w.git("push", "-q", "origin", f"{sha}:refs/pull/1/head", cwd=other)
+    add_pull_known(w, sha)
+    r = w.hopper("clean")
+    assert r.returncode == 0, r
+    assert_removed(w, r)
+
+
+def add_pull_known(w, sha):
+    """A merged pull request whose head commit this clone has never seen."""
+    w.config["pulls"].append({
+        "number": 1, "state": "closed", "draft": False, "merged_at": "2026-12-20T07:00:00Z",
+        "html_url": "https://github.com/acme/calc/pull/1",
+        "head": {"ref": BRANCH, "sha": sha}, "base": {"ref": "main"}})
+
+
+# AC 1, 8: another remote name, and the remote branch still there.
+def test_a_named_remote_whose_branch_still_exists(w):
+    slice_(w)
+    w.git("push", "-q", "origin", BRANCH)
+    w.git("remote", "rename", "origin", "hub")
+    before = w.remote_refs()
+    assert_removed(w, w.hopper("clean", "--remote", "hub"))
+    assert w.remote_refs() == before
+
+
+# AC 10
+def test_a_commit_made_while_cleaning_is_not_lost(w):
+    slice_(w)
+    w.config["gh_does"] = [["git", "-C", str(tree(w)), "commit", "-q", "--allow-empty", "-m", "late"]]
+    assert_kept(w, w.hopper("clean"), "")
+    assert w.git("log", "-1", "--format=%s", BRANCH) == "late"
+
+
+# AC 3: no merged pull request.
+@pytest.mark.parametrize("pull", [
+    {"merged": False, "state": "open"}, {"merged": False}, {"base": "develop"}, None])
+def test_unmerged_work_is_kept(w, pull):
+    sha = slice_(w, **(pull or {}))
+    if pull is None:
+        w.config["pulls"] = []
+    r = w.hopper("clean")
+    assert r.returncode == 0, r
+    assert_kept(w, r, "no merged pull request")
+    assert w.git("rev-parse", "HEAD", cwd=tree(w)) == sha
+
+
+def test_a_run_that_committed_nothing_is_kept(w):
+    w.git("worktree", "add", "-q", "-b", BRANCH, str(tree(w)), "main")
+    assert_kept(w, w.hopper("clean"), "no merged pull request")
+    assert tree(w).exists()
+
+
+# AC 3 and 4: merged, but something exists only here. `--drop-ignored` saves none of it.
+def commit_more(w):
+    w.commit("later", cwd=tree(w))
+
+
+def untracked(w):
+    (tree(w) / "new.txt").write_text("x")
+
+
+def untracked_hidden(w):
+    w.git("config", "status.showUntrackedFiles", "no")
+    untracked(w)
+
+
+def modified(w):
+    (tree(w) / "a").write_text("changed")
+
+
+def staged(w):
+    modified(w)
+    w.git("add", "a", cwd=tree(w))
+
+
+def detached(w):
+    w.git("checkout", "-q", "--detach", cwd=tree(w))
+    w.commit("only-here", cwd=tree(w))
+
+
+def unfinished(w):
+    record(w, "001-01", "started", "run2")
+
+
+def unfinished_then_claimed_elsewhere(w):
+    unfinished(w)
+    record(w, "001-01", "claimed-elsewhere", "run3")
+
+
+def locked(w):
+    w.git("worktree", "lock", str(tree(w)))
+
+
+@pytest.mark.parametrize("flags", [(), ("--drop-ignored",)])
+@pytest.mark.parametrize("change,reason", [
+    (commit_more, "commits"), (untracked, "uncommitted"), (untracked_hidden, "uncommitted"),
+    (modified, "uncommitted"), (staged, "uncommitted"), (detached, "HEAD"),
+    (unfinished, "not finished"),
+    (unfinished_then_claimed_elsewhere, "not finished"), (locked, "in use")])
+def test_what_exists_only_here_is_kept(w, change, reason, flags):
+    slice_(w)
+    change(w)
+    head = w.git("rev-parse", "HEAD", cwd=tree(w))
+    files = {p.name: p.read_bytes() for p in tree(w).iterdir()}
+    r = w.hopper("clean", *flags)
+    assert r.returncode == 0, r
+    assert_kept(w, r, reason)
+    assert w.git("rev-parse", "HEAD", cwd=tree(w)) == head
+    assert {p.name: p.read_bytes() for p in tree(w).iterdir()} == files
+
+
+def test_a_branch_checked_out_elsewhere_is_kept(w):
+    slice_(w)
+    w.git("worktree", "remove", str(tree(w)))
+    w.git("worktree", "add", "-q", str(w.home / "mine"), BRANCH)
+    assert_kept(w, w.hopper("clean"), "in use")
+    assert (w.home / "mine" / "work-001-01").exists()
+
+
+# AC 3, 4
+def test_ignored_files_are_dropped_only_when_asked(w):
+    slice_(w)
+    (tree(w) / "secret.env").write_text("only here")
+    r = w.hopper("clean")
+    assert r.returncode == 0, r
+    assert_kept(w, r, "ignored")
+    assert (tree(w) / "secret.env").read_text() == "only here"
+    assert_removed(w, w.hopper("clean", "--drop-ignored"))
+
+
+# AC 5
+@pytest.mark.parametrize("by_hand", [True, False])
+def test_a_branch_without_its_worktree_is_removed(w, by_hand):
+    slice_(w)
+    w.git("worktree", "add", "-q", "-b", "mine", str(w.home / "mine"))
+    shutil.rmtree(w.home / "mine")  # as on a disk that isn't mounted
+    if by_hand:
+        shutil.rmtree(tree(w))
+    else:
+        w.git("worktree", "remove", str(tree(w)))
+    assert_removed(w, w.hopper("clean"))
+    assert str(w.home / "mine") in w.git("worktree", "list")
+
+
+def test_commits_of_a_detached_worktree_whose_folder_is_gone_are_kept(w):
+    slice_(w)
+    detached(w)
+    shutil.rmtree(tree(w))
+    assert_kept(w, w.hopper("clean"), "HEAD")
+    assert "worktrees/001-01" in w.git("worktree", "list")
+
+
+def test_a_branch_without_its_worktree_and_unmerged_is_kept(w):
+    slice_(w, merged=False)
+    shutil.rmtree(tree(w))
+    assert_kept(w, w.hopper("clean"), "no merged pull request")
+
+
+# AC 6
+def test_gh_failing_for_one_slice_keeps_it_and_handles_the_others(w):
+    slice_(w)
+    slice_(w, "001-02")
+    w.config["gh_fails"] = [BRANCH]
+    r = w.hopper("clean")
+    assert r.returncode == 2, r
+    assert_kept(w, r, "gh")
+    assert tree(w).exists()
+    assert_removed(w, r, "001-02")
+
+
+def test_a_removal_that_git_refuses_keeps_the_slice(w):
+    slice_(w)
+    slice_(w, "001-02")
+    # What git looks for to refuse a worktree with submodules.
+    (w.work / ".git" / "worktrees" / "001-01" / "modules" / "sub").mkdir(parents=True)
+    r = w.hopper("clean")
+    assert r.returncode == 2, r
+    assert_kept(w, r, "git")
+    assert tree(w).exists()
+    assert_removed(w, r, "001-02")
+
+
+def test_an_unreadable_remote_removes_nothing(w):
+    slice_(w)
+    w.git("remote", "set-url", "origin", str(w.home / "nowhere"))
+    r = w.hopper("clean")
+    assert r.returncode == 2 and "Traceback" not in r.stderr and "usage:" not in r.stderr, r
+    assert tree(w).exists() and BRANCH in branches(w)
+
+
+# AC 7
+def test_nothing_to_clean(w):
+    r = w.hopper("clean")
+    assert r.returncode == 0 and r.stdout.strip() == "hopper: nothing to clean", r
+    assert not (w.home / "gh-calls").exists()
+
+
+# AC 9
+def test_from_inside_a_worktree_nothing_changes(w):
+    slice_(w)
+    r = w.hopper("clean", cwd=tree(w))
+    assert r.returncode == 2 and "main clone" in r.stderr, r
+    assert tree(w).exists() and BRANCH in branches(w)
+
+=== docs/specs/004-night-runs/slice-01-keep-output.md
+---
+status: ready
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: Keep what the worker printed, per run
+
+## Acceptance Criteria
+
+1. After a run, one file in the clone's `.hopper/logs/` holds everything the worker printed to stdout and to stderr, byte for
+   byte, also bytes that aren't UTF-8. This holds for a run that passed and for one that didn't.
+2. The pass's last line in `.hopper/passes.jsonl` has `log`: the file's path from the top of the clone, such as
+   `.hopper/logs/<name>`. The `started` line has the same `log`, so the output of a killed pass can be found.
+   If the worker's program then can't be started, both lines still have it, and the file is empty.
+3. Each run has its own file. A second run of the same slice, also with the same run id, leaves the first run's file as it was.
+4. A worker that prints nothing leaves an empty file.
+5. A pass that writes no `started` line (such as nothing ready) has `log` null and makes no file.
+6. When `publish` is anything but `draft-opened` or `draft-exists`, hopper prints the `log` path at the end of the pass.
+7. The worker's output still shows in hopper's own output while the run goes on, not only at its end. Which of
+   hopper's two streams it shows on is open.
+8. If hopper is killed during a run, the worker goes on as it does today, and the file has what it printed before and after.
+9. The pass ends when the worker exits, also if a process that the worker started still runs and holds its output open.
+10. If the file can't be made (such as `.hopper/logs` being a file), the run still happens and is published as usual, `log` is
+    null, and `reasons` has an entry that contains `output not kept`. The exit code doesn't change.
+11. What must not change: the exit codes, the other fields of the pass record, and the variables the worker sees.
+
+=== docs/specs/004-night-runs/slice-02-notify.md
+---
+status: ready
+tests: acceptance/test_004_02.py
+---
+
+# 004-02: Tell the owner when a run ends, through their own command
+
+`$HOPPER_NOTIFY` is split into words like `$HOPPER_SERVO`, without a shell. hopper adds three arguments: slice, outcome, reason.
+
+## Acceptance Criteria
+
+1. When a run ends, the command is run once, with exactly three arguments after its own words. With
+   `HOPPER_NOTIFY="mychat --room 'night runs'"` it gets `--room`, `night runs`, then:
+
+   | Run | slice | outcome | reason |
+   | --- | --- | --- | --- |
+   | servo passed it, draft opened | `001-01` | `draft-opened` | the pull request's URL |
+   | the worker exited 3 | `001-01` | `not-passed` | `the run exited 3` |
+   | servo recorded `plateau` | `001-01` | `not-passed` | `servo recorded end 'plateau' for run run00101` |
+
+   The outcome is the pass record's `publish`; for `draft-exists` the reason is the URL too.
+2. If the worker's program can't be started after the `started` line was written, the outcome is `launch-failed` and the
+   reason names the program.
+3. The reason is about this run only: refusals of other slices and version warnings in `reasons` aren't in it.
+4. The arguments arrive as they are: `$`, quotes, backticks and spaces in a reason are neither expanded nor split.
+5. A pass that starts no worker (nothing ready, all refused, claimed elsewhere, claim failed) doesn't run the command.
+6. The pass's last line is in `.hopper/passes.jsonl` before the command starts.
+7. The command gets hopper's whole environment, such as a chat token, runs in the folder hopper was started in, and has an empty stdin.
+   The worker gets neither `HOPPER_NOTIFY` nor any variable it didn't get before.
+8. If the command isn't found, exits with another code than 0, or still runs after 10 seconds (hopper then kills that process), hopper says
+   so on stderr, naming `HOPPER_NOTIFY`. The pass's exit code and record stay as without the command.
+9. A value that can't be split, such as `mychat 'x`, ends the pass with exit 2 and a message naming `HOPPER_NOTIFY`,
+   before servo is asked and before anything is claimed.
+10. Unset, empty or blank means no command, and hopper behaves as before.
+
+=== docs/specs/004-night-runs/slice-03-clean.md
+---
+status: ready
+tests: acceptance/test_004_03.py
+---
+
+# 004-03: `hopper clean` removes worktrees and local branches whose work is merged
+
+`hopper clean [--remote origin] [--drop-ignored]` looks at each slice that has a worktree `.hopper/worktrees/<NNN-MM>` or a local branch
+`hopper/<NNN-MM>`. It asks GitHub through `gh api`, as publishing does, for the pull requests from that branch.
+
+For the tests: their `gh` answers `repos/<owner>/<repo>/pulls?head=<owner>:<branch>&state=closed` (or `all`) with GitHub's JSON list
+(`merged_at`, `head.sha`, `base.ref` and so on). It can't apply `--jq`, so hopper parses the JSON itself.
+
+## Acceptance Criteria
+
+1. A slice is **merged** if a pull request from its branch has `merged_at` set, its base is the remote's default branch, and the local
+   branch's commit is that pull request's head commit or an ancestor of it. It makes no difference whether it was merged
+   by squash, rebase or a merge commit, or whether the remote branch still exists.
+2. For a merged slice with nothing else on this machine, the worktree and the local branch are removed, and stdout has `removed 001-01`.
+3. Everything else is kept, unchanged, with one line on stdout, `kept 001-01: <reason>`. The reason contains the text shown:
+
+   | What is there | Reason contains |
+   | --- | --- |
+   | no pull request, an open one, one closed unmerged, or one merged into another branch | `no merged pull request` |
+   | a local commit that the merged pull request doesn't have | `commits` |
+   | a changed, staged or untracked file, also if git is configured not to show untracked files | `uncommitted` |
+   | a file that git ignores | `ignored` |
+   | a worktree whose HEAD isn't on `hopper/<NNN-MM>`, such as a detached one, also if its folder was deleted by hand | `HEAD` |
+   | the slice's last `started` line in `passes.jsonl` has no later line of that slice with the same `run_id`: it still runs, or its pass was killed | `not finished` |
+   | the branch is checked out in a worktree elsewhere, or the worktree is locked | `in use` |
+
+   If several apply, any one of them will do.
+4. With `--drop-ignored`, ignored files don't keep a worktree. Every other row of the table still does.
+5. A merged slice of which only the branch is left, also because someone deleted the worktree's folder by hand, loses the branch: `removed 001-01`.
+   Git's records of other worktrees whose folder is missing, such as on a disk that isn't mounted, stay.
+6. If `gh` fails for a slice, that slice is kept with a reason that contains `gh`, the others are still handled, and the exit code is 2.
+   The same holds, with a reason that contains `git`, if git refuses a removal, such as for a worktree with submodules; its branch stays too.
+   If the remote can't be read, nothing is removed and the exit code is 2. Otherwise the exit code is 0.
+7. With no such worktree or branch it prints `hopper: nothing to clean`, exits 0 and doesn't call `gh`.
+8. What must not change: the remote and its branches; pull requests; branches with other names, such as `hopper/notes`, `feature` or the default
+   branch; worktrees elsewhere; `.hopper/passes.jsonl` and `.hopper/logs/`.
+9. Run from inside one of the linked worktrees, it changes nothing and exits 2 with a message that says to run it in the main clone.
+10. A commit made while hopper is cleaning isn't lost: no removal is forced, and the branch is deleted only if it is still at the commit
+    that was checked.
+
+=== docs/specs/004-night-runs/spec.md
+---
+status: ready
+---
+
+# 004: See in the morning what hopper did at night
+
+## Why
+
+The owner lets hopper run at night. In the morning what the worker printed is gone, so a run that didn't pass can't be
+explained; nothing tells them that a run ended; and worktrees and local branches of finished slices pile up.
+
+## Slices, in order
+
+None needs another; each can be built and merged alone.
+
+1. [004-01](slice-01-keep-output.md): keep what the worker printed, one file per run.
+2. [004-02](slice-02-notify.md): run the owner's own command when a run ends.
+3. [004-03](slice-03-clean.md): `hopper clean` removes local worktrees and branches whose work is merged.
+
+Each slice also describes its behaviour in `README.md` and `skills/hopper/SKILL.md`.
+
+(Numbers 001 to 003 are taken: the code and the README name them, though their files aren't in this repository.)
+
+## Decisions this keeps
+
+[ADR-0003](../../decisions/adr-0003-publish-passed-runs-as-drafts.md) is in force.
+
+- hopper waits for the worker and "does not watch, steer or resume" it. Keeping output is copying it: hopper never reads it to
+  decide anything, and a worker outlives a killed hopper as it does today.
+- After a run that didn't pass "nothing leaves the machine". The kept output stays in `.hopper/`. The notify command
+  gets three short texts and never the output or the work; where it sends them is the owner's choice.
+- Failed and partial work "stays in the local worktree". `hopper clean` never removes it.
+
+## Choices made for the owner
+
+- Output is kept for every run, also one that passed, and hopper deletes none of it.
+- A run is a worker that was started. A pass that starts none (nothing ready, all refused, claimed elsewhere) doesn't notify:
+  on a schedule that would be a message every half hour.
+- For a draft, the "reason" given to the command is the pull request's URL.
+- "Merged" means a merged pull request into the default branch that contains the local branch's commit. That also recognises
+  squash and rebase merges, which git alone can't.
+- Cleaning is a command the owner runs or schedules. A pass never cleans.
+- Files that git ignores exist only on this machine too, and `git worktree remove` deletes them without a word. A worktree
+  that has any is kept, unless the owner says `--drop-ignored`.
+
+## Not in this plan
+
+- Sending the output itself, or a ready-made message for any chat.
+- Deleting kept output, by age or size.
+- Removing remote branches (`hopper release` handles empty claims), or worktrees and branches hopper didn't make.
+- Publishing or resuming a run whose hopper was killed.
+
+## Where it ends
+
+These don't count as faults of a slice:
+
+| Case | What happens |
+| --- | --- |
+| Secrets in the output, such as a token the worker printed | kept as printed; the file is as private as the worktree |
+| The order of lines printed at the same moment to stdout and stderr | either order |
+| Colours or a progress bar that a worker shows only on a terminal | may be missing: its output goes to a file |
+| The disk fills up during a run | the file may be cut short; the run goes on |
+| Shell syntax in `$HOPPER_NOTIFY`, such as <code>a &#124; b</code> or `$HOME` | passed on as plain words; the owner uses a script |
+| hopper itself is killed, or the machine stops | no notification; the output so far is kept |
+| A process that the notify command left in the background | hopper doesn't look for it |
+| Work merged without a pull request, or on a host other than GitHub | kept, as `no merged pull request` |
+| Commits that were amended or reset away, so on no branch | not work that is kept; git's own reflog rules hold |
+| Files hidden from git by hand (`git update-index --skip-worktree`) | not noticed |
+| A file written into a worktree in the moment between hopper's last look and the removal | git's own check is enough; hopper never forces a removal |
+| A line in `passes.jsonl` that isn't JSON | skipped |
+

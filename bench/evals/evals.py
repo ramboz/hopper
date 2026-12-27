@@ -329,7 +329,7 @@ def look(changed, old):
 def run(setup, name, number, model, dry=None, label="dry"):
     """One session on one task. After a stop at a decision, in the first round, the owner says yes."""
     what, world, began = about(name), None, time.time()
-    row = {"model": label, "model_hash": slim.short("claude", model), "setup": setup, "task": name, "group": what["group"], "round": number, "contradiction": what.get("contradiction", "")}
+    row = {"model": label, "model_hash": slim.short("claude", model), "setup": setup, "task": name, "group": what["group"], "round": number, "contradiction": what.get("contradiction", ""), "jig": CONFIG["jig"]}
     ask, agents = (folder_of(name) / "ask.txt").read_text().strip() + "\n", what["repo"] != "skerry"  # bench/slim had no helpers either
     place = f"{label}/{setup}/{name}-{number}"
     try:
@@ -500,7 +500,7 @@ def frozen(label):
 
 def jobs(chosen, rounds=None):
     todo = [(s, n, r) for n in chosen for s in setups_of(about(n)["group"]) for r in range(1, (rounds or CONFIG["rounds"][about(n)["group"]]) + 1)]
-    return sorted(todo, key=lambda j: j[2])
+    return sorted(todo, key=lambda j: (about(j[1])["group"] == "real", j[2]))  # what has bars comes first, if the money should run out
 
 
 def go(todo, model, label, purse, workers, frozen_at):

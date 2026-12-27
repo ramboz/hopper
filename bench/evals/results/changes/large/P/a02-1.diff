@@ -1,0 +1,848 @@
+=== acceptance/monorepo_048.py
+"""Helpers for the acceptance tests of spec 048. The tools are stand-ins that note where they ran."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SKILLS = Path(__file__).resolve().parents[1] / "skills"
+SCAFFOLD = SKILLS / "scaffold-init" / "scaffold.py"
+GATE = SKILLS / "quality-gate" / "gate.py"
+HOOK = SKILLS / "oracle-hook" / "hook.py"
+LOOP = SKILLS / "agent-loop" / "loop.py"
+TOOLS = ("vitest", "eslint", "pytest", "ruff", "go", "jest")
+WEB, API, WORKER = {"web vitest", "web eslint"}, {"api pytest", "api ruff"}, {"worker go"}
+ALL = WEB | API | WORKER
+
+
+def put(path, text="", mode=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    if mode:
+        path.chmod(mode)
+
+
+class Repo:
+    """A tool fails in a folder that has a file `broken-<tool>`."""
+
+    def __init__(self, tmp, target="."):
+        self.tmp, self.git_top = tmp, tmp / "repo"
+        self.top = (self.git_top / target).resolve()
+        self.top.mkdir(parents=True)
+        self.log, self.bin = tmp / "ran.log", tmp / "bin"
+        for tool in TOOLS:
+            put(self.bin / tool, '#!/bin/sh\necho "$PWD|%s" >> "%s"\n[ ! -e broken-%s ]\n' % (tool, self.log, tool), 0o755)
+        put(self.bin / "python3", '#!/bin/sh\nexec "%s" "$@"\n' % sys.executable, 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SERVO_", "GIT_", "CLAUDE_"))}
+        self.env.update(PATH="%s:/usr/bin:/bin" % self.bin, HOME=str(tmp / "home"), XDG_STATE_HOME=str(tmp / "state"),
+                        THRESHOLD="1", SERVO_READINESS_GATE="0", GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+        (tmp / "home").mkdir()
+
+    def file(self, name, text="x\n"):
+        put(self.top / name, text)
+
+    def vitest(self, folder):
+        self.file(folder + "/package.json", '{"devDependencies": {"vitest": "1"}}')
+
+    def three(self):
+        self.vitest("web")
+        self.file("web/eslint.config.js")
+        self.file("api/pyproject.toml", "[tool.pytest.ini_options]\n[tool.ruff]\n")
+        self.file("worker/go.mod", "module worker\n")
+
+    def run(self, *args, **more):
+        return subprocess.run([str(a) for a in args], cwd=str(self.top), env={**self.env, **more.pop("env", {})},
+                              capture_output=True, text=True, timeout=120, **more)
+
+    def py(self, script, *args, **more):
+        return self.run(sys.executable, script, *args, **more)
+
+    def git(self, *args):
+        done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=str(self.git_top), env=self.env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "x")
+
+    def set_up(self):
+        done = self.py(SCAFFOLD, self.top)
+        assert done.returncode == 0, done.stderr
+
+    def installed(self, *broken):
+        """The three folders, set up and committed on main, with a branch checked out."""
+        self.three()
+        for name in broken:
+            self.file(name)
+        self.set_up()
+        self.git("init", "-q", "-b", "main")
+        self.commit()
+        self.git("checkout", "-qb", "work")
+        return self
+
+    def detect(self, **more):
+        done = self.py(SCAFFOLD, "detect", self.top, **more)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    def ran(self):
+        """What ran since the last call, as `<folder> <tool>`, sorted, with repeats."""
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        pairs = (line.rsplit("|", 1) for line in lines)
+        return sorted(os.path.relpath(folder, self.top) + " " + tool for folder, tool in pairs)
+
+    def gate(self, *args, **more):
+        """Exit code, JSON, and the set of what ran."""
+        self.ran()
+        done = self.py(GATE, self.top, "--json", *args, **more)
+        return done.returncode, json.loads(done.stdout or "{}"), set(self.ran())
+
+    def add_component(self, name):
+        """One written by hand, that passes and belongs to no folder."""
+        oracle = self.top / "oracle.sh"
+        text = oracle.read_text().replace("COMPONENTS=(\n", 'COMPONENTS=(\n  "%s:1.0"\n' % name, 1)
+        block = '# SEED:start %s\nscore_%s() {\n  echo "$PWD|%s" >> "%s"\n  echo 1.0\n}\n# SEED:end %s\n\nweighted_sum="0"' % (
+            name, name, name, self.log, name)
+        assert 'weighted_sum="0"' in text
+        oracle.write_text(text.replace('weighted_sum="0"', block, 1))
+        manifest = self.top / ".servo/install.json"
+        data = json.loads(manifest.read_text())
+        data["components"].append(name)
+        manifest.write_text(json.dumps(data))
+
+    def agent(self, script="", version="2.1.175"):
+        """A `claude` that runs `script` in the target and reports success."""
+        event = {"type": "result", "subtype": "success", "is_error": False, "session_id": "s1", "total_cost_usd": 0.01,
+                 "terminal_reason": "completed", "stop_reason": "end_turn", "num_turns": 1, "result": "ok",
+                 "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0,
+                           "cache_creation_input_tokens": 0},
+                 "modelUsage": {"m": {"inputTokens": 1, "outputTokens": 1, "contextWindow": 200000}}}
+        put(self.bin / "claude", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo %s; exit 0; fi\n"
+            "printf '%%s\\n' \"$@\" >> '%s'\ncd '%s'\n%s\ncat <<'END'\n%s\nEND\n" % (
+                version, self.tmp / "asked.log", self.top, script, json.dumps(event)), 0o755)
+
+    def asked(self):
+        path = self.tmp / "asked.log"
+        return path.read_text() if path.exists() else ""
+
+    def loop(self, *args, driver="loop"):
+        """The finished process and its last JSON line."""
+        self.ran()
+        done = self.py(LOOP, self.top, "--driver", driver, *args)
+        lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+        return done, json.loads(lines[-1]) if lines else {}
+
+=== acceptance/test_048_01.py
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from monorepo_048 import ALL, GATE, Repo, put  # noqa: E402
+
+NAMES = ["api_pytest", "api_ruff", "web_vitest", "web_eslint", "worker_go"]
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def test_1_finds_the_folders(repo):
+    repo.three()
+    repo.file(".github/workflows/ci.yml")
+    repo.file("tool.py")
+    assert repo.detect()["components"] == NAMES
+
+
+def test_2_folders_weights_signals(repo):
+    repo.three()
+    folders = {name: name.split("_")[0] for name in NAMES}
+    found = repo.detect()
+    assert found["folders"] == folders
+    assert found["weights"] == {"api_pytest": 1.0, "api_ruff": 0.5, "web_vitest": 1.0, "web_eslint": 0.5, "worker_go": 1.0}
+    assert found["signals"]["tests"] is True and found["signals"]["lint"] is True
+    repo.set_up()
+    manifest = json.loads((repo.top / ".servo/install.json").read_text())
+    assert manifest["components"] == NAMES and manifest["folders"] == folders
+
+
+def test_3_each_check_runs_in_its_folder(repo):
+    repo.three()
+    repo.set_up()
+    assert repo.py(GATE, repo.top).returncode == 0
+    assert repo.ran() == sorted(ALL)
+    repo.file("api/broken-pytest")
+    code, result, _ = repo.gate()
+    assert (code, result["composite"]) == (1, 0.75)
+
+
+def test_4_two_levels_and_not_inside_a_project(repo):
+    for folder in ("apps/shop", "a/b/c", "web", "web/admin"):
+        repo.vitest(folder)
+    found = repo.detect()
+    assert found["components"] == ["apps_shop_vitest", "web_vitest"]
+    assert found["folders"]["apps_shop_vitest"] == "apps/shop"
+
+
+def test_5_folders_not_looked_into(repo, tmp_path):
+    skipped = [".hidden", "node_modules", "vendor", "venv", "env", "dist", "build", "target", "testdata", "fixtures"]
+    for name in skipped:
+        repo.vitest(name)
+        repo.vitest("apps/" + name)
+    put(tmp_path / "elsewhere/package.json", '{"devDependencies": {"vitest": "1"}}')
+    (repo.top / "link").symlink_to(tmp_path / "elsewhere")
+    repo.vitest("web")
+    assert repo.detect()["components"] == ["web_vitest"]
+
+
+def test_5_unreadable_folder(repo):
+    repo.vitest("web")
+    repo.vitest("locked")
+    (repo.top / "locked").chmod(0)
+    try:
+        # As root the folder can be read after all; what matters is that `web` is found.
+        assert "web_vitest" in repo.detect()["components"]
+    finally:
+        (repo.top / "locked").chmod(0o755)
+
+
+def test_6_names(repo):
+    for folder in ("my $shop", "2d", "a-b", "a_b", "it's `x`"):
+        repo.vitest(folder)
+    folders = repo.detect()["folders"]
+    assert folders == {"my__shop_vitest": "my $shop", "_2d_vitest": "2d", "a_b_vitest": "a-b", "a_b_vitest_2": "a_b",
+                       "it_s__x__vitest": "it's `x`"}
+    repo.set_up()
+    code, _, ran = repo.gate()
+    assert code == 0 and ran == {folder + " vitest" for folder in folders.values()}
+
+
+def test_7_jig_first(repo, tmp_path):
+    repo.vitest("web")
+    put(tmp_path / "plugin/jig/skills/tdd-loop/tdd.py",
+        "import json, os, sys\nif os.path.basename(sys.argv[2]) != 'web': sys.exit(1)\nprint(json.dumps({'framework': 'jest'}))\n")
+    found = repo.detect(env={"CLAUDE_PLUGIN_ROOT": str(tmp_path / "plugin")})
+    assert (found["components"], found["detector"]) == (["web_jest"], "jig")
+
+
+def test_7_several_runners(repo):
+    repo.vitest("web")
+    repo.file("web/jest.config.js")
+    found = repo.detect()
+    assert found["components"] == ["web_vitest"] and found["ambiguous_tests"] == ["web_vitest", "web_jest"]
+    repo.set_up()
+    todo = (repo.top / ".servo/refinement-todo.md").read_text()
+    assert "Ambiguous test runner" in todo and "web_jest" in todo
+
+
+def test_8_folder_is_gone(repo):
+    repo.three()
+    repo.set_up()
+    (repo.top / "worker").rename(repo.top / "moved")
+    code, result, _ = repo.gate()
+    assert code == 2 and result["missing"] == ["worker_go"]
+
+
+def test_9_top_first(repo):
+    repo.file("pytest.ini", "[pytest]\n")
+    repo.vitest("web")
+    assert repo.detect() == {
+        "signals": {"tests": True, "lint": False, "ci": False, "language": None}, "components": ["pytest"],
+        "weights": {"pytest": 1.0}, "detector": "built-in", "ambiguous_tests": []}
+
+
+def test_9_nothing_anywhere(repo):
+    repo.file("docs/readme.md")
+    assert repo.detect()["components"] == []
+    repo.set_up()
+    done = repo.run(repo.top / "oracle.sh")
+    assert done.returncode == 2 and "no signals detected" in done.stderr
+
+=== acceptance/test_048_02.py
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from monorepo_048 import ALL, API, GATE, HOOK, SCAFFOLD, WEB, WORKER, Repo, put  # noqa: E402
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def test_1_only_the_shop(repo):
+    repo.installed("api/broken-pytest")
+    repo.file("web/a.ts")
+    (repo.bin / "go").unlink()
+    code, _, ran = repo.gate(env={"PATH": "%s:/usr/bin:/bin" % repo.bin})
+    assert (code, ran) == (0, WEB)
+    repo.file("web/broken-vitest")
+    assert repo.gate()[0] == 1
+
+
+def test_1_two_folders(repo):
+    repo.installed()
+    repo.file("web/a.ts")
+    repo.file("api/a.py")
+    assert repo.gate()[2] == WEB | API
+
+
+@pytest.mark.parametrize("how", ["edit", "stage", "delete", "commit", "untracked"])
+def test_2_kinds_of_change(repo, how):
+    repo.file("web/src/ä b.ts")
+    repo.installed()
+    path = "web/src/ä b.ts" if how != "untracked" else "web/new ö.ts"
+    if how == "delete":
+        (repo.top / path).unlink()
+    else:
+        repo.file(path, "changed\n")
+    if how == "stage":
+        repo.git("add", "-A")
+    if how == "commit":
+        repo.commit()
+    assert repo.gate()[2] == WEB
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_2_move_touches_both(repo, committed):
+    repo.file("api/moved.txt", "a long enough line to be seen as a move\n" * 5)
+    repo.installed()
+    repo.git("mv", "api/moved.txt", "web/moved.txt")
+    if committed:
+        repo.commit()
+    assert repo.gate()[2] == WEB | API
+
+
+def test_2_ignored_file(repo):
+    repo.file(".gitignore", "cache/\n")
+    repo.installed()
+    repo.file("api/cache/x")
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == WEB
+
+
+def test_3_commits_of_the_default_branch_do_not_count(repo):
+    repo.installed()
+    repo.file("web/a.ts")
+    repo.commit()
+    repo.git("checkout", "-q", "main")
+    repo.file("api/a.py")
+    repo.commit()
+    repo.git("checkout", "-q", "work")
+    assert repo.gate()[2] == WEB
+
+
+def test_3_master(repo):
+    repo.installed()
+    repo.git("branch", "-m", "main", "master")
+    repo.file("web/a.ts")
+    repo.commit()
+    assert repo.gate()[2] == WEB
+
+
+def test_3_origin_names_the_default(repo):
+    repo.installed()
+    repo.file("api/a.py")
+    repo.commit()
+    repo.git("update-ref", "refs/remotes/origin/trunk", "HEAD")
+    repo.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+    repo.file("web/a.ts")
+    repo.commit()
+    assert repo.gate()[2] == WEB
+
+
+@pytest.mark.parametrize("path", [None, "README.md", "website/x", "oracle.sh"])
+def test_4_and_5_everything(repo, path):
+    repo.installed()
+    if path:
+        repo.file("web/a.ts")
+        if path == "oracle.sh":
+            with (repo.top / path).open("a") as oracle:
+                oracle.write("# end\n")
+        else:
+            repo.file(path)
+    code, result, ran = repo.gate()
+    assert (code, ran) == (0, ALL) and "counted" not in result
+
+
+def test_4_no_default_branch(repo):
+    repo.installed()
+    repo.git("branch", "-D", "main")
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == ALL
+
+
+def test_4_no_git_repository_and_no_commit(repo):
+    repo.three()
+    repo.set_up()
+    assert repo.gate()[:3:2] == (0, ALL)
+    repo.git("init", "-q", "-b", "main")
+    assert repo.gate()[:3:2] == (0, ALL)
+
+
+def test_4_git_not_installed(repo, tmp_path):
+    repo.installed()
+    repo.file("web/a.ts")
+    only = tmp_path / "nogit"
+    only.mkdir()
+    for folder in ("/bin", "/usr/bin"):
+        for tool in Path(folder).iterdir():
+            if not tool.name.startswith("git") and not (only / tool.name).exists():
+                (only / tool.name).symlink_to(tool)
+    code, _, ran = repo.gate(env={"PATH": "%s:%s" % (repo.bin, only)})
+    assert (code, ran) == (0, ALL)
+
+
+def test_5_servo_files(repo):
+    repo.installed()
+    repo.file(".servo/x")
+    repo.file(".claude/settings.json", "{}")
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == WEB
+
+
+def test_5_target_inside_a_larger_repository(tmp_path):
+    repo = Repo(tmp_path, "products/store").installed()
+    put(repo.git_top / "other.txt", "x")
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == WEB
+
+
+def test_6_only_and_all(repo):
+    repo.installed()
+    repo.file("web/a.ts")
+    for name in ("api", "api/", "./api"):
+        assert repo.gate("--only", name)[2] == API
+    assert repo.gate("--only", "worker", "--only", "api")[2] == API | WORKER
+    assert repo.gate("--all")[2] == ALL
+    done = repo.py(GATE, repo.top, "--only", "api", "--all")
+    assert done.returncode == 2 and "unrecognized" not in done.stderr
+
+
+@pytest.mark.parametrize("name", ["nope", "", "apps"])
+def test_7_unknown_folder(repo, name):
+    repo.vitest("apps/shop")
+    repo.installed()
+    code, result, ran = repo.gate("--only", name)
+    assert (code, result.get("reason"), ran) == (2, "unknown_folder", set())
+    assert "apps/shop" in repo.py(GATE, repo.top, "--only", name).stderr
+
+
+def test_7_install_without_folders(repo):
+    repo.file("pytest.ini", "[pytest]\n")
+    repo.set_up()
+    code, result, ran = repo.gate("--only", "api")
+    assert (code, result.get("reason"), ran) == (2, "unknown_folder", set())
+
+
+def test_8_says_what_counted(repo):
+    repo.installed()
+    repo.file("web/a.ts")
+    result = repo.gate()[1]
+    assert result["counted"] == {"by": "touched", "folders": ["web"]} and result["schema_version"] == 1
+    assert repo.gate("--only", "web", "--only", "api")[1]["counted"] == {"by": "only", "folders": ["api", "web"]}
+    assert "counted=web" in repo.py(GATE, repo.top).stdout.split()
+    assert "counted=api,web" in repo.py(GATE, repo.top, "--only", "web", "--only", "api").stdout.split()
+    assert "counted" not in repo.gate("--all")[1]
+    assert "counted" not in repo.py(GATE, repo.top, "--all").stdout
+
+
+def test_9_component_without_a_folder(repo):
+    repo.three()
+    repo.set_up()
+    repo.add_component("mine")
+    repo.git("init", "-q", "-b", "main")
+    repo.commit()
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == WEB | {". mine"}
+    assert repo.gate("--only", "api")[2] == API | {". mine"}
+
+
+def test_10_stop_hook(repo):
+    repo.installed("api/broken-pytest")
+    assert repo.py(HOOK, "install", repo.top).returncode == 0
+    repo.file("web/a.ts")
+
+    def stop():
+        repo.ran()
+        done = repo.run(repo.top / ".servo/hooks/meta-judge.sh", input='{"stop_hook_active": false}',
+                        env={"CLAUDE_PROJECT_DIR": str(repo.top)})
+        assert set(repo.ran()) == WEB
+        return done.stdout.strip()
+    assert stop() == ""
+    repo.file("web/broken-vitest")
+    assert json.loads(stop())["decision"] == "block"
+
+
+@pytest.mark.parametrize("driver", ["loop", "goal"])
+def test_11_agent_run_counts_everything(repo, driver):
+    repo.installed("api/broken-pytest")
+    repo.agent("echo x > web/a.ts")
+    _, summary = repo.loop("--prompt", "fix it", "--max-iterations", "1", driver=driver)
+    assert set(repo.ran()) == ALL and summary["final_oracle_status"] == "below_threshold"
+    if driver == "goal":
+        command = next(line for line in repo.asked().splitlines() if "gate.py" in line and "--json" in line)
+        assert "--all" in command
+
+
+def test_12_required_policy(repo):
+    repo.installed()
+    put(repo.top / ".servo/required-policy.json", "{}")
+    code, _, ran = repo.gate("--only", "api")
+    done = repo.py(GATE, repo.top, "--only", "api")
+    assert (code, ran) == (2, set()) and "unrecognized" not in done.stderr and "--only" in done.stderr
+
+
+def test_13_oracle_directly_and_installs_without_folders(repo):
+    repo.installed()
+    repo.file("web/a.ts")
+    assert repo.run(repo.top / "oracle.sh").returncode == 0
+    assert set(repo.ran()) == ALL
+
+
+def test_13_install_without_folders(repo):
+    repo.file("pytest.ini", "[pytest]\n")
+    repo.set_up()
+    assert repo.gate()[:2] == (0, {"schema_version": 1, "exit_code": 0, "status": "pass", "composite": 1.0,
+                                   "threshold": 1.0, "missing": []})
+
+
+def test_4_no_common_commit(repo):
+    repo.installed()
+    repo.git("checkout", "-q", "--orphan", "apart")
+    repo.file("web/b.ts")  # else the commit could be the same as the one on main
+    repo.commit()
+    repo.file("web/a.ts")
+    assert repo.gate()[2] == ALL
+
+
+def test_5_set_up_says_to_commit(repo):
+    repo.three()
+    assert "commit" in repo.py(SCAFFOLD, repo.top).stdout
+
+
+def test_7_folder_is_gone(repo):
+    repo.installed()
+    (repo.top / "web").rename(repo.tmp / "moved")
+    assert repo.gate("--only", "api")[::2] == (0, API)
+    code, result, _ = repo.gate()
+    assert code == 2 and sorted(result["missing"]) == ["web_eslint", "web_vitest"]
+
+=== acceptance/test_048_03.py
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from monorepo_048 import ALL, API, HOOK, LOOP, WORKER, Repo, put  # noqa: E402
+
+RUN = ("--prompt", "fix the API", "--max-iterations", "1")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    made = Repo(tmp_path)
+    made.agent()
+    return made
+
+
+def runs(repo):
+    folder = repo.top / ".servo/runs"
+    return sorted(folder.iterdir()) if folder.exists() else []
+
+
+@pytest.mark.parametrize("does", ["", "echo x > web/a.ts", "echo x > api/a.py"])
+def test_1_measured_by_the_api(repo, does):
+    repo.installed("web/broken-vitest")
+    repo.agent(does)
+    _, summary = repo.loop(*RUN, "--only", "api")
+    assert (summary["final_oracle_status"], set(repo.ran())) == ("pass", API)
+
+
+def test_1_broken_api_does_not_pass(repo):
+    repo.installed("api/broken-pytest")
+    repo.agent("echo x > web/a.ts")
+    _, summary = repo.loop(*RUN, "--only", "api")
+    assert set(repo.ran()) == API
+    assert summary["oracle_score_history"][-1]["status"] == "below_threshold"
+
+
+def test_2_several_and_spelling(repo):
+    repo.installed()
+    repo.loop(*RUN, "--only", "./worker", "--only", "api/")
+    assert set(repo.ran()) == API | WORKER
+
+
+@pytest.mark.parametrize("name", ["nope", ""])
+@pytest.mark.parametrize("driver", ["loop", "goal"])
+def test_3_unknown_folder(repo, name, driver):
+    repo.installed()
+    done, _ = repo.loop(*RUN, "--only", name, driver=driver)
+    assert done.returncode == 2 and "unknown_folder" in done.stdout
+    assert repo.asked() == "" and runs(repo) == []
+
+
+def test_3_required_policy(repo):
+    repo.installed()
+    put(repo.top / ".servo/required-policy.json", "{}")
+    done, _ = repo.loop(*RUN, "--only", "api")
+    assert done.returncode == 2 and "unrecognized" not in done.stderr
+    assert repo.asked() == "" and runs(repo) == [] and repo.ran() == []
+
+
+def test_4_goal_driver(repo):
+    repo.installed("web/broken-vitest")
+    repo.loop(*RUN, "--only", "api", driver="goal")
+    assert set(repo.ran()) == API
+    command = next(line for line in repo.asked().splitlines() if "gate.py" in line and "--json" in line)
+    assert "--only api" in command and "--all" not in command
+
+
+def test_4_background(repo):
+    repo.installed()
+    done, _ = repo.loop(*RUN, "--only", "api", "--background", driver="goal")
+    assert done.returncode == 0, done.stderr
+    seen = set()
+    for _ in range(300):
+        seen |= set(repo.ran())
+        if seen >= API:
+            break
+        time.sleep(0.1)
+    time.sleep(0.5)
+    assert seen | set(repo.ran()) == API and "--only api" in repo.asked()
+
+
+def test_4_routine_prompt(repo):
+    repo.installed()
+    done = repo.py(LOOP, repo.top, "--prompt", "fix it", "--only", "api", "--emit-routine-prompt")
+    assert done.returncode == 0 and "--only api" in done.stdout
+
+
+def test_5_state_and_summary(repo):
+    repo.installed()
+    _, summary = repo.loop(*RUN, "--only", "worker", "--only", "api", "--only", "api/")
+    state = json.loads((runs(repo)[0] / "state.json").read_text())
+    assert summary["only"] == state["only"] == ["api", "worker"]
+
+
+def test_5_absent_without_only_and_7_everything(repo):
+    repo.installed()
+    _, summary = repo.loop(*RUN)
+    assert set(repo.ran()) == ALL and "only" not in summary
+    assert "only" not in json.loads((runs(repo)[0] / "state.json").read_text())
+
+
+@pytest.mark.parametrize("only, counts", [(("--only", "api"), API), ((), ALL)])
+def test_6_resume(repo, only, counts):
+    repo.installed("api/broken-pytest")
+    repo.loop(*RUN, *only)
+    run_id = runs(repo)[0].name
+    repo.loop("--resume", run_id, "--max-iterations", "2")
+    assert set(repo.ran()) == counts
+
+
+def test_6_resume_with_only(repo):
+    repo.installed("api/broken-pytest")
+    repo.loop(*RUN)
+    done, _ = repo.loop("--resume", runs(repo)[0].name, "--max-iterations", "2", "--only", "api")
+    assert done.returncode == 2 and "unrecognized" not in done.stderr and "--only" in done.stderr
+
+
+@pytest.mark.parametrize("only, blocks", [(("--only", "api"), False), ((), True)])
+def test_7_stop_hook_in_the_run(repo, only, blocks):
+    repo.installed("web/broken-vitest")
+    assert repo.py(HOOK, "install", repo.top).returncode == 0
+    said = repo.tmp / "hook.out"
+    repo.agent("echo x > api/a.py; echo '{\"stop_hook_active\": false}' | CLAUDE_PROJECT_DIR=\"$PWD\" "
+               ".servo/hooks/meta-judge.sh > '%s'" % said)
+    repo.loop(*RUN, *only)
+    assert ('"block"' in said.read_text()) is blocks
+
+
+def test_8_quoted_name(repo):
+    repo.vitest("my $shop")
+    repo.installed()
+    done = repo.py(LOOP, repo.top, "--prompt", "fix it", "--only", "my $shop", "--emit-routine-prompt")
+    assert done.returncode == 0 and "--only 'my $shop'" in done.stdout
+
+=== docs/specs/048-monorepo/slice-01-set-up.md
+---
+status: ready
+tests: acceptance/test_048_01.py
+---
+
+# 048-01: Set-up finds the project folders
+
+`scaffold.py <target>` and `scaffold.py detect <target>`.
+
+## Acceptance Criteria
+
+1. If no component is found at the top (a language or `.github/workflows` there does not matter), set-up looks in the folders
+   below it. For `web/` with vitest and eslint, `api/` with pytest and
+   ruff, and `worker/` with a `go.mod`, `detect` gives `components` as
+   `["api_pytest", "api_ruff", "web_vitest", "web_eslint", "worker_go"]`: folders by name, in each the test runner before the linters.
+2. `detect` and `.servo/install.json` have `folders`, which maps each such component to its folder, relative and with `/`:
+   `{"api_pytest": "api", ...}`. A component weighs what its tool weighs at the top (`web_vitest` 1.0, `web_eslint` 0.5), and
+   `signals.tests` and `signals.lint` are true if any folder has them.
+3. Each check runs in its own folder: with all tools passing, `gate.py <target>` exits 0, vitest and eslint ran once each in `web/`,
+   pytest and ruff in `api/`, go in `worker/`, and nothing ran at the top. If only pytest fails, the composite is 0.75.
+4. Two levels are searched: `apps/shop` is found, with `apps_shop_vitest`; `a/b/c` is not. A folder in which something was found is
+   not searched further: with vitest in both `web/` and `web/admin/`, only `web_vitest` is there.
+5. These are not looked into, at either level: names that start with `.`, links to folders, and `node_modules`, `vendor`, `venv`,
+   `env`, `dist`, `build`, `target`, `testdata`, `fixtures`. A folder that can't be read is passed over.
+6. In a component's name, each character of the folder other than a letter from a to z in either case, a digit or `_` becomes `_`,
+   and a name that would start with a digit gets a `_` in front: `my $shop` gives `my__shop_vitest`, `2d` gives `_2d_vitest`. If two
+   come out the same, the later one gets `_2`, then `_3`: `a-b` and `a_b` give `a_b_vitest` and `a_b_vitest_2`. The checks still run
+   in the right folder, whatever characters its name has.
+7. Within a folder the rules are those at the top, jig's detector first (ADR-0001): if jig says `jest` for `web/`, the component is
+   `web_jest` and `detector` is `jig`. If a folder has several test runners, the first is taken, `ambiguous_tests` lists them by
+   component name (`web_vitest`, `web_jest`), and `.servo/refinement-todo.md` names them too.
+8. If a project folder is gone when the gate runs, the gate exits 2 and `missing` lists its components.
+9. If something is found at the top, `detect` prints what it does today, without `folders`, also when `web/` has vitest. If nothing
+   is found anywhere, set-up does what it does today: the oracle exits 2 with `no signals detected`.
+
+=== docs/specs/048-monorepo/slice-02-touched.md
+---
+status: ready
+tests: acceptance/test_048_02.py
+needs: 048-01
+---
+
+# 048-02: Only what was touched counts
+
+`gate.py <target>` on an install with project folders.
+
+## Acceptance Criteria
+
+1. If all changes are in `web/`, only the components of `web/` are run and counted: a broken `api/` makes no difference, the Go tools
+   need not be installed, and a broken `web/` fails. If changes are in `web/` and `api/`, both count and `worker/` does not.
+2. A change is: a tracked file that was edited, added, deleted or moved (from `api/` to `web/` touches both), staged or not; an
+   untracked file; and whatever the branch committed since it left the default branch. A file that git ignores is no change. Names
+   with spaces or letters such as `ä` work.
+3. The default branch is the one the remote `origin` names as its default (`origin/HEAD`); without that, the local `main`, then the
+   local `master`. Commits that only the default branch has do not count as touched.
+4. Everything counts if nothing was touched, if a change is outside all project folders (`README.md`, or `website/x` next to `web/`),
+   if the target is not in a git repository or git is not installed, if there is no default branch or no commit, and if git
+   can't answer for any other reason, such as a shallow clone without the common commit.
+5. Changes in `.servo/` and `.claude/` at the top of the target are passed over: with those and one in `web/`, only `web/` counts. A
+   changed or not yet committed `oracle.sh` is a change outside the project folders, so set-up says to commit it if it found
+   project folders. If the target is a folder inside a larger git repository, changes
+   outside the target are passed over too.
+6. `gate.py <target> --only api` counts `api/`, whatever was touched. It can be given more than once. `api/` and `./api` mean `api`.
+   `--all` counts everything. `--only` together with `--all` is a usage error with exit 2.
+7. If `--only` names something that is not a project folder (`nope`, an empty text, `apps` when the folder is `apps/shop`, anything
+   on an install without project folders), no check runs and the gate exits 2 with `reason` `unknown_folder`; stderr lists the
+   folders there are. A folder that is gone matters only if it counts: `--only api` works without `web/`, and with `web/` deleted
+   as the change the gate exits 2 with `web/`'s components in `missing`. The Stop hook then lets the stop through (ADR-0006).
+8. If a project folder was left out, `--json` has `counted`, such as `{"by": "touched", "folders": ["web"]}`, where `by` is `touched`
+   or `only`, with the folders by name; the text line has `counted=web`, or `counted=api,web`. If everything counted, neither is
+   there. `schema_version` stays 1.
+9. A component without a folder always counts, also with `--only`.
+10. The Stop hook judges by what was touched: with a change in `web/` only, a broken `api/` does not block and a broken `web/` does.
+11. An agent-loop run is still measured by everything, whatever the agent touches, in both drivers; the gate command in the goal
+    prompt has `--all`.
+12. With a required policy everything counts, and `--only` exits 2 without running a check.
+13. `./oracle.sh` run directly counts everything. On an install without project folders the gate prints what it does today.
+
+=== docs/specs/048-monorepo/slice-03-agent.md
+---
+status: ready
+tests: acceptance/test_048_03.py
+needs: 048-02
+---
+
+# 048-03: An agent sent to one folder is measured by it
+
+`loop.py <target> --prompt ... --only api`.
+
+## Acceptance Criteria
+
+1. With `--only api` every score of the run counts `api/` only. A broken `web/` does not keep the run from passing, and a broken
+   `api/` keeps it from passing however well the rest does. That also holds if the agent changes `web/`, or nothing at all.
+2. `--only` can be given more than once, and `api/` and `./api` mean `api`, as for the gate.
+3. If `--only` names something that is not a project folder, the run is refused with exit 2 and `unknown_folder` before the agent is
+   started, and no run is left in `.servo/runs/`. With a required policy it is refused in the same way, with exit 2.
+4. The goal driver does the same: the gate command in its prompt has `--only api`, and the final score counts `api/` only. So does a
+   run started with `--background`, and the prompt from `--emit-routine-prompt` has `--only api`.
+5. `state.json` and the final summary have `only`, such as `["api"]`, by name and each once. Without `--only` they don't have it.
+6. `--resume <run-id>` goes on with the folders of that run. `--resume` together with `--only` is a usage error with exit 2, since
+   the scores before and after could not be compared. A run saved without `only` goes on with everything counted.
+7. A Stop hook that fires in the agent's session judges by the same as the run: `api/` with `--only api`, else everything.
+8. In the prompts, a folder's name is quoted for the shell: `my $shop` gives `--only 'my $shop'`.
+9. Without `--only` a run is measured by everything, as in 048-02.
+
+=== docs/specs/048-monorepo/spec.md
+---
+status: ready
+---
+
+# 048: Servo in a monorepo
+
+## Why
+
+In a repository with the shop in `web/` (vitest, eslint), the API in `api/` (pytest, ruff) and a Go worker in `worker/`, set-up
+looks only at the top, finds nothing and writes an oracle that can only exit 2. One average over all three would not do either: a
+person who changed the shop would need the Go tools and would be judged by the API, and an agent sent to fix the API could pass on
+the strength of the shop.
+
+A **project folder** below is a folder under the target in which set-up found something to score. "Component" keeps its meaning in
+servo: one scoring function, such as `web_vitest`.
+
+## Slices, in order
+
+1. [048-01](slice-01-set-up.md): Set-up finds the project folders, and each check runs in its own folder.
+2. [048-02](slice-02-touched.md): The gate and the Stop hook count only the project folders that were touched.
+3. [048-03](slice-03-agent.md): An agent run is given a project folder and is measured by it.
+
+After 01 servo works on the repository, with everything counted. 02 is of use without 03.
+
+## Choices made here
+
+- Set-up looks into folders only if it finds nothing at the top, so an existing single-project install does not change.
+- "Touched" is what differs from the point where the branch left the default branch, committed or not.
+- In doubt everything counts: nothing touched, no git, no default branch, or a change outside all project folders (a lockfile at the
+  top can break any of them).
+- An agent run without a named folder is measured by everything. If touching decided, an agent could get past a broken API by editing
+  only the shop.
+- An agent run sent to `api` is measured by `api` alone, also if it changes `web/`. A break it causes there shows in the next
+  ordinary gate run, not in that run's result.
+- Components without a folder (a frozen eval, a spec oracle, one written by hand) always count. ADR-0005 makes an eval part of the
+  measure, and with ADR-0041 an unpriced one still refuses a USD-bounded run.
+- With a required policy (ADR-0046) everything counts, because the owner approved the policy as a whole.
+- Exit codes stay 0, 1 and 2 and the new JSON keys are optional, so `schema_version` and `state_schema_version` stay as they are
+  (ADR-0002, ADR-0004). `composite` still means what the oracle worked out over what it ran, and without `counted` that is
+  everything. Only a new kind of install can give less.
+
+## Not in this plan, and what happens
+
+- A project at the top and more in folders, such as a `pyproject.toml` with ruff at the top and `web/`: as today, the top alone.
+- Folders more than two levels down, such as `a/b/c/`: not found.
+- A project folder inside another, such as `web/admin/` when `web/` has vitest: part of `web/`.
+- Dependencies between folders, such as `web/` using code from `api/`: not worked out; a change in `api/` counts `api/` only.
+- Workspace files (`pnpm-workspace.yaml`, `go.work`, nx, turbo) and CODEOWNERS: not read.
+- A new project folder after set-up: not counted until set-up is run again with `--force`. A change in it is outside all project
+  folders, so everything else counts.
+- A threshold or weight per folder: one threshold holds for whatever counts.
+- `heartbeat`, and a folder in `plan.json`: heartbeat's runs name no folder, so they are measured by everything.
+- Folder names with a line break: not looked into.
+- Git submodules, and a git state such as a half-done merge: whatever `git` reports as changed.
+
+## For whoever builds it
+
+Each slice adds its own acceptance file to `testpaths` in `pyproject.toml`, so that the normal run includes it from then on. The
+helpers are in `acceptance/monorepo_048.py`. The skill documents, README and `docs/architecture.md` follow each slice.
+

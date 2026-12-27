@@ -45,6 +45,11 @@ How work on a real project is graded: test files that the session added count fo
 **To add one:** take a commit that changes code and tests, whose tests fail on the code before it and pass after it. Write the request as the owner would have said it, and rewrite the tests until another design could pass them too. Of a random 52 past commits of the five projects, the tests did so in 43. In 22 of
 those, some tests failed only because of names inside the code, so they can't be used as they are.
 
+## The second count: slice 162-03 on `large`
+
+The first text left large work unplanned and answered in the chat when a plan was asked for. The owner wants both repaired, so the bars stay as they are and count in full. `pilot/` has eleven requests for tuning the new text. An agent that hadn't seen the rules or the results wrote them, and they are never counted. The
+pilot rows in `runs.jsonl` have no `frozen` and name jig's commit. The text that is counted is the one in `config.json`. Real past work has no bar and runs last, in case the money runs out.
+
 ## Running it
 
 ```bash

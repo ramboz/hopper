@@ -1,0 +1,1542 @@
+=== hopper/claim.py
+"""hopper claim: take a slice for one worker with a create-only branch push (ADR-0002)."""
+
+import re
+import subprocess
+import sys
+
+SLICE_ID = re.compile(r"[0-9]{3}-[0-9]{2}")
+
+
+class GitError(Exception):
+    pass
+
+
+def run(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+# Advice git prints after an error, never the error itself.
+ADVICE = ("hint:", "Please make sure you have the correct access rights",
+          "and the repository exists.")
+
+
+def reason(r):
+    """What a failed git command said went wrong, in one line. For a push, the refs it
+    rejected (`--porcelain` lists them on stdout, flagged `!`) come first."""
+    refused = [f"{x[1].rpartition(':')[2]} {x[2]}" for x in
+               (line.split("\t") for line in r.stdout.splitlines()) if x[0] == "!" and len(x) == 3]
+    lines = [x.strip() for x in r.stderr.splitlines()]
+    said = [x.removeprefix("remote:").strip() for x in lines
+            if x and x != "remote:" and not x.startswith(ADVICE)
+            and not (refused and x.startswith("error: failed to push some refs"))]
+    return "; ".join(refused + said) or f"git {r.args[1]} exited {r.returncode}"
+
+
+def git(*args):
+    """Run git in the current directory; return stdout, raise GitError on failure."""
+    r = run(*args)
+    if r.returncode != 0:
+        raise GitError(reason(r))
+    return r.stdout
+
+
+def fail(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 2
+
+
+def default_branch(remote):
+    """The name of the remote's default branch, from its HEAD symref."""
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"):
+            return value[len("ref: refs/heads/"):]
+    raise GitError(f"{remote} advertises no default branch (HEAD)")
+
+
+def default_tip(remote):
+    """The SHA at the tip of the remote's default branch."""
+    head = None
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and not value.startswith("ref: "):
+            head = value
+    if not head:
+        raise GitError(f"{remote} advertises no default branch (HEAD)")
+    return head
+
+
+def remote_has(remote, ref):
+    return any(line.split("\t")[-1] == ref
+               for line in git("ls-remote", remote, ref).splitlines())
+
+
+def push_result(r, ref):
+    """The porcelain flag and summary git push printed for ref, or None."""
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[1].endswith(":" + ref):
+            return parts[0], parts[2]
+    return None
+
+
+def fetch_tip(remote):
+    """The remote default branch's tip, fetched by SHA without touching local refs."""
+    tip = default_tip(remote)
+    git("fetch", "--quiet", "--no-write-fetch-head", remote, tip)
+    return tip
+
+
+WON, CLAIMED, FAILED = 0, 1, 2
+
+
+def take(slice_id, remote):
+    """Claim hopper/<slice_id> at the remote default branch's tip.
+
+    Returns (WON, tip), (CLAIMED, None) or (FAILED, reason)."""
+    if not SLICE_ID.fullmatch(slice_id):
+        return FAILED, f"slice id must look like NNN-MM, got {slice_id!r}"
+    ref = f"refs/heads/hopper/{slice_id}"
+    try:
+        tip = fetch_tip(remote)  # the worker may not have it
+        # Create-only: the empty expected value means the ref must not exist yet.
+        r = run("push", "--porcelain", f"--force-with-lease={ref}:", remote, f"{tip}:{ref}")
+        result = push_result(r, ref)
+        if result is None:
+            raise GitError(reason(r))
+        flag, _ = result
+        if flag == "*" and r.returncode == 0:
+            return WON, tip
+        if flag == "=":
+            # git skips the lease when the ref already holds this SHA, and reports
+            # "up to date". That is someone's claim (perhaps our own, reply lost).
+            return CLAIMED, None
+        if flag == "!" and remote_has(remote, ref):
+            return CLAIMED, None
+        raise GitError(f"push {flag!r} {reason(r)}")
+    except GitError as e:
+        return FAILED, f"no claim: {e}"
+
+
+def main(slice_id, remote):
+    code, detail = take(slice_id, remote)
+    branch = f"hopper/{slice_id}"
+    if code == WON:
+        print(branch)
+    elif code == CLAIMED:
+        print(f"CLAIMED {branch}")
+    else:
+        return fail(detail)
+    return code
+
+=== hopper/publish.py
+"""Publish a passed run as a draft pull request (slice 001-04, ADR-0003).
+
+Only a run that exited 0, that servo recorded as `pass`, whose worktree is clean, on the
+claim branch, with commits beyond the claim, and whose remote claim has not moved, is
+pushed (a normal push) and opened as one draft, through GitHub's REST API. hopper never marks it ready, approves,
+merges, or touches the default branch.
+"""
+
+import json
+import re
+import subprocess
+
+from hopper import claim
+from hopper.next import NextError, env_command
+
+DEFAULT_GH = "gh"
+
+
+def gh(*args, cwd):
+    cmd = env_command("HOPPER_GH", DEFAULT_GH)
+    try:
+        r = subprocess.run([*cmd, *args], cwd=cwd, capture_output=True, text=True)
+    except OSError as e:
+        raise NextError(f"gh not found ({cmd[0]}): {e.strerror or e}") from None
+    if r.returncode != 0:
+        lines = r.stderr.strip().splitlines()
+        raise NextError(f"gh {' '.join(a for a in args if not a.startswith('-'))[:80]} "
+                        f"exited {r.returncode}" + (f": {lines[-1]}" if lines else ""))
+    return r.stdout.strip()
+
+
+def repo_slug(url):
+    """`owner/repo` from a GitHub remote URL (https or ssh), or None."""
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def pulls_repo(remote):
+    """(owner/repo, owner) for the REST pulls endpoint: from the remote's GitHub URL, or
+    gh's {owner}/{repo} placeholders when gh can't be told."""
+    url = claim.run("remote", "get-url", remote).stdout
+    slug = repo_slug(url) or "{owner}/{repo}"
+    return slug, slug.split("/")[0]
+
+
+def open_prs(remote, branch, cwd):
+    """URLs of the open pull requests from `branch`, through GitHub's REST API."""
+    slug, owner = pulls_repo(remote)
+    return gh("api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open",
+              "--jq", ".[].html_url", cwd=cwd).splitlines()
+
+
+def servo_end(servo, root, rid):
+    """servo's recorded end for this run id, or a reason it can't be read."""
+    r = servo("spend", "status", "--target", root)
+    if r.returncode != 0:
+        return None, f"ready.py spend status exited {r.returncode}"
+    try:
+        runs = json.loads(r.stdout)["runs"]
+        ends = [run.get("end") for run in runs if run.get("run_id") == rid]
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        return None, f"cannot parse ready.py spend status: {e!r}"
+    return (ends[0], None) if ends else (None, f"no run {rid} in ready.py spend status")
+
+
+def wt_git(worktree, *args):
+    return claim.git("-C", str(worktree), *args).strip()
+
+
+def publish(servo, root, remote, worktree, slice_id, branch, tip, rid, exit_code):
+    """Returns (publish, pr, reasons, exit code) for the pass record (AC 10)."""
+    if exit_code != 0:
+        return "not-passed", None, [f"the run exited {exit_code}"], 0
+    if rid is None:
+        return "not-passed", None, ["servo's command carried no run id"], 0
+    end, problem = servo_end(servo, root, rid)
+    if end != "pass":
+        return "not-passed", None, [problem or f"servo recorded end {end!r} for run {rid}"], 0
+    try:
+        if wt_git(worktree, "status", "--porcelain"):
+            return "unclean", None, ["the worktree has uncommitted or untracked files"], 0
+        head = claim.run("-C", str(worktree), "symbolic-ref", "--short", "-q", "HEAD")
+        if head.stdout.strip() != branch:
+            return "unclean", None, [f"the worktree's HEAD is not {branch}"], 0
+        if wt_git(worktree, "rev-list", "--count", f"{tip}..HEAD") == "0":
+            return "no-commits", None, [f"{branch} has no commit beyond the claim"], 0
+        ref = f"refs/heads/{branch}"
+        now = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+               if line.split("\t")[-1] == ref]
+        if now != [tip]:
+            return "claim-moved", None, [f"{ref} on {remote} is no longer the claimed commit"], 0
+        subject = wt_git(worktree, "log", "--reverse", "--format=%s", f"{tip}..HEAD")
+        subject = subject.splitlines()[0]
+        base = claim.default_branch(remote)
+    except claim.GitError as e:  # servo passed it: a failure to publish, not a skip
+        return "push-failed", None, [f"git: {e}"], 2
+    push = claim.run("-C", str(worktree), "push", "--porcelain", remote, f"{branch}:{ref}")
+    if push.returncode != 0:
+        return "push-failed", None, [f"push {branch}: {claim.reason(push)}"], 2
+    # REST, not `gh pr` (GraphQL), which some hosts refuse (RUN-002 F1). The repository is
+    # the one pushed to; with a remote gh can't parse, its placeholders resolve it.
+    slug, _ = pulls_repo(remote)
+    try:
+        existing = open_prs(remote, branch, cwd=worktree)
+        if existing:
+            return "draft-exists", existing[0], [], 0
+        body = (f"Slice {slice_id}, servo run {rid}.\n\n"
+                "Built unattended by hopper: servo recorded a pass for this run. "
+                "No person has reviewed it yet.")
+        out = gh("api", "-X", "POST", f"repos/{slug}/pulls", "-f", f"title={subject}",
+                 "-f", f"head={branch}", "-f", f"base={base}", "-f", f"body={body}",
+                 "-F", "draft=true", "--jq", ".html_url", cwd=worktree)
+    except NextError as e:
+        return "draft-failed", None, [f"draft: {e}"], 2
+    return "draft-opened", (out.splitlines() or [None])[-1], [], 0
+
+=== hopper/release.py
+"""hopper release: delete one claim branch that holds nothing (slice 003-02).
+
+A claim is released only when `hopper claims` would call it `empty`: no open pull
+request from its branch and no commits the default branch lacks. The delete is leased
+on the commit that was checked, so a claim that moves meanwhile is left alone. Only the
+remote branch goes; this clone's worktree and local branch stay.
+"""
+
+import sys
+
+from hopper import claim
+from hopper.claims import PREFIX, describe, state
+from hopper.next import NextError
+
+
+def refuse(message):
+    print(f"hopper: {message}", file=sys.stderr)
+    return 1
+
+
+def release(slice_id, remote):
+    ref = PREFIX + slice_id
+    branch = f"hopper/{slice_id}"
+    found = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+             if line.split("\t")[-1] == ref]
+    if not found:
+        return refuse(f"no claim {branch}")
+    sha = found[0]
+    tip = claim.default_tip(remote)
+    claim.git("fetch", "--quiet", "--no-write-fetch-head", remote, tip, sha)
+    kind, detail = state(remote, slice_id, sha, tip)
+    if kind != "empty":
+        return refuse(f"not releasing {branch}: {describe(kind, detail)}")
+    r = claim.run("push", "--porcelain", f"--force-with-lease={ref}:{sha}", remote, f":{ref}")
+    result = claim.push_result(r, ref)
+    if result is None:
+        raise claim.GitError(claim.reason(r))
+    flag, _ = result
+    if flag == "-" and r.returncode == 0:
+        print(f"released {branch}")
+        return 0
+    if flag == "!":
+        # A failed lease means the ref changed; anything else (a hook, branch
+        # protection) is the remote refusing, which is a failure, not a move.
+        now = [line.split("\t")[0] for line in claim.git("ls-remote", remote, ref).splitlines()
+               if line.split("\t")[-1] == ref]
+        if now != [sha]:
+            return refuse(f"not releasing {branch}: it moved since it was checked")
+    raise claim.GitError(f"push {flag!r} {claim.reason(r)}")
+
+
+def main(slice_id, remote):
+    if not claim.SLICE_ID.fullmatch(slice_id):
+        return claim.fail(f"slice id must look like NNN-MM, got {slice_id!r}")
+    try:
+        return release(slice_id, remote)
+    except claim.GitError as e:
+        return claim.fail(f"cannot release hopper/{slice_id} on {remote}: {e}")
+    except NextError as e:
+        return claim.fail(f"cannot release hopper/{slice_id}: {e}")
+
+=== tests/test_claim.py
+"""Slice 001-02: hopper claim <NNN-MM>."""
+
+import shutil
+import time
+
+import pytest
+
+from conftest import commit, git, hopper, remote_ref, remote_refs, start_hopper
+
+
+# AC 5: an id that isn't NNN-MM exits 2 and pushes nothing.
+@pytest.mark.parametrize("bad", ["1-2", "001-2", "0001-02", "001_02", "abc-de", "001-02x",
+                                 "x001-02", "001-02\n", "../01-02", ""])
+def test_bad_id_exits_2_and_pushes_nothing(repo, bad):
+    before = remote_refs(repo.bare)
+    r = hopper("claim", "--", bad, cwd=repo.work)
+    assert r.returncode == 2, r
+    assert "NNN-MM" in r.stderr
+    assert remote_refs(repo.bare) == before
+
+
+# AC 1: no claim branch -> create hopper/<NNN-MM> at the remote default branch's tip,
+# print the branch name, exit 0.
+def test_claim_creates_branch_at_default_tip(repo):
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 0, r
+    assert r.stdout.strip() == "hopper/001-02"
+    assert remote_ref(repo.bare, "refs/heads/hopper/001-02") == repo.tip()
+
+
+def test_claim_uses_the_remote_tip_not_the_local_one(repo):
+    # The default branch moved on after `work` was cloned, and `work` has local commits
+    # of its own: the claim still lands on the remote's current tip.
+    commit(repo.seed, "b")
+    git("push", "-q", "origin", "main", cwd=repo.seed)
+    commit(repo.work, "local-only")
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 0, r
+    assert remote_ref(repo.bare, "refs/heads/hopper/001-02") == repo.tip()
+    assert repo.tip() != git("rev-parse", "HEAD", cwd=repo.work)
+
+
+def test_claim_follows_the_remote_default_branch_name(repo):
+    # Default branch `trunk`, with a different `main` beside it.
+    git("checkout", "-q", "-b", "trunk", cwd=repo.seed)
+    trunk = commit(repo.seed, "t")
+    git("push", "-q", "origin", "trunk", cwd=repo.seed)
+    git("symbolic-ref", "HEAD", "refs/heads/trunk", cwd=repo.bare)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 0, r
+    assert remote_ref(repo.bare, "refs/heads/hopper/001-02") == trunk
+
+
+# AC 2: the branch already exists -> exit 1 with CLAIMED, remote branch unchanged.
+def test_existing_claim_at_the_same_tip_is_claimed(repo):
+    # The common case: an earlier claim made at the same default-branch tip. git reports
+    # that push as "up to date" with exit 0, so hopper must not read it as a win.
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-02", cwd=repo.seed)
+    before = remote_refs(repo.bare)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 1, r
+    assert "CLAIMED" in r.stdout
+    assert remote_refs(repo.bare) == before
+
+
+def test_existing_claim_elsewhere_is_claimed_and_unchanged(repo):
+    # The claim branch has moved on with a worker's commits.
+    git("checkout", "-q", "-b", "hopper/001-02", cwd=repo.seed)
+    commit(repo.seed, "work")
+    git("push", "-q", "origin", "hopper/001-02", cwd=repo.seed)
+    before = remote_refs(repo.bare)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 1, r
+    assert "CLAIMED" in r.stdout
+    assert remote_refs(repo.bare) == before
+
+
+def test_existing_claim_behind_the_tip_is_claimed_and_unchanged(repo):
+    # Claimed at an older tip; the default branch has moved on since. A fast-forward
+    # would be allowed without the lease, so this checks the lease is applied.
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-02", cwd=repo.seed)
+    commit(repo.seed, "b")
+    git("push", "-q", "origin", "main", cwd=repo.seed)
+    before = remote_refs(repo.bare)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 1, r
+    assert "CLAIMED" in r.stdout
+    assert remote_refs(repo.bare) == before
+
+
+def test_rejected_push_without_a_claim_branch_is_not_claimed(repo):
+    # The remote refuses the push for another reason (here a hook): no branch exists,
+    # so this is an error (exit 2), not CLAIMED.
+    hook = repo.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'no hopper branches here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    r = hopper("claim", "001-02", cwd=repo.work)
+    assert r.returncode == 2, r
+    assert "CLAIMED" not in r.stdout
+    assert "no claim" in r.stderr
+    assert "no hopper branches here" in r.stderr  # what the hook said
+    assert len(r.stderr.splitlines()) == 1
+    assert remote_ref(repo.bare, "refs/heads/hopper/001-02") is None
+
+
+# AC 3: two claims for the same slice at the same time against one remote: exactly one
+# exits 0. Two separate clones, racing at the same default-branch tip, several rounds.
+# A small stagger in some rounds lets the second push see the first claim already
+# made at the same SHA (git's "up to date"), as well as the true collision.
+def test_concurrent_claims_have_exactly_one_winner(repo):
+    other = repo.tmp / "other"
+    git("clone", "-q", str(repo.bare), str(other), cwd=repo.tmp)
+    for i in range(1, 13):
+        if i % 2:  # half the rounds, neither clone has the new tip yet
+            commit(repo.seed, f"round{i}")
+            git("push", "-q", "origin", "main", cwd=repo.seed)
+        slice_id = f"001-{i:02d}"
+        procs = []
+        for clone in (repo.work, other):
+            procs.append(start_hopper("claim", slice_id, cwd=clone))
+            time.sleep((0, 0.05, 0.15, 0.3)[i % 4])
+        results = [(p.wait(timeout=60), *p.communicate()) for p in procs]
+        codes = sorted(code for code, _, _ in results)
+        assert codes == [0, 1], (slice_id, results)
+        loser = next(out for code, out, _ in results if code == 1)
+        assert "CLAIMED" in loser
+        assert remote_ref(repo.bare, f"refs/heads/hopper/{slice_id}") == repo.tip()
+
+
+# AC 4: the push is create-only (--force-with-lease=<ref>: with an empty expected value);
+# hopper never uses a plain --force. A git wrapper on PATH records each push's argv.
+def logging_git(tmp):
+    real = shutil.which("git")
+    bindir = tmp / "bin"
+    bindir.mkdir()
+    log = tmp / "git.log"
+    shim = bindir / "git"
+    shim.write_text(f"#!/bin/sh\nprintf '%s\\0' \"$@\" >> '{log}'\nprintf '\\n' >> '{log}'\n"
+                    f"exec '{real}' \"$@\"\n")
+    shim.chmod(0o755)
+    return bindir, log
+
+
+def pushes(log):
+    calls = [line.rstrip("\0").split("\0") for line in log.read_text().splitlines() if line]
+    return [c for c in calls if "push" in c]
+
+
+@pytest.mark.parametrize("claimed_before", [False, True])
+def test_push_is_create_only(repo, claimed_before):
+    if claimed_before:
+        git("push", "-q", "origin", "main:refs/heads/hopper/001-02", cwd=repo.seed)
+    bindir, log = logging_git(repo.tmp)
+    r = hopper("claim", "001-02", cwd=repo.work, path_prefix=bindir)
+    assert r.returncode == (1 if claimed_before else 0), r
+    calls = pushes(log)
+    assert len(calls) == 1, calls
+    push = calls[0]
+    assert "--force-with-lease=refs/heads/hopper/001-02:" in push
+    assert not any(a in ("--force", "-f", "--mirror", "--all") or a.startswith("--force-if")
+                   or (a.startswith("-") and not a.startswith("--") and "f" in a)
+                   for a in push), push
+    refspecs = [a for a in push if ":" in a and not a.startswith("-")]
+    assert refspecs == [f"{repo.tip()}:refs/heads/hopper/001-02"], push
+
+
+# AC 6: the remote can't be reached -> exit 2, and no claim is reported.
+@pytest.mark.parametrize("url", ["missing.git", "nosuchremote"])
+def test_unreachable_remote_exits_2_without_a_claim(repo, url):
+    if url == "missing.git":
+        git("remote", "set-url", "origin", str(repo.tmp / url), cwd=repo.work)
+        remote = "origin"
+    else:
+        remote = url
+    r = hopper("claim", "001-02", "--remote", remote, cwd=repo.work)
+    assert r.returncode == 2, r
+    assert r.stdout == ""
+    assert "no claim" in r.stderr
+    assert f"{url}' does not appear to be a git repository" in r.stderr
+    assert "and the repository exists" not in r.stderr
+    assert len(r.stderr.splitlines()) == 1
+    assert remote_ref(repo.bare, "refs/heads/hopper/001-02") is None
+
+
+@pytest.mark.parametrize("stderr, said", [
+    ("Authorized use only.\ngit@h: Permission denied (publickey).\n"
+     "fatal: Could not read from remote repository.\n\n"
+     "Please make sure you have the correct access rights\nand the repository exists.\n",
+     "Authorized use only.; git@h: Permission denied (publickey).; "
+     "fatal: Could not read from remote repository."),
+    ("fatal: Could not read from remote repository.\n\n"
+     "Please make sure you have the correct access rights\nand the repository exists.\n",
+     "fatal: Could not read from remote repository."),
+    ("", "git ls-remote exited 128"),
+])
+def test_the_reason_is_all_that_git_said_but_its_advice(repo, stderr, said):
+    bindir, _ = logging_git(repo.tmp)
+    (repo.tmp / "stderr").write_text(stderr)
+    (bindir / "git").write_text(f"#!/bin/sh\ncat '{repo.tmp}/stderr' >&2\nexit 128\n")
+    r = hopper("claim", "001-02", cwd=repo.work, path_prefix=bindir)
+    assert r.returncode == 2, r
+    assert r.stderr == f"hopper: no claim: {said}\n"
+
+
+def test_remote_lost_before_the_push_exits_2_without_a_claim(repo):
+    # ls-remote and fetch work, then the remote is gone by the time of the push.
+    bindir, _ = logging_git(repo.tmp)
+    shim = bindir / "git"
+    shim.write_text(shim.read_text().replace(
+        "exec ", f"case \"$1\" in push) mv '{repo.bare}' '{repo.bare}.gone';; esac\nexec "))
+    r = hopper("claim", "001-02", cwd=repo.work, path_prefix=bindir)
+    assert r.returncode == 2, r
+    assert r.stdout == ""
+    assert "no claim" in r.stderr
+
+=== tests/test_publish.py
+"""Slice 001-04: publish a passed run as a draft pull request."""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import commit, env, git, remote_ref, remote_refs
+from test_run import all_records, records, run_pass
+
+PR = "https://github.com/acme/calc/pull/7"
+
+
+def published(w):
+    """(the remote claim branch's SHA, the worktree's HEAD) for slice 001-01."""
+    wt = Path(w.repo.work) / ".hopper" / "worktrees" / "001-01"
+    return (remote_ref(w.repo.bare, "refs/heads/hopper/001-01"),
+            git("rev-parse", "HEAD", cwd=wt))
+
+
+def creates(w):
+    return [c for c in w.servo.gh_calls() if c[:1] == ["api"] and "POST" in c]
+
+
+def fields(call):
+    """The `-f`/`-F` fields of a `gh api` call, as a dict."""
+    return dict(v.split("=", 1) for f, v in zip(call, call[1:]) if f in ("-f", "-F"))
+
+
+def good(w, **servo):
+    """A ready slice whose worker commits work and servo records `pass`."""
+    w.ready("001-01")
+    w.servo.configure(**{"001-01": servo})
+    w.servo.host_actions("commit")
+
+
+# AC 1, 2, 5, 9, 10: a passed run with commits is pushed and opened as one draft.
+def test_a_passed_run_is_pushed_and_opened_as_a_draft(world):
+    good(world)
+    main_before = remote_ref(world.repo.bare, "refs/heads/main")
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    remote, head = published(world)
+    assert remote == head  # the worker's commit reached hopper/001-01
+    assert remote_ref(world.repo.bare, "refs/heads/main") == main_before
+    assert [line.split()[0] for line in remote_refs(world.repo.bare).splitlines()] == [
+        "refs/heads/hopper/001-01", "refs/heads/main"]
+    (create,) = creates(world)
+    assert create[:3] == ["api", "-X", "POST"] and create[3].endswith("/pulls")
+    opt = fields(create)
+    assert opt["draft"] == "true"
+    assert opt["head"] == "hopper/001-01" and opt["base"] == "main"
+    assert opt["title"] == "feat(calc): the work"
+    body = opt["body"]
+    assert "001-01" in body and "run00101" in body
+    assert "unattended" in body and "pass" in body and "No person has reviewed" in body
+    assert str(world.repo.tmp) not in body and "/tmp" not in body
+    rec = records(world)[-1]
+    assert rec["outcome"] == "launched" and rec["publish"] == "draft-opened" and rec["pr"] == PR
+    endpoints = [a for c in world.servo.gh_calls() for a in c if a.startswith("repos/")]
+    assert endpoints and all(e.split("?")[0].endswith("/pulls") for e in endpoints), endpoints
+    assert not [c for c in world.servo.gh_calls() if "PUT" in c or "PATCH" in c]
+
+
+# AC 2: only exit 0 with servo's `pass` for this run id publishes.
+@pytest.mark.parametrize("end", ["env_error", "plateau", "cap", None])
+def test_no_pass_publishes_nothing(world, end):
+    good(world, end=end)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert published(world)[0] != published(world)[1]  # nothing pushed
+    assert creates(world) == []
+    rec = records(world)[-1]
+    assert rec["publish"] == "not-passed" and rec["pr"] is None and rec["reasons"]
+
+
+def test_a_non_zero_exit_publishes_nothing(world):
+    good(world)
+    world.servo.host_exit(1)
+    assert run_pass(world).returncode == 0
+    assert published(world)[0] != published(world)[1]  # nothing pushed
+    assert creates(world) == [] and records(world)[-1]["publish"] == "not-passed"
+
+
+def test_a_pass_for_another_run_publishes_nothing(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"end": "plateau"}})
+    world.servo.host_actions("commit")
+    world.servo.status('{"runs": [{"run_id": "someoneelse", "end": "pass"}, '
+                       '{"run_id": "run00101", "end": "plateau"}]}')
+    assert run_pass(world).returncode == 0
+    assert creates(world) == [] and records(world)[-1]["publish"] == "not-passed"
+
+
+@pytest.mark.parametrize("raw,code", [("not json", 0), ('{"runs": 3}', 0), ("{}", 2)])
+def test_a_broken_spend_status_publishes_nothing(world, raw, code):
+    good(world)
+    world.servo.status(raw, code)
+    assert run_pass(world).returncode == 0
+    assert creates(world) == [] and records(world)[-1]["publish"] == "not-passed"
+
+
+# AC 3: unclean worktree, HEAD off the claim branch, or no new commit -> nothing.
+@pytest.mark.parametrize("actions,expected", [
+    (("commit", "untracked"), "unclean"),
+    (("commit", "modified"), "unclean"),
+    (("commit", "detach"), "unclean"),
+    ((), "no-commits"),
+])
+def test_unpublishable_worktrees(world, actions, expected):
+    world.ready("001-01")
+    world.servo.host_actions(*actions)
+    assert run_pass(world).returncode == 0
+    assert remote_ref(world.repo.bare, "refs/heads/hopper/001-01") == remote_ref(
+        world.repo.bare, "refs/heads/main")
+    assert creates(world) == []
+    assert records(world)[-1]["publish"] == expected
+
+
+def test_ignored_files_do_not_count(world):
+    world.ready("001-01")
+    ignore = ["sh", "-c", "mkdir -p .servo/runs && echo x > .servo/runs/r.json && "
+              "echo '.servo/runs/' >> \"$(git rev-parse --git-common-dir)/info/exclude\""]
+    world.servo.host_actions("commit", ignore)
+    assert run_pass(world).returncode == 0
+    assert records(world)[-1]["publish"] == "draft-opened"
+
+
+# AC 4: a normal push of hopper/<id> only; a moved or gone claim pushes nothing.
+def test_a_moved_claim_is_not_pushed(world):
+    good(world)
+    # While the worker runs, someone else moves the claim branch on the remote.
+    world.servo.host_actions("commit", ["sh", "-c",
+        f"cd {world.repo.seed} && git commit -q --allow-empty -m other && "
+        "git push -q -f origin HEAD:refs/heads/hopper/001-01"])
+    assert run_pass(world).returncode == 0
+    moved = remote_ref(world.repo.bare, "refs/heads/hopper/001-01")
+    assert moved != published(world)[1]
+    assert creates(world) == [] and records(world)[-1]["publish"] == "claim-moved"
+
+
+def test_a_released_claim_is_not_pushed(world):
+    good(world)
+    world.servo.host_actions("commit", ["git", "-C", str(world.repo.seed), "push", "-q",
+                                        "origin", ":refs/heads/hopper/001-01"])
+    assert run_pass(world).returncode == 0
+    assert remote_ref(world.repo.bare, "refs/heads/hopper/001-01") is None
+    assert records(world)[-1]["publish"] == "claim-moved"
+
+
+def test_the_push_is_normal(world, tmp_path):
+    good(world)
+    bindir = tmp_path / "gitlog"
+    bindir.mkdir()
+    real = subprocess.run(["sh", "-c", "command -v git"], capture_output=True,
+                          text=True).stdout.strip()
+    log = tmp_path / "git.log"
+    (bindir / "git").write_text(f"#!/bin/sh\nprintf '%s\\0' \"$@\" >> '{log}'\n"
+                                f"printf '\\n' >> '{log}'\nexec '{real}' \"$@\"\n")
+    (bindir / "git").chmod(0o755)
+    r = subprocess.run([sys.executable, "-m", "hopper", "run", "--once", "--host", "claude",
+                        "--budget-usd", "5"], cwd=world.repo.work, capture_output=True,
+                       text=True, env={**env(world.servo.bin), "HOPPER_JIG": world.jig.cmd,
+                                       "PATH": f"{bindir}:{world.servo.bin}:{os.environ['PATH']}"})
+    assert r.returncode == 0, r
+    pushes = [c.rstrip("\0").split("\0") for c in log.read_text().splitlines()
+              if c and "push" in c.split("\0")]
+    publish = [p for p in pushes if not any(a.startswith("--force-with-lease") for a in p)]
+    assert len(publish) == 1, pushes
+    (push,) = publish
+    assert not any(a in ("-f", "--force", "--mirror", "--all", "--tags") or a.startswith("--force")
+                   or a.startswith("+") for a in push), push
+    assert push[-1] == "hopper/001-01:refs/heads/hopper/001-01", push
+
+
+# AC 6: an open pull request for the branch is reused, not duplicated.
+def test_an_existing_draft_is_not_duplicated(world):
+    good(world)
+    world.servo.gh(open=["https://github.com/acme/calc/pull/3"])
+    assert run_pass(world).returncode == 0
+    assert creates(world) == []
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-exists" and rec["pr"] == "https://github.com/acme/calc/pull/3"
+
+
+# AC 7: push failure -> no draft, exit 2; draft failure -> branch stays pushed, exit 2.
+def test_a_failed_push_opens_no_draft(world):
+    good(world)
+    hook = world.repo.bare / "hooks" / "update"
+    hook.write_text('#!/bin/sh\n[ "$2" = "0000000000000000000000000000000000000000" ] && '
+                    'exit 0\necho "updates refused" >&2; echo "ask the owner" >&2; exit 1\n')
+    hook.chmod(0o755)
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert creates(world) == [] and world.servo.gh_calls() == []
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed" and rec["reasons"]
+    assert "push" in r.stderr
+    (reason,) = [x for x in rec["reasons"] if x.startswith("push ")]
+    assert "updates refused" in reason and "ask the owner" in reason  # what the hook said
+    assert "\n" not in reason and reason in r.stderr
+
+
+def test_a_push_onto_a_moved_claim_says_so(world):
+    # Someone pushes to the claim between hopper's check and its push: only git's
+    # per-ref line on stdout tells why it was rejected.
+    good(world)
+    bindir = world.repo.tmp / "racing"
+    bindir.mkdir()
+    real = shutil.which("git")
+    other = commit(world.repo.seed, "other")
+    (bindir / "git").write_text(
+        "#!/bin/sh\ncase \"$*\" in *' push --porcelain origin hopper/'*) "
+        f"'{real}' -C '{world.repo.seed}' push -q -f origin {other}:refs/heads/hopper/001-01;;"
+        f" esac\nexec '{real}' \"$@\"\n")
+    (bindir / "git").chmod(0o755)
+    path = f"{bindir}:{world.servo.bin}:{os.environ['PATH']}"
+    r = run_pass(world, env={"PATH": path})
+    assert r.returncode == 2, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed", rec
+    assert any("[rejected] (fetch first)" in x for x in rec["reasons"]), rec
+
+
+def test_a_push_refused_by_a_second_url_is_not_told_as_a_success(world):
+    good(world)
+    mirror = world.repo.tmp / "mirror.git"
+    git("clone", "-q", "--bare", str(world.repo.bare), str(mirror), cwd=world.repo.tmp)
+    hook = mirror / "hooks" / "update"
+    hook.write_text('#!/bin/sh\n[ "$2" = "0000000000000000000000000000000000000000" ]\n')
+    hook.chmod(0o755)
+    for url in (world.repo.bare, mirror):
+        git("remote", "set-url", "--add", "--push", "origin", str(url), cwd=world.repo.work)
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed", rec
+    assert any(x.startswith("push hopper/001-01: refs/heads/hopper/001-01 [remote rejected]")
+               for x in rec["reasons"]), rec
+
+
+def test_a_rejected_tag_is_named(world):
+    # push.followTags sends a tag along with the branch; a hook refuses only the tag.
+    good(world)
+    hook = world.repo.bare / "hooks" / "update"
+    hook.write_text('#!/bin/sh\ncase "$1" in refs/tags/*) echo "no tags here" >&2; exit 1;; esac\n')
+    hook.chmod(0o755)
+    git("config", "push.followTags", "true", cwd=world.repo.work)
+    bindir = world.repo.tmp / "tagging"
+    bindir.mkdir()
+    real = shutil.which("git")
+    (bindir / "git").write_text(
+        f"#!/bin/sh\ncase \"$*\" in *' push --porcelain origin hopper/'*) "
+        f"'{real}' -C \"$2\" tag -f -a -m x v1 >/dev/null;; esac\nexec '{real}' \"$@\"\n")
+    (bindir / "git").chmod(0o755)
+    r = run_pass(world, env={"PATH": f"{bindir}:{world.servo.bin}:{os.environ['PATH']}"})
+    assert r.returncode == 2, r
+    rec = records(world)[-1]
+    assert any("refs/tags/v1 [remote rejected] (hook declined); no tags here" in x
+               for x in rec["reasons"]), rec
+
+
+@pytest.mark.parametrize("gh", ["refused", "not logged in", "missing"])
+def test_a_failed_draft_keeps_the_branch_pushed(world, gh):
+    good(world)
+    extra = {}
+    if gh == "refused":
+        world.servo.gh(create_fail="pull request create failed: refused")
+    elif gh == "not logged in":
+        world.servo.gh(list_fail=True)
+    else:
+        extra = {"HOPPER_GH": str(world.repo.tmp / "no-gh")}
+    from conftest import hopper
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin, env_extra={"HOPPER_JIG": world.jig.cmd, **extra})
+    assert r.returncode == 2, r
+    remote, head = published(world)
+    assert remote == head
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-failed" and rec["pr"] is None and rec["reasons"]
+    assert "draft" in r.stderr
+
+
+# AC 8: worktree, commits and claim stay.
+def test_publishing_leaves_worktree_and_claim(world):
+    good(world)
+    run_pass(world)
+    wt = Path(world.repo.work) / ".hopper" / "worktrees" / "001-01"
+    assert wt.is_dir() and git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt) == "hopper/001-01"
+    assert not [c for c in world.servo.calls() if c[:2] == ["spend", "record"]]
+    assert remote_ref(world.repo.bare, "refs/heads/hopper/001-01") is not None
+
+
+# AC 9: no slice status change.
+def test_publishing_changes_no_slice_status(world):
+    good(world)
+    tracked = git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work)
+    run_pass(world)
+    assert git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work) == tracked
+
+
+# AC 10: publish and pr on every line; null where nothing was launched.
+def test_publish_fields_on_every_line(world):
+    world.jig.set('{"version": 1, "specs": []}')
+    run_pass(world)
+    rec = records(world)[-1]
+    assert rec["outcome"] == "nothing-ready" and rec["publish"] is None and rec["pr"] is None
+
+
+def test_launch_failed_has_null_publish(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"raw": "env PEGBOARD_RUN_ID=run00101 claude -p 'x"}})
+    assert run_pass(world).returncode == 2
+    rec = records(world)[-1]
+    assert rec["outcome"] == "launch-failed" and rec["publish"] is None
+
+
+# AC 11: no token is asked for or written.
+def test_no_token_in_output_or_record(world):
+    good(world)
+    secret = "ghp_" + "x" * 36
+    from conftest import hopper
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "GH_TOKEN": secret,
+                          "GITHUB_TOKEN": secret})
+    assert r.returncode == 0, r
+    text = (Path(world.repo.work) / ".hopper" / "passes.jsonl").read_text()
+    assert secret not in text + r.stdout + r.stderr
+    assert not [c for c in world.servo.gh_calls() if "auth" in c or "--with-token" in c]
+
+
+# AC 13: a `started` line before the command runs; a killed pass leaves only it.
+def test_a_launched_pass_writes_started_then_its_end(world):
+    good(world)
+    run_pass(world)
+    started, end = all_records(world)
+    assert started["outcome"] == "started" and started["exit"] is None
+    assert started["publish"] is None and started["pr"] is None
+    assert started["run_id"] == end["run_id"] == "run00101"
+    assert started["branch"] == "hopper/001-01" and started["command"] == end["command"]
+    assert end["outcome"] == "launched"
+
+
+def test_a_pass_that_never_launches_writes_one_line(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    run_pass(world)
+    assert [r["outcome"] for r in all_records(world)] == ["launch-refused"]
+
+
+def test_a_killed_pass_leaves_its_started_line(world):
+    world.ready("001-01")
+    world.servo.host_actions("sleep")
+    proc = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host",
+                             "claude", "--budget-usd", "5"], cwd=world.repo.work,
+                            env={**env(world.servo.bin), "HOPPER_JIG": world.jig.cmd},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    for _ in range(400):  # wait until the worker itself is running
+        if world.servo.hosts():
+            break
+        time.sleep(0.05)
+    assert world.servo.hosts(), "the worker never started"
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=10)
+    lines = all_records(world)
+    assert [r["outcome"] for r in lines] == ["started"]
+    assert lines[0]["run_id"] == "run00101"
+
+
+# Review of 692bad9: a git failure after servo's `pass` is a publish error (exit 2,
+# `push-failed`), not `not-passed`.
+def test_a_git_failure_after_a_pass_is_an_error(world):
+    good(world)
+    world.servo.host_actions("commit", ["mv", str(world.repo.bare), str(world.repo.bare) + ".gone"])
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "push-failed" and rec["reasons"][0].startswith("git: ")
+    assert creates(world) == []
+
+
+def test_head_on_another_branch_is_unclean(world):
+    world.ready("001-01")
+    world.servo.host_actions("commit", ["git", "checkout", "-q", "-b", "elsewhere"])
+    assert run_pass(world).returncode == 0
+    assert records(world)[-1]["publish"] == "unclean"
+
+
+# B-end-line-start-time (RUN-002 F6): the line a pass ends with is stamped when it is
+# written, so it says when the run ended, not when the pass started.
+def test_the_end_line_is_stamped_when_written(world):
+    good(world)
+    world.servo.host_actions("commit", "pause")
+    run_pass(world)
+    started, end = all_records(world)
+    assert started["outcome"] == "started" and end["outcome"] == "launched"
+    assert end["at"] > started["at"], (started["at"], end["at"])
+
+
+# B-draft-needs-graphql (RUN-002 F1): `gh pr list` and `gh pr create` use GraphQL, which
+# a Claude Code cloud session refuses, so a passed run there recorded `draft-failed`.
+# hopper now uses the REST API (`gh api .../pulls`), which works wherever gh does.
+def test_a_draft_opens_where_graphql_is_refused(world):
+    good(world)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    rec = records(world)[-1]
+    assert rec["publish"] == "draft-opened" and rec["pr"] == PR, rec
+    assert not [c for c in world.servo.gh_calls() if c[:1] == ["pr"]]
+    (listing,) = [c for c in world.servo.gh_calls() if c[:1] == ["api"] and "POST" not in c]
+    assert "/pulls?" in listing[1] and "head=" in listing[1] and "state=open" in listing[1]
+
+
+def test_repo_slug_from_a_github_remote():
+    from hopper.publish import repo_slug
+    for url in ("https://github.com/acme/calc.git", "https://github.com/acme/calc",
+                "git@github.com:acme/calc.git", "ssh://git@github.com/acme/calc/"):
+        assert repo_slug(url) == "acme/calc", url
+    assert repo_slug("/tmp/remote.git") is None
+    assert repo_slug("https://gitlab.com/acme/calc.git") is None
+
+=== tests/test_release_claim.py
+"""Slice 003-02: hopper release <NNN-MM>."""
+
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from conftest import PR, commit, env, git, hopper, jig_status, remote_ref, remote_refs
+
+
+def run_release(repo, jig, servo, slice_id, **extra):
+    return hopper("release", slice_id, cwd=repo.work, path_prefix=servo.bin,
+                  env_extra={"HOPPER_JIG": jig.cmd, **extra})
+
+
+def heads(bare):
+    return {line.split()[0] for line in remote_refs(bare).splitlines()}
+
+
+# AC 1: an empty claim with no open PR is deleted.
+def test_an_empty_claim_is_released(claimed, jig, servo):
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 0, r
+    assert r.stdout == "released hopper/001-01\n"
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is None
+
+
+# AC 2: the delete is leased on the checked commit; never --force or a + refspec.
+def test_the_delete_is_leased(claimed, jig, servo, tmp_path):
+    real = shutil.which("git")
+    bindir = tmp_path / "gitlog"
+    bindir.mkdir()
+    log = tmp_path / "git.log"
+    (bindir / "git").write_text(f"#!/bin/sh\nprintf '%s\\0' \"$@\" >> '{log}'\n"
+                                f"printf '\\n' >> '{log}'\nexec '{real}' \"$@\"\n")
+    (bindir / "git").chmod(0o755)
+    sha = remote_ref(claimed.bare, "refs/heads/hopper/001-01")
+    e = {**env(servo.bin), "HOPPER_JIG": jig.cmd,
+         "PATH": f"{bindir}:{servo.bin}:{env()['PATH']}"}
+    r = subprocess.run([sys.executable, "-m", "hopper", "release", "001-01"],
+                       cwd=claimed.work, env=e, capture_output=True, text=True)
+    assert r.returncode == 0, r
+    pushes = [c.rstrip("\0").split("\0") for c in (log.read_text() if log.exists() else "").splitlines()
+              if c and "push" in c.split("\0")]
+    assert len(pushes) == 1, pushes
+    push = pushes[0]
+    assert f"--force-with-lease=refs/heads/hopper/001-01:{sha}" in push, push
+    assert not any(a in ("-f", "--force", "--mirror", "--all", "--prune") or a.startswith("+")
+                   for a in push), push
+    assert push[-1] == ":refs/heads/hopper/001-01", push
+
+
+def test_a_claim_that_moves_meanwhile_is_not_deleted(claimed, jig, servo, tmp_path):
+    # A git wrapper moves the claim between hopper's check and its push.
+    real = shutil.which("git")
+    bindir = tmp_path / "mover"
+    bindir.mkdir()
+    (bindir / "git").write_text(
+        "#!/bin/sh\ncase \" $* \" in *\" push \"*)\n"
+        f"  (cd '{claimed.seed}' && '{real}' commit -q --allow-empty -m moved && "
+        f"'{real}' push -q -f origin HEAD:refs/heads/hopper/001-01) ;;\nesac\n"
+        f"exec '{real}' \"$@\"\n")
+    (bindir / "git").chmod(0o755)
+    e = {**env(servo.bin), "HOPPER_JIG": jig.cmd,
+         "PATH": f"{bindir}:{servo.bin}:{env()['PATH']}"}
+    r = subprocess.run([sys.executable, "-m", "hopper", "release", "001-01"],
+                       cwd=claimed.work, env=e, capture_output=True, text=True)
+    assert r.returncode == 1, r
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is not None
+    assert "released" not in r.stdout
+
+
+# AC 3, 4: work or an open PR is refused with exit 1.
+def test_a_claim_with_work_is_refused(claimed, jig, servo):
+    before = remote_refs(claimed.bare)
+    r = run_release(claimed, jig, servo, "001-02")
+    assert r.returncode == 1, r
+    assert "2 commits" in r.stdout + r.stderr
+    assert remote_refs(claimed.bare) == before
+
+
+def test_a_claim_with_an_open_pr_is_refused(claimed, jig, servo):
+    before = remote_refs(claimed.bare)
+    r = run_release(claimed, jig, servo, "001-03")
+    assert r.returncode == 1, r
+    assert PR in r.stdout + r.stderr
+    assert remote_refs(claimed.bare) == before
+
+
+def test_an_empty_claim_with_an_open_pr_is_refused(claimed, jig, servo):
+    servo.gh(open_by_head={"hopper/001-01": [PR]})
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 1, r
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is not None
+
+
+# AC 5: no such claim.
+def test_no_claim(claimed, jig, servo):
+    r = run_release(claimed, jig, servo, "009-09")
+    assert r.returncode == 1, r
+    assert r.stderr.strip() == "hopper: no claim hopper/009-09"
+
+
+# AC 6: bad id, unreachable remote, failing gh -> exit 2, nothing deleted.
+@pytest.mark.parametrize("bad", ["1-2", "001_01", "../01-01", ""])
+def test_a_bad_id_exits_2(claimed, jig, servo, bad):
+    before = remote_refs(claimed.bare)
+    r = run_release(claimed, jig, servo, bad)
+    assert r.returncode == 2, r
+    assert remote_refs(claimed.bare) == before
+
+
+def test_an_unreachable_remote_exits_2(claimed, jig, servo, tmp_path):
+    git("remote", "set-url", "origin", str(tmp_path / "gone.git"), cwd=claimed.work)
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 2, r
+    assert "origin" in r.stderr and "released" not in r.stdout
+
+
+def test_a_failing_gh_deletes_nothing(claimed, jig, servo):
+    servo.gh(list_fail=True)
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 2, r
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is not None
+
+
+# AC 7: only hopper/<NNN-MM> goes; the default branch and slice status are untouched.
+def test_only_that_branch_is_removed(claimed, jig, servo):
+    before = heads(claimed.bare)
+    main = remote_ref(claimed.bare, "refs/heads/main")
+    tracked = git("status", "--porcelain", "--untracked-files=no", cwd=claimed.work)
+    assert run_release(claimed, jig, servo, "001-01").returncode == 0
+    assert heads(claimed.bare) == before - {"refs/heads/hopper/001-01"}
+    assert remote_ref(claimed.bare, "refs/heads/main") == main
+    assert git("status", "--porcelain", "--untracked-files=no", cwd=claimed.work) == tracked
+
+
+# AC 8: a released ready slice is offered again.
+def test_next_offers_a_released_slice(claimed, jig, servo):
+    jig.set(jig_status(("001-01", "ready")))
+    before = hopper("next", cwd=claimed.work, env_extra={"HOPPER_JIG": jig.cmd})
+    assert before.stdout == "hopper: nothing ready\n", before
+    assert run_release(claimed, jig, servo, "001-01").returncode == 0
+    after = hopper("next", cwd=claimed.work, env_extra={"HOPPER_JIG": jig.cmd})
+    assert after.stdout.split()[0] == "001-01", after
+
+
+# AC 9: this clone's worktree and local branch stay.
+def test_the_local_worktree_stays(claimed, jig, servo):
+    wt = claimed.work / ".hopper" / "worktrees" / "001-01"
+    git("fetch", "-q", "origin", "hopper/001-01", cwd=claimed.work)
+    git("worktree", "add", "-q", "-b", "hopper/001-01", str(wt), "FETCH_HEAD", cwd=claimed.work)
+    commit(wt, "local-only")
+    assert run_release(claimed, jig, servo, "001-01").returncode == 0
+    assert wt.is_dir()
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt) == "hopper/001-01"
+    assert git("rev-parse", "--verify", "-q", "refs/heads/hopper/001-01", cwd=claimed.work)
+
+
+def test_a_remote_rejection_is_a_failure_not_a_move(claimed, jig, servo):
+    hook = claimed.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'no deletes here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    r = run_release(claimed, jig, servo, "001-01")
+    assert r.returncode == 2, r
+    assert "moved" not in r.stderr and "no deletes here" in r.stderr
+    assert remote_ref(claimed.bare, "refs/heads/hopper/001-01") is not None
+
+=== tests/test_run.py
+"""Slice 001-03: hopper run --once."""
+
+import json
+import shlex
+from pathlib import Path
+
+import pytest
+
+from conftest import git, hopper, jig_status, remote_ref, remote_refs
+
+PASSES = Path(".hopper") / "passes.jsonl"
+
+
+def run_pass(w, *args, host="claude", caps=("--budget-usd", "5"), env=None):
+    host_args = ("--host", host) if host else ()
+    return hopper("run", "--once", *host_args, *caps, *args, cwd=w.repo.work,
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd, **(env or {})})
+
+
+def all_records(w):
+    path = Path(w.repo.work) / PASSES
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def records(w):
+    """The line each pass ends with (001-04 AC 13 adds a `started` line before it)."""
+    return [r for r in all_records(w) if r["outcome"] != "started"]
+
+
+def launches(w):
+    return [c for c in w.servo.calls() if c[0] == "launch"]
+
+
+def releases(w):
+    return [c for c in w.servo.calls() if c[:2] == ["spend", "record"]]
+
+
+def claims(w):
+    return [line.split()[0] for line in remote_refs(w.repo.bare).splitlines()
+            if line.startswith("refs/heads/hopper/")]
+
+
+# AC 1: asks `ready.py launch` (never check or approve) for ready, unclaimed slices.
+def test_launch_is_asked_with_target_goal_host_and_cap(world):
+    world.ready("001-01")
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    target = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert launches(world) == [["launch", "--target", target, "--goal", "001-01",
+                                "--host", "claude", "--budget-usd", "5"]]
+    assert not [c for c in world.servo.calls() if c[0] in ("check", "approve")]
+
+
+def test_draft_done_and_claimed_slices_are_not_offered_to_servo(world):
+    world.jig.set(jig_status(("001-01", "draft"), ("001-02", "done"), ("001-03", "ready"),
+                             ("001-04", "ready")))
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-03", cwd=world.repo.seed)
+    assert run_pass(world).returncode == 0
+    assert [c[4] for c in launches(world)] == ["001-04"]
+
+
+# AC 2: a refused slice is skipped for the next; all refused -> recorded, exit 0.
+def test_a_refused_slice_moves_on_to_the_next(world):
+    world.ready("001-01", "001-02")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert [c[4] for c in launches(world)] == ["001-01", "001-02"]
+    assert claims(world) == ["refs/heads/hopper/001-02"]
+    assert [h["argv"][0] for h in world.servo.hosts()] == ["claude"]
+    assert records(world)[0]["slice"] == "001-02"
+
+
+def test_every_slice_refused_records_each_refusal(world):
+    world.ready("001-01", "001-02")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"},
+                             "001-02": {"refuse": "spend_ceiling_exhausted"}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert claims(world) == [] and world.servo.hosts() == []
+    rec = records(world)
+    assert len(rec) == 1
+    assert rec[0]["outcome"] == "launch-refused" and rec[0]["slice"] is None
+    assert len(rec[0]["reasons"]) == 2
+    assert rec[0]["reasons"][0].startswith("001-01: ready: refused (unapproved_ready)")
+    assert rec[0]["reasons"][1].startswith("001-02: ready: refused (spend_ceiling_exhausted)")
+    assert rec[0]["branch"] is rec[0]["command"] is rec[0]["run_id"] is rec[0]["exit"] is None
+
+
+def test_nothing_ready_calls_no_servo(world):
+    world.jig.set(jig_status(("001-01", "draft")))
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert world.servo.calls() == []
+    assert records(world)[0]["outcome"] == "nothing-ready"
+
+
+# AC 3: claim only after a launch command; claimed elsewhere -> nothing launched.
+def test_claim_comes_after_the_launch_command(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    run_pass(world)
+    assert claims(world) == []
+
+
+def test_claimed_elsewhere_launches_nothing(world):
+    world.ready("001-01")
+    # Another worker claims the slice while servo is preparing this pass's launch.
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    assert world.servo.hosts() == []
+    rec = records(world)[0]
+    assert rec["outcome"] == "claimed-elsewhere" and rec["slice"] == "001-01"
+    assert rec["command"] is None and rec["exit"] is None
+
+
+# AC 4 and AC 12: servo's command runs as-is, prefix intact, in a worktree on the claim.
+def test_the_printed_command_runs_as_is_in_a_worktree_on_the_claim_branch(world):
+    world.ready("001-01")
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (host,) = world.servo.hosts()
+    assert host["argv"] == ["claude", "-p", "objective 001-01", "--max-budget-usd", "5"]
+    assert host["env"] == {"PEGBOARD_UNATTENDED": "1", "PEGBOARD_RUN_ID": "run00101"}
+    assert host["branch"] == "hopper/001-01"
+    top = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert Path(host["cwd"]).resolve() != Path(top).resolve()
+    assert git("rev-parse", "HEAD", cwd=host["cwd"]) == remote_ref(
+        world.repo.bare, "refs/heads/hopper/001-01")
+
+
+def test_hopper_adds_no_env_of_its_own(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"no_prefix": True}})
+    assert run_pass(world).returncode == 0
+    (host,) = world.servo.hosts()
+    assert host["env"] == {}
+    assert records(world)[0]["run_id"] is None
+
+
+def test_an_outer_run_id_is_not_passed_on(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "PEGBOARD_RUN_ID": "outer"})
+    assert r.returncode == 0, r
+    assert world.servo.hosts()[0]["env"]["PEGBOARD_RUN_ID"] == "run00101"
+
+
+# AC 5 and AC 13: one JSON line per pass, with the run id from servo's prefix.
+def test_a_launched_pass_is_recorded(world):
+    world.ready("001-01")
+    world.servo.host_exit(3)
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (rec,) = records(world)
+    printed = launch_line(world)
+    assert rec == {**rec, "v": 1, "slice": "001-01", "host": "claude", "outcome": "launched",
+                   "branch": "hopper/001-01", "run_id": "run00101", "command": printed,
+                   "exit": 3, "reasons": ["the run exited 3"], "publish": "not-passed",
+                   "pr": None}
+    assert rec["at"].endswith("Z") and "T" in rec["at"]
+    assert run_pass(world).returncode == 0  # a second pass appends a second line
+    assert len(records(world)) == 2
+
+
+def launch_line(world):
+    a = ["env", "PEGBOARD_UNATTENDED=1", "PEGBOARD_RUN_ID=run00101", "claude", "-p",
+         "objective 001-01", "--max-budget-usd", "5"]
+    return " ".join(shlex.quote(x) for x in a)
+
+
+# AC 6: never the default branch, never a status change.
+def test_a_pass_leaves_the_default_branch_and_slice_status_alone(world):
+    world.ready("001-01")
+    before = remote_ref(world.repo.bare, "refs/heads/main")
+    tracked = git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work)
+    assert run_pass(world).returncode == 0
+    assert remote_ref(world.repo.bare, "refs/heads/main") == before
+    assert [line.split()[0] for line in remote_refs(world.repo.bare).splitlines()] == [
+        "refs/heads/hopper/001-01", "refs/heads/main"]
+    assert git("status", "--porcelain", "--untracked-files=no", cwd=world.repo.work) == tracked
+
+
+# AC 7: at most one slice launched per invocation.
+def test_one_launch_per_pass(world):
+    world.ready("001-01", "001-02", "001-03")
+    assert run_pass(world).returncode == 0
+    assert len(launches(world)) == 1 and len(world.servo.hosts()) == 1
+    assert claims(world) == ["refs/heads/hopper/001-01"]
+
+
+# AC 8: host and cap pass through; a bad host exits 2 before servo; never --allow-codex.
+def test_copilot_and_credits_pass_through(world):
+    world.ready("001-01")
+    r = run_pass(world, host="copilot", caps=("--credits", "40"))
+    assert r.returncode == 0, r
+    assert launches(world)[0][-4:] == ["--host", "copilot", "--credits", "40"]
+    assert world.servo.hosts()[0]["argv"][0] == "copilot"
+
+
+@pytest.mark.parametrize("host", ["vscode", "Claude", ""])
+def test_unknown_host_exits_2_before_servo(world, host):
+    world.ready("001-01")
+    r = run_pass(world, "--host", host, host=None)
+    assert r.returncode == 2, r
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+def test_never_allow_codex(world):
+    world.ready("001-01")
+    run_pass(world, host="codex", caps=())
+    assert all("--allow-codex" not in c for c in world.servo.calls())
+
+
+# AC 9: servo's Codex refusal printed as-is, recorded, exit 2, no other slice tried.
+def test_codex_refusal_stops_the_pass(world):
+    world.ready("001-01", "001-02")
+    r = run_pass(world, host="codex", caps=())
+    assert r.returncode == 2, r
+    assert ("ready: refused (codex_refused): unattended Codex has no native spend cap; "
+            "pass --allow-codex only for an attended run") in r.stderr
+    assert len(launches(world)) == 1
+    assert claims(world) == [] and world.servo.hosts() == []
+    rec = records(world)[0]
+    assert rec["outcome"] == "launch-refused" and rec["slice"] == "001-01"
+    assert rec["reasons"] == ["001-01: ready: refused (codex_refused): unattended Codex "
+                              "has no native spend cap; pass --allow-codex only for an "
+                              "attended run"]
+
+
+# AC 11: a launch command not run releases its reservation.
+def test_claimed_elsewhere_releases_the_reservation(world):
+    world.ready("001-01")
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    run_pass(world)
+    target = git("rev-parse", "--show-toplevel", cwd=world.repo.work)
+    assert releases(world) == [["spend", "record", "--target", target, "--run", "run00101",
+                                "--usd", "0"]]
+    assert world.servo.ledger()["run00101"]["settled"] == 0.0
+
+
+def test_a_copilot_release_is_in_credits(world):
+    world.ready("001-01")
+    other = ["git", "-C", str(world.repo.seed), "push", "-q", "origin",
+             "main:refs/heads/hopper/001-01"]
+    world.servo.configure(**{"001-01": {"before": [other]}})
+    run_pass(world, host="copilot", caps=("--credits", "40"))
+    assert releases(world)[0][-2:] == ["--credits", "0"]
+
+
+def test_a_failed_claim_push_releases_and_exits_2(world):
+    world.ready("001-01")
+    hook = world.repo.bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'no hopper branches here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert world.servo.hosts() == []
+    assert [c[5] for c in releases(world)] == ["run00101"]
+    rec = records(world)[0]
+    assert rec["outcome"] == "claim-failed" and rec["slice"] == "001-01"
+    assert "no hopper branches here" in rec["reasons"][0] and rec["exit"] is None
+
+
+def test_a_launched_run_is_not_released(world):
+    world.ready("001-01")
+    assert run_pass(world).returncode == 0
+    assert releases(world) == []
+    assert world.servo.ledger()["run00101"]["settled"] is None
+
+
+# Errors before any servo call exit 2 and change nothing.
+def test_jig_failure_exits_2(world):
+    world.jig.set("EXIT:4")
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+def test_unreadable_claims_say_why_in_one_line(world):
+    world.ready("001-01")
+    git("remote", "set-url", "origin", str(world.repo.tmp / "gone.git"), cwd=world.repo.work)
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert "cannot read claims from origin" in r.stderr
+    assert "gone.git' does not appear to be a git repository" in r.stderr
+    assert len(r.stderr.splitlines()) == 1
+
+
+# B-multiline-launch-command: servo v1.0.0-beta.3 puts the slice text in the prompt, so
+# its launch line spans several lines (found by a real pass, 2026-12-19).
+OBJECTIVE = ("Build jig slice 001-01 (docs/specs/001-x/slice-001-01.md). Its acceptance "
+             "criteria are the contract.\n\n# 001-01: Subtract\n\n## Acceptance Criteria"
+             "\n\n1. it's `calc.subtract(5, 3)` == 2.\n")
+
+
+def test_a_multi_line_launch_command_runs_whole(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"objective": OBJECTIVE}})
+    r = run_pass(world)
+    assert r.returncode == 0, r
+    (host,) = world.servo.hosts()
+    assert host["argv"] == ["claude", "-p", OBJECTIVE, "--max-budget-usd", "5"]
+    assert host["env"]["PEGBOARD_RUN_ID"] == "run00101"
+    rec = records(world)[0]
+    assert rec["outcome"] == "launched" and rec["run_id"] == "run00101"
+    assert shlex.split(rec["command"])[3:] == host["argv"]
+
+
+def test_an_unparseable_launch_command_releases_and_exits_2(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {
+        "raw": "env PEGBOARD_UNATTENDED=1 PEGBOARD_RUN_ID=run00101 claude -p 'unclosed"}})
+    r = run_pass(world)
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert world.servo.hosts() == [] and claims(world) == []
+    assert [c[5] for c in releases(world)] == ["run00101"]
+    rec = records(world)[0]
+    assert rec["outcome"] == "launch-failed" and rec["run_id"] == "run00101"
+
+
+# B-blank-hopper-jig, the same pattern in $HOPPER_SERVO.
+def test_blank_hopper_servo_means_the_default(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "  "})
+    assert r.returncode == 0, r
+    assert len(launches(world)) == 1
+
+
+def test_malformed_hopper_servo_exits_2(world):
+    world.ready("001-01")
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin,
+               env_extra={"HOPPER_JIG": world.jig.cmd, "HOPPER_SERVO": "ready.py 'x"})
+    assert r.returncode == 2, r
+    assert "Traceback" not in r.stderr
+    assert "HOPPER_SERVO" in r.stderr
+    assert world.servo.calls() == [] and claims(world) == []
+
+
+# B-worker-env (issue 5): the worker got the caller's whole environment, including another
+# agent session's account details and tokens.
+CAPS = {"claude": ("--budget-usd", "5"), "copilot": ("--credits", "40")}
+SECRETS = {"MADE_UP_SECRET": "made-up", "GH_TOKEN": "made-up", "ANTHROPIC_API_KEY": "made-up",
+           "CLAUDE_CODE_SESSION_ID": "outer", "THRESHOLD": "0"}
+
+
+@pytest.mark.parametrize("host", ["claude", "copilot"])
+def test_the_callers_other_variables_do_not_reach_the_worker(world, host):
+    world.ready("001-01")
+    r = run_pass(world, host=host, caps=CAPS[host], env=SECRETS)
+    assert r.returncode == 0, r
+    (seen,) = world.servo.hosts()
+    assert not set(SECRETS) & set(seen["names"])
+    assert seen["env"] == {"PEGBOARD_UNATTENDED": "1", "PEGBOARD_RUN_ID": "run00101"}
+
+
+BASICS = {"USER": "u", "LOGNAME": "u", "SHELL": "/bin/sh", "LANG": "C", "LC_ALL": "C",
+          "LC_CTYPE": "C", "SSH_AUTH_SOCK": "/nowhere", "XDG_CONFIG_HOME": "/nowhere",
+          "GH_CONFIG_DIR": "/nowhere", "DBUS_SESSION_BUS_ADDRESS": "x",
+          "SERVO_LEDGER": "/nowhere", "SERVO_GATE_TIMEOUT": "25", "SERVO_CHECK_TIMEOUT": "120"}
+SIGN_IN = {"claude": {"CLAUDE_CONFIG_DIR"},
+           "copilot": {"COPILOT_HOME", "COPILOT_GH_HOST", "GH_HOST"}}
+
+
+@pytest.mark.parametrize("host,other", [("claude", "copilot"), ("copilot", "claude")])
+def test_the_worker_gets_the_basics_and_where_its_host_signs_in(world, host, other):
+    world.ready("001-01")
+    env = {**BASICS, "HOME": str(world.repo.tmp), "TMPDIR": str(world.repo.tmp),
+           **{name: "x" for name in SIGN_IN[host] | SIGN_IN[other]}}
+    r = run_pass(world, host=host, caps=CAPS[host], env=env)
+    assert r.returncode == 0, r
+    names = set(world.servo.hosts()[0]["names"])
+    assert {*BASICS, "HOME", "TMPDIR", "PATH"} | SIGN_IN[host] <= names
+    assert not SIGN_IN[other] & names
+
+
+def test_the_workers_git_commits_as_the_user(world):
+    world.ready("001-01")
+    world.servo.host_actions("commit")
+    (world.repo.tmp / ".gitconfig").write_text("[user]\n name = Own Er\n email = o@example.com\n")
+    r = run_pass(world, env={"HOME": str(world.repo.tmp), "HOPPER_PASS_ENV": ""})
+    assert r.returncode == 0, r
+    assert records(world)[0]["exit"] == 0
+    assert git("log", "-1", "--format=%an %s", "hopper/001-01",
+               cwd=world.repo.work) == "Own Er feat(calc): the work"
+
+
+def test_the_owner_can_pass_more_variables_by_name(world):
+    world.ready("001-01")
+    r = run_pass(world, env={**SECRETS, "HOPPER_PASS_ENV": "GH_TOKEN, THRESHOLD NOT_SET_ANYWHERE"})
+    assert r.returncode == 0, r
+    names = set(world.servo.hosts()[0]["names"])
+    assert {"GH_TOKEN", "THRESHOLD"} <= names
+    assert not {"MADE_UP_SECRET", "ANTHROPIC_API_KEY", "NOT_SET_ANYWHERE"} & names
+    assert "not passed: name 3 of 3" in r.stderr
+    assert "NOT_SET_ANYWHERE" not in r.stderr  # it may be a token's value, not a name
+
+
+def test_a_malformed_hopper_pass_env_exits_2_without_repeating_it(world):
+    world.ready("001-01")
+    r = run_pass(world, env={"HOPPER_PASS_ENV": "GH_TOKEN=made-up-value"})
+    assert r.returncode == 2, r
+    assert "HOPPER_PASS_ENV" in r.stderr and "made-up-value" not in r.stderr + r.stdout
+    assert world.servo.calls() == [] and claims(world) == []
+

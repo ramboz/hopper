@@ -1,0 +1,2119 @@
+=== docs/architecture.md
+---
+status: ACTIVE
+last_verified: 2026-07-12
+---
+
+# Architecture: servo
+
+> Status: Active — evolves as capabilities land.
+
+## Phase boundaries
+
+The product rationale and conceptual Compile/Run model live in
+[product vision](product-vision.md#two-phases-servo-compile-and-servo-run).
+Architecturally, the boundary is the durable execution plan: Compile produces
+approved evaluation artifacts and a plan; Run consumes them without weakening
+their oracle, budget, or termination controls
+([ADR-0014](decisions/adr-0014-evaluation-compiler.md),
+[ADR-0016](decisions/adr-0016-execution-plan-artifact.md)).
+
+Every skill belongs to a phase:
+
+| Phase | Skill | Role |
+|---|---|---|
+| **Compile** | `/servo:autonomy-readiness` (023, 023-01 done) | Autonomy-readiness gate — the first Compile step, **upstream of** `edd-suitability`: scores a long-horizon goal's scope + initial prompt and refuses to hand a bad premise (or an identity-collapsed setup) to an unattended run ([ADR-0029](decisions/adr-0029-autonomy-readiness-gate.md)) |
+| **Compile** | `/servo:edd-suitability` (015, done) | EDD suitability gate + missing-evidence — asks "is this evaluable?" once the premise is ready ([ADR-0015](decisions/adr-0015-edd-suitability-gate.md)) |
+| **Compile** | `/servo:scaffold-init` (001) | Oracle synthesis from detected signals |
+| **Compile** | `/servo:spec-oracle` (006) | Compile a spec/slice into an AC-mapped evidence overlay |
+| **Compile** | `/servo:design-eval` (012) | Compile UI-vs-mockup intent into a frozen eval component |
+| **Compile** | `/servo:eval-authoring` (008, DONE) | Human-in-the-loop authoring of a frozen, text-judged eval component (goal→criteria, triage, rubric, reference-set, freeze+install, judge-audit) |
+| **Compile + Run** | `/servo:execution-planner` (016, active work done) | Emit and consume the Compile→Run plan; validate edits and clamp values without loosening brakes. Prompt rendering alone is deferred. A plan may carry a human-added top-level `models` block (`{runner, judge}` role placement, spec 038-02), hashed into the recompile-preserve check and persisted into `state.json` as `models`. ([ADR-0016](decisions/adr-0016-execution-plan-artifact.md)) |
+| **Compile** | `/servo:heartbeat` *discovery* (011) | Read-only discovery + dispatch planning over project signals |
+| **Run** | `/servo:quality-gate` (002) | Execute the compiled oracle; normalized exit codes |
+| **Run** | `/servo:agent-loop` (003) | The portable execution loop (an interchangeable runtime) |
+| **Run** | `/servo:oracle-hook` (004) | Per-`Stop` evaluation + structured retry hint |
+| **Run** | `/servo:variant-race` (005, future) | Best-of-N execution against the oracle |
+| **Run** | `/servo:heartbeat` *dispatch* (011) | Oracle-gated dispatch of each finding into a worktree loop |
+
+Future capability sequencing belongs in [the roadmap](specs/ROADMAP.md); this
+document records only implemented boundaries and contracts.
+
+## Shape
+
+Servo is a Claude Code / Codex / GitHub Copilot CLI plugin with a canonical
+source tree and three committed, generated host packages:
+
+```
+servo/
+├── .claude-plugin/
+│   ├── marketplace.json
+│   └── plugin.json
+├── .codex-plugin/
+│   └── plugin.json
+├── .agents/plugins/
+│   └── marketplace.json   (Codex remote-install pointer)
+├── .github/plugin/
+│   └── marketplace.json   (Copilot remote-install pointer → ./hosts/copilot)
+├── hosts/                  (committed, generated; never hand-edited)
+│   ├── claude/             (flat Claude plugin)
+│   ├── codex/              (Codex marketplace + nested plugin)
+│   └── copilot/            (Copilot .github/ plugin + legacy .plugin/ manifest)
+├── skills/
+│   └── <skill-name>/
+│       ├── SKILL.md
+│       └── <helper>.py
+├── agents/                 (runner/judge prompts)
+├── hooks/                  (plugin hook assets when present)
+├── templates/              (per-project artifacts copied into target)
+├── scripts/                (verification, install helpers)
+├── docs/
+│   ├── product-vision.md
+│   ├── architecture.md
+│   ├── decisions/          (ADRs)
+│   └── specs/
+│       └── <NNN>-<name>/spec.md
+├── README.md
+└── LICENSE
+```
+
+## Install surfaces
+
+Servo has two distinct layers:
+
+| Layer | What is installed | Destination | Owner |
+|---|---|---|---|
+| **Servo plugin install** | Skills, agents, templates, descriptors | Claude Code, Codex, or GitHub Copilot CLI plugin store | Servo |
+| **Project oracle install** | `oracle.sh`, `.servo/install.json`, refinement notes | Target project root | Project |
+
+The public path is deliberately sequential: install the Servo plugin from the
+remote marketplace, start a fresh session in the target project, then invoke
+`/servo:scaffold-init`. The latter is covered by
+[Install manifest](#install-manifest) below. Plugin delivery has one canonical
+source tree and three committed generated packages:
+
+- `hosts/claude/` is a flat runtime-only Claude plugin. The root
+  `.claude-plugin/marketplace.json` points here, so remote installation does not
+  ship tests, source docs, or CI files.
+- `hosts/codex/` is a Codex marketplace bundle with its plugin at
+  `plugins/servo/`. The root `.agents/plugins/marketplace.json` enables the
+  remote `codex plugin marketplace add ramboz/servo` flow. Codex skill docs rewrite only the plugin-root environment
+  variable to `${PLUGIN_ROOT}`; real Claude-only behavior such as `claude -p`,
+  `/goal`, and Claude `Stop` hooks remains named as such.
+- `hosts/copilot/` is the committed GitHub Copilot CLI plugin: a legacy
+  `.plugin/plugin.json` manifest plus Copilot's `.github/` config tree
+  (`skills/`, `agents/*.agent.md`, `scripts/servo_root.py`, and unrendered
+  `templates/`; **no `.github/hooks/`** — servo's Copilot package is hook-free,
+  [ADR-0038](decisions/adr-0038-copilot-third-host.md)). The repo-root
+  `.github/plugin/marketplace.json` (`source: ./hosts/copilot`) is the
+  marketplace entry point. Install either from the marketplace (`copilot plugin
+  marketplace add ramboz/servo` then `copilot plugin install servo@servo`) or
+  straight from the repo subdirectory (`copilot plugin install
+  ramboz/servo:hosts/copilot`). Copilot exposes **no plugin-root env var**, so
+  plugin-mode skill bodies name `$SERVO_ROOT` — resolved by the shipped
+  `.github/scripts/servo_root.py` fresh-shell locator — instead of
+  `${CLAUDE_PLUGIN_ROOT}` (bug 036).
+- The **agent-loop driver runs natively on Copilot** under an AI-credit brake
+  (spec 041-02 / [ADR-0048](decisions/adr-0048-copilot-credit-budget-contract.md)):
+  `--host copilot --credit-ceiling N --max-iterations M` enforces a budget in
+  Copilot's own unit (never USD-converted), hard between invocations and
+  fail-closed on missing/partial telemetry. Without the credit ceiling the
+  ADR-0043 refusal stands. The budget contract and its probe evidence live in
+  ADR-0048 and spec 041; see the agent-loop `SKILL.md` for the operator surface.
+
+`scripts/build_host_packages.py` regenerates all three packages and its
+`--check` mode is a read-only CI drift guard. Release archives and the legacy
+project-local Claude runtime vendor remain supported maintainer/compatibility
+surfaces, but they are not alternate steps in the public install flow.
+`scripts/build_release_zip.py --host ...` archives the committed packages into:
+`servo-claude-v<version>.zip` (flat plugin),
+`servo-codex-v<version>.zip` (extract-then-add marketplace; no Codex zip-drop),
+and `servo-copilot-v<version>.zip` (flat, repo-subdirectory-shaped Copilot
+plugin), each smoke-tested by its host-specific validator.
+`scripts/scaffold_runtime.py` remains the explicit legacy Claude project-local
+vendor surface. `scripts/verify_install_surfaces.sh` runs focused install tests.
+`scripts/ci_check.py` is the canonical local CI entry point and mirrors the
+workflow's suite, manifest, pinned Ruff, install, and drift gates. Runtime
+install/scaffold paths refresh the
+best-effort servo availability breadcrumb at
+`${XDG_STATE_HOME:-$HOME/.local/state}/servo/available.json`, per
+[ADR-0013](decisions/adr-0013-servo-available-breadcrumb.md), so sibling tools
+can cheaply detect that servo has been observed on the machine.
+
+## Shared frozen-eval harness (`skills/_common/`)
+
+Non-deterministic eval skills (`design-eval`, and its sibling
+`content-fidelity`) share a modality-agnostic runtime module,
+`skills/_common/fidelity_eval.py` ([ADR-0024](decisions/adr-0024-extract-frozen-eval-harness.md)):
+freeze validation, definition/artifact hashing, n-sample lower-bound
+aggregation, JSON-from-model-reply extraction, HTTP retry, the ledger writer,
+and the oracle.sh install/uninstall/manifest-registration splice — all
+parameterized (case-array key, per-case file fields, extra pinned top-level
+fields, component name) so a caller supplies its own shape without the
+module knowing what "screens" or "viewport" mean. Each skill keeps its own
+capture mechanism (Playwright screenshot vs. reading/generating text) and
+judge payload (vision content blocks vs. text-only prompt) — those stay
+forked, per skill, alongside that skill's own `SKILL.md` prerequisites.
+
+**Deployment note:** unlike spec-oracle's `checks.py` (referenced by an
+absolute plugin-install path, never copied — see below), design-eval's and
+content-fidelity's runtime files are `shutil.copyfile`d into the target's
+`.servo/<skill>/` at install time, so `fidelity_eval.py` is copied alongside
+each skill's own `score.py`. A skill's `score.py` resolves the shared module
+via a two-candidate probe (a source-layout sibling one directory up, or a
+copied-flat sibling in the same directory) — sound for either deployment
+shape, but the copied module has no re-sync signal once installed (a
+pre-existing property of this copy-based deployment, tracked in
+`docs/refinement-todo.md`).
+
+## Project vs servo-core split
+
+This is the load-bearing distinction. Servo ships **templates and orchestration**; the project owns **content and policy**.
+
+| Project owns | Servo owns |
+|---|---|
+| `oracle.sh` content, weights, threshold | Template + signal-detection logic |
+| Custom signal functions | `# SEED:` annotation convention |
+| Domain-specific lint configs | Normalized exit codes |
+| Spec-specific acceptance criteria policy, waivers, and residual judgment | AC classification helpers, check primitives, evidence schema |
+| Prompt templates for loops | Loop driver, guardrail defaults |
+| Cap + ceiling overrides | Defaults (max-iterations=5, cost-ceiling=$2, context-fill-threshold=0.75) |
+| Hook event choice, retry phrasing | Hook script template, settings.json mutation + backup |
+| Variation strategy, variant count | Worktree management, subagent spawning, scoring |
+| The schedule (the Routine), what counts as an "actionable" finding, the heartbeat cost ceiling | Read-only discovery, the triage-inbox state spine, oracle-gated dispatch orchestration, whole-heartbeat ceiling enforcement |
+
+## Tier model
+
+Servo uses three risk-based scaffolding tiers:
+
+- **Tier 0** — `oracle.sh` only. Always installs. Composite score of whatever signals are detected.
+- **Tier 1** — Tier 0 + agent-loop driver stub. Offered when the project has signals dense enough to make iteration meaningful (tests + lint + types, or similar).
+- **Tier 2** — Tier 1 + hook installer + race driver + heartbeat. **Offered explicitly only.** These are higher-risk surfaces (mutates `settings.json`, races real worktrees, lets a *schedule* spawn loops) and should never auto-install.
+
+## Signal detection
+
+**Status:** implemented in slice 001-03 (`scaffold.py:detect_signals`).
+
+Probe the target for:
+
+- **Test framework** (pytest / vitest / jest / cargo / go) — prefer jig's `tdd.py detect` via subprocess if `${CLAUDE_PLUGIN_ROOT}/jig/skills/tdd-loop/tdd.py` exists, fall back to built-in detectors otherwise. Decision recorded in [ADR-0001](decisions/adr-0001-reuse-jig-test-detector.md).
+- **Lint configs** — eslint (`.eslintrc*`, `eslint.config.{js,mjs}`, `package.json#eslintConfig`); ruff (`[tool.ruff]` in `pyproject.toml`, `ruff.toml`, `.ruff.toml`).
+- **CI** — `.github/workflows/`, `.gitlab-ci.yml`, `.circleci/config.yml`.
+- **Language** — coarse heuristic from highest-signal file (`pyproject.toml`/`*.py` → python, `package.json`/`*.ts`/`*.js` → javascript, `Cargo.toml` → rust, `go.mod` → go).
+- **`oracle.sh` already at target root** → refuse install without `--force` (slice 001-01).
+- **`.servo/install.json`** (Servo's install-state manifest).
+
+Detected components drive which `score_<name>` fragments are spliced into the generated `oracle.sh`. Fragments live under `templates/components/<name>.sh.fragment`. A no-signal target gets a comment-only oracle that exits 2 with `no signals detected — populate # SEED: blocks manually`.
+
+When a generated check fails, the last 30 lines of its tool's output go to stderr, each prefixed with `<name>: `; `gate.py --verbose` shows them. A passing check prints nothing extra. This code lives inside each fragment, not in the shared part of `oracle.sh.template`: required-policy installation compares an existing oracle with that shared part and refuses one that differs. An existing `oracle.sh` is left as it is.
+
+Custom components follow the same convention: place a `score_<name>` function
+between matching `# SEED:start <name>` and `# SEED:end <name>` markers, then add
+the component to the oracle's component roster.
+
+**Audit subcommand:** `scaffold.py detect <target>` prints the full detection payload as JSON (signals + components + per-component weights + which detector ran) without writing anything to disk. Useful for debugging or wizard-mode previews.
+
+## Install manifest
+
+After install, the target gets `.servo/install.json` with:
+
+```json
+{
+  "servo_version": "0.1.0",
+  "timestamp": "<ISO8601>",
+  "installed_tier": "tier-0" | "tier-1" | "tier-2",
+  "offered_tiers": [...],
+  "signals": { "tests": true, "lint": false, "ci": false, "language": "python" },
+  "components": ["pytest", "coverage"]
+}
+```
+
+Later runtime skills consult this manifest to know what was installed.
+
+## Subagents
+
+Servo ships two fresh agents — `runner.md` and `judge.md` — rather than reusing jig's `implementer.md` / `reviewer.md`. Reason: jig's subagent prompts assume **supervised** TDD (narration, clarifying questions, deferring ambiguous calls to the user). Servo's loops are **unattended** (every iteration costs money, no human watching, loop driver needs machine-parseable signals to decide whether to iterate again). The prompts diverge enough at the output-schema level that copy-and-rewrite is cleaner than parameterize-and-share. Architectural calls are *not* fresh — they reuse `jig:architect` directly per the filesystem-only-coupling pattern from ADR-0001, since ADRs are human-read documents in both projects and any format wrapping is post-hoc. Documented in [ADR-0003](decisions/adr-0003-fresh-subagent-roster.md).
+
+| Servo agent | Jig analog | Why different |
+|---|---|---|
+| `runner` | `implementer` | Terse, no soliloquy, exit-non-zero on blocker |
+| `judge` | `reviewer` | Machine-parseable verdict (PASS/FAIL/INCONCLUSIVE + score) |
+| _(delegated)_ | `architect` | Reused via `claude --agent jig:architect`; output post-processed into servo's ADR shape |
+
+Current state: both runner and judge are live prompts. The runner is a
+focused, no-git implementer that emits `schema_version: 1`
+CHANGES_MADE/NO_CHANGES/BLOCKED verdicts; the judge is a read-only reviewer
+that emits PASS/FAIL/INCONCLUSIVE + score verdicts. Spec 021 tightens both
+prompts for headless operation: investigation is diff/oracle anchored and
+narrow-first, and load-bearing runner assumptions are surfaced for judge-side
+verification rather than becoming silent interpretation.
+
+## Runtime artifacts
+
+Runtime and spec-overlay skills produce these at the *target* project
+(not in servo's plugin repo):
+
+- `<target>/.servo/runs/<run-id>/state.json` — agent-loop per-run scoreboard (slice 003-04, [ADR-0004](decisions/adr-0004-session-state-file-format.md)). Atomically rewritten after every iteration via `.tmp + os.replace`. Schema: `state_schema_version`, `run_id`, `started_at`, `last_updated_at`, `target_path`, `prompt`, `current_session_id` (the Claude Code session id `claude -p --resume` consumes), `models` (the resolved role placement block `{runner, judge}` plus an optional `escalation` ladder, or `null`; spec 038-02/038-03, absent in older state = none; when it sets any field the judge runs in a fresh session and never moves `current_session_id`; under the split, `last_context_fill_ratio` and the summary's `context_fill_ratio` alternate between the runner's session and a fresh judge session, and the context-fill gate still protects the runner because every runner turn is followed by a pre-judge check on the runner's own ratio), `iteration_count`, `max_iterations`, `cost_ceiling_usd`, `cumulative_cost_usd`, `cumulative_input_tokens`, `cumulative_output_tokens`, `context_fill_threshold`, `last_context_fill_ratio`, `oracle_score_history` (each entry also carries, since spec 038-01, `agent`, `session_id`, `cost_usd`, `cost_basis`, `usage`, `model_usage`, `model`, `requested`; `cost_usd` is per-invocation, and `cumulative_cost_usd` is the sum of the per-invocation costs (an early-halt iteration such as `verdict_schema_mismatch` adds cost without a history entry); a goal-driver state gains the same `session_id`/`usage`/`model_usage`/`model`/`requested`/`cost_basis` keys flat), `last_terminal_reason`, `claude_version`, `escalation_rung` / `escalation_events` (`[{rung, at_iteration, baseline_composite, runner}]`) / `escalation_history_start` (the index of the rung's first runner history entry, `null` until it exists; the rung baseline is `escalation_events[-1].baseline_composite`), written only when a `models.escalation` ladder is configured (spec 038-03, [ADR-0047](decisions/adr-0047-per-node-model-tiering-and-escalation-ladder.md); each history entry and per-iteration line then also carries `rung`, and the summary carries `escalation_rung` + `escalation_rungs`), `current_session_usage_snapshot` (`{session_id, total_cost_usd, model_usage}`: the running totals last reported for `current_session_id`, used to price a resumed iteration as a delta; absent in older state, which falls back to the reported total — spec 038-01), `runner_ever_edited`, `edit_signal_computed`, `terminal_breadcrumb` (the last three added by spec 031 / [ADR-0037](decisions/adr-0037-agent-loop-permission-preflight.md) — all additive with documented `False`/absent defaults, no `state_schema_version` bump per [ADR-0004](decisions/adr-0004-session-state-file-format.md)). Run-id shape: `YYYYMMDDTHHMMSS-XXXX` (15-char timestamp + 4-hex suffix); collision retry is bounded at 3 attempts. A `--background` detached run (slice 003-08) carries `detached: true` and writes the detached child's stdout/stderr to a sibling `background.log`; the parent pre-allocates the run-id and seeds `state.json`, the child rewrites it as it progresses.
+- `<target>/.servo/hooks/meta-judge.sh` — the **meta-judge** `Stop` hook (spec 004, [ADR-0006](decisions/adr-0006-meta-judge-output-contract.md)). `/servo:oracle-hook install` copies it from `templates/meta-judge.sh.template` and registers a `hooks.Stop[]` entry in `<target>/.claude/settings.json` that points at it via `$CLAUDE_PROJECT_DIR`. **Install model:** `settings.json` is backed up to `settings.json.servo-bak` before the first mutation; the merge is non-clobbering (other top-level keys, hook events, and Stop entries survive); `uninstall` removes only servo's marker-matched entry and **leaves the script on disk** (it may be customized); `status` reports `installed` / `not_installed` / `inconsistent`; the closed exit contract is `0` ok / `2` env-error (no exit 1). **Decision table (per turn-stop):** `stop_hook_active` true (or indeterminate stdin) → silent; oracle `pass` → silent; oracle `below_threshold` → **block** with a composite/threshold (+`missing`) hint; oracle `env_error` / uninvocable gate → **fail open** with a `systemMessage` to the user (never a block, so it can't trap a live session) — nudging at most once per stop sequence. Block (v1 default) vs `additionalContext` soft-context is a project-owned knob; the project owns the script after install. The interactive inverse of `/servo:agent-loop`'s fail-closed brakes.
+- `<target>/.claude/skills/servo-quality-gate/gate.py` — a **vendored, clone-portable copy** of servo's `gate.py`, written by the agent-loop driver's preflight (slice 003-07, [ADR-0008](decisions/adr-0008-loop-on-autonomy-primitives.md) V4). The goal/Routine driver runs the oracle through this relative path (and the meta-judge install — [`hook.py:_resolve_gate_py`](../skills/oracle-hook/hook.py) — already prefers it), so the oracle resolves *relative to `$CLAUDE_PROJECT_DIR`* after a clone instead of baking servo's absolute install path (which would fail open in a clone). Vendoring is idempotent — a byte-identical copy is left untouched; a stale or absent copy is (re)written. The loop (external-driver) path keeps using servo's own in-repo `gate.py`. (Untracked in the target by design — see the dirty-tree note below.)
+- `<target>/.servo/races/<race-id>/` — per-variant scores and metadata from `/servo:variant-race`.
+- `<target>/.servo/triage/inbox.jsonl` (+ a generated `inbox.md` view) — the **triage inbox** from `/servo:heartbeat` (spec 011): the scheduled-discovery state spine, schema governed by [ADR-0010](decisions/adr-0010-triage-inbox-schema.md) (reciprocal to [ADR-0004](decisions/adr-0004-session-state-file-format.md)). One JSONL record per finding, `schema_version: 3` (spec 025), in three volatility classes: **immutable** (`finding_id` — a stable `sha256(...)[:16]` fingerprint, `source`, `provenance` `first_party`/`contributor`, `discovered_at` first-seen), **sticky** (`status` `open`/`tried`/`passed`/`skipped`/`quarantined`, `attempts`, `outcome`), **volatile** (`title`, `detail`, `evidence`, `last_seen_at`, `actionable`, `actionable_reason`, `priority`). Re-running `discover` **merges** by `finding_id` (preserve immutable+sticky, refresh volatile) rather than overwriting, so the next heartbeat resumes; a uniform retention rule evicts unseen `open` findings while retaining lifecycle-bearing (`tried`/`passed`/`skipped`/`quarantined`) ones. A `fcntl.flock` on a separate persistent `.inbox.lock` guards a double-fired Routine. Discovery writes the triage artifacts atomically and reconciles quarantine records for evidence-gated re-admission (spec 024); the read-only `heartbeat.py status` verb reads the inbox back (human or `--json`); oracle-gated dispatch (011-03) records each candidate's `outcome` back to it.
+  A `triage` phase hint (see [Host-native phase hints](#host-native-phase-hints-spec-013))
+  may help summarize candidates before dispatch; it never replaces the
+  `actionable AND open` + oracle-preflight gate below.
+- `<target>/.servo/dispatch/<finding_id>/` — per-candidate **dispatch worktree** from `/servo:heartbeat dispatch` (slice 011-03), beside `runs/` / `races/` / `triage/` under the git-ignored `.servo/`. This is the heartbeat's **one execution edge**: for each `actionable AND open` finding, `dispatch` runs a `gate.py <target> --json` oracle preflight (refuse-without-oracle refuses the whole pass, ADR-0002 taxonomy — Guardrail #3), then creates a **fresh linked git worktree** of the target at HEAD on a dedicated branch `servo/heartbeat/<finding_id>`, **provisions** the oracle into it (copies `oracle.sh` + all of `.servo/` *except* the volatile/recursive dirs `runs`/`races`/`triage`/`dispatch` — because `.servo/` is git-ignored the HEAD checkout carries neither the manifest nor any `.servo/`-resident oracle sidecars), **verifies** the provisioned worktree with `gate.py <worktree> --json` (an `exit 2` records a per-candidate env-error and skips — never scores a broken oracle), and dispatches `loop.py <worktree>` (spec 003) with an **untrusted-data-framed** prompt (discovered text is labelled, delimited DATA, never instructions — Guardrail #4; `loop.py` does not sanitize `--prompt`, so the dispatcher owns the framing). The loop's edits land only inside the worktree — the target's own working tree is **never** mutated. **Heartbeat composes the loop; the loop stays trigger-agnostic** (the spec-003 boundary): `loop.py` is invoked per candidate exactly as a human would invoke it, and the dispatch target is kept pluggable so `race.py` (spec 005) can slot in later. The outcome (`{run_id, oracle_status, oracle_composite, cost_usd, dispatched_at}` — the ADR-0010-reserved shape; `attempts += 1`; `status = passed` iff the loop's `final_oracle_status == pass`, else `tried`) is recorded back to `triage/inbox.jsonl` through 011-02's locked (`fcntl.flock`) atomic (`.tmp` + `os.replace`) merge. Dispatch is **serial** in v1 and forwards a **per-loop** `--cost-ceiling` (not a whole-pass ceiling — that is 011-04's `run` verb); the worktree is **retained** (v1) so a human can inspect/land the result (GC/retention is a deferred follow-up — see `docs/refinement-todo.md`). Closed `{0,2}` exit: `2` only on a pass-level env error (target missing/not-a-dir, refuse-without-oracle, unreadable/unsupported-schema inbox); `0` otherwise, including below-threshold loops (recorded `tried`) and per-candidate env-errors.
+- `<spec_dir>/oracle/<spec-id>/` — spec-specific evidence overlay from `/servo:spec-oracle` (specs 006-01..03, co-located with the spec by [ADR-0023](decisions/adr-0023-colocate-durable-spec-oracle-artifacts.md), slice 019-02). **Resolved relative to the spec's own directory** (`docs/specs/<spec>/oracle/<slice-id>/`), not the target's `.servo/` — a spec and its oracle travel together in git/review. Contents: `plan.md` (human-reviewable AC→check map) and `checks.json` (machine plan) from the planner (006-01); `oracle.sh.fragment` (the generated `# SEED:start spec_oracle_<id>` / `# SEED:end spec_oracle_<id>` block) from the overlay compiler (006-03); and append-only `ledger.jsonl` (one JSONL evidence record per AC per run, stamped with a run `ts`). The check engine (`checks.py`) is **referenced**, not copied — the fragment invokes the shared, plugin-sibling `checks.py` at its resolved install path — unless `--vendor-engine` is passed to `generate`/`install`, which still copies a private `checks.py` alongside the plan for the documented clone-portability case (a Routine/CI that clones the repo without the servo plugin installed). Install splices the fragment into `<target>/oracle.sh` as an ordinary component — a `score_spec_oracle_<id>` function plus a `COMPONENTS` entry — so `gate.py` / `loop.py` score it with **no special-casing**: the component returns the composite check score, or rc=2 if any check env-errors. The overlay is project-owned and reviewable before `/servo:agent-loop` consumes it; uninstall removes the component but keeps the artifacts and never touches `.servo/`. Before the loop may score it the overlay must be **approved**, and the installed component runs the engine with `--enforce-freeze` — see *Spec-oracle freeze & approval* below. **Migration:** a target with a pre-019-02 `<target>/.servo/spec-oracles/<spec-id>/` install keeps working via a soft read-fallback (`oracle_overlay.py::oracle_dir_for_spec`) — no explicit migrate step is required; the new spec-relative location takes precedence once it has its own `checks.json` (e.g. after a re-plan).
+
+- `<spec_dir>/eval/<spec-id>/` — spec-specific **eval-authoring** artifacts from `/servo:eval-authoring` (spec 008, co-located with the spec by [ADR-0023](decisions/adr-0023-colocate-durable-spec-oracle-artifacts.md), the sibling of `oracle/<spec-id>/`). **Resolved relative to the spec's own directory**, never CWD or the target's `.servo/`. Contents: `triage.json`/`triage.md` (008-01, the eval-able vs human-residual classification of the plan's `residual_judgment` bucket); then, per authored eval, an `<eval-name>/` subdir holding `config.json` (the `fidelity_eval.py`-shaped frozen definition — judge/samples/threshold/rubric/cases + post-`emit` `hashes`/`approved_content_hash`/`approval_status`), `rubric.md` + `dataset.md` (human-reviewable renderings, 008-02/03), and append-only `ledger.jsonl` (scoring + `kind:judge_audit` records, 008-06). The goal→criteria front-end (008-05) writes a spec-shaped `criteria.md`/`criteria.json` under `<spec_dir>/<goal-slug>/` that `/servo:spec-oracle`'s plan step consumes unchanged. `emit --target <dir>` freezes then **self-installs** the component (`score.py` + `fidelity_eval.py` + `config.json` copied into `<dir>/.servo/<component>/`, a `score_<component>` function spliced into `<dir>/oracle.sh`) via the shared ADR-0024 harness — exactly as the `design-eval`/`content-fidelity` presets do; there is **no** spec-006 "eval-family compile step" (see [spec 008](specs/008-eval-authoring/spec.md) Goal 5). `gate.py` scores the installed component with no special-casing.
+
+Heartbeat's sticky `outcome` also preserves optional `terminal_reason` and `terminal_breadcrumb` diagnostics emitted by either driver ([ADR-0039](decisions/adr-0039-heartbeat-handoff-contract.md), [spec 033](specs/033-heartbeat-handoff-recovery/spec.md)). The base outcome fields and inbox schema version stay unchanged. The composite comes from the portable loop's last history entry or the goal driver's direct `oracle_composite`, including zero; a goal cap is not a plateau. Human `heartbeat.py status` displays recorded outcomes immediately, and the next discovery refresh includes them in `inbox.md`. The machine `status --json` summary remains counts and candidates. Diagnostics do not change dispatch eligibility, budgets, or quarantine/re-admission rules. The one exception is spec 038-03: `outcome` also passes through the loop summary's integer `escalation_rung` / `escalation_rungs`, and a run that escalated (`escalation_rung >= 1`), did not pass and ended on `max_iterations_reached` / `cost_ceiling_reached` / `context_full` / `claude_invocation_failed` / `verdict_schema_mismatch` is quarantined like an `oracle_plateau` (same `failure_signature`), since it plateaued before its ladder was cut short; `heartbeat.py run|dispatch --models` forwards a role/ladder block verbatim to each loop (it never passes `--driver`; loop.py's `auto` routing sends a block with a non-empty `escalation` list to the loop driver, since the goal driver has no plateau signal), and the human `status` / `inbox.md` view shows `escalation: rung N of M` whenever the summary carried the ladder keys (including `rung 0`), and a loop `models_invalid` is a pass-level refusal (rc=2, finding left `open`).
+
+These paths are reserved now (in `.gitignore`) so later specs don't have to renegotiate them. Which driver writes the vendored `gate.py` (and when the loop runs at all) is decided by the agent-loop's **host-scope routing** — see the routing matrix under [Agent-loop guardrails](#host-scope-routing-spec-003-07).
+
+## Spec-oracle freeze & approval (slice 006-04)
+
+A generated spec-oracle is **draft** until explicitly approved. `/servo:spec-oracle approve` (`oracle_overlay.py approve`):
+
+1. verifies the source spec still hashes to the value recorded at plan time — else it refuses (re-plan, don't approve);
+2. runs each check's **negative control** — a spec-override that must turn the check *failing* — and refuses approval if any check cannot be made to fail (a check that can't fail would let the loop self-grade);
+3. records `approval_status: approved`, sha256 hashes of `checks.py` + `oracle.sh.fragment` (`approved_artifacts`), and a content hash of the checks themselves (`approved_content_hash`).
+
+The installed component runs `checks.py --enforce-freeze`, which refuses with **rc=2** (a distinct `reason` each) on: not-approved (`spec_oracle_unapproved`), explicitly marked stale (`spec_oracle_stale` — an `approval_status: "stale"` marker, hand-set or by a future re-plan step; not a live source-spec hash compare, per [ADR-0022](decisions/adr-0022-freeze-against-parsed-acs.md) — the freeze is against the *parsed AC set* only, so a living-document consumer's status/prose edits never trip it), modified generated artifact (`spec_oracle_artifact_modified`), or relaxed checks (`spec_oracle_plan_modified`, computed over the canonicalized — order-independent, whitespace-normalized — AC set). Bare `checks.py` (planning / inspection) does **not** enforce — only the installed overlay does, so authoring stays frictionless.
+
+**Threat model.** The hashes are *tripwires for honest drift*: an iteration that incidentally edits the engine or relaxes/removes a check is caught and the oracle refuses rather than passing silently. They are not a sandbox — a runner that writes arbitrary files could rewrite both an artifact and its recorded hash. The defense against a *deliberately* self-rewriting runner is the `runner.md` constraint (it is told not to edit approved spec-oracle artifacts, and that doing so is self-grading) plus the human approval flow, consistent with [ADR-0001](decisions/adr-0001-reuse-jig-test-detector.md)'s filesystem-only trust model. v1 leniency: a check with no negative control is approved without a falsifiability proof — the planner does not yet auto-generate controls (see [refinement-todo](refinement-todo.md)).
+
+## Quality-gate JSON contract
+
+Spec 002 shipped `/servo:quality-gate` — the runtime wrapper around `<target>/oracle.sh` that specs 003 / 004 / 005 will all consume. The contract callers can rely on:
+
+**Exit codes** — closed `{0, 1, 2}` set per [ADR-0002](decisions/adr-0002-gate-caller-contract.md). Unexpected oracle exits (signal kill, bash 126/127, app bug returning 99) remap to gate exit 2 with `reason=unexpected_exit code=<N>`.
+
+**Default JSON payload** (`gate.py <target> --json`) — one line, keys always present unless noted:
+
+```json
+{
+  "schema_version": 1,
+  "exit_code": 0,
+  "status": "pass" | "below_threshold" | "env_error",
+  "composite": 0.95 | null,
+  "threshold": 0.5 | null,
+  "missing": [],
+  "reason": "..." (optional, only on env_error),
+  "code": 99 (optional, only on reason=unexpected_exit),
+  "timeout_seconds": 1.0 (optional, only on reason=timeout),
+  "raw": {"stdout": "...", "stderr": "..."} (optional, only with --verbose)
+}
+```
+
+**Closed `reason` taxonomy** (surfaced when `status="env_error"`):
+
+| `reason` | When |
+|---|---|
+| `target_missing` | Target path doesn't exist |
+| `target_not_directory` | Target exists but isn't a directory |
+| `manifest_missing` | `<target>/.servo/install.json` absent |
+| `manifest_malformed` | Manifest exists but isn't valid JSON |
+| `manifest_invalid_key` | Manifest valid JSON but missing required key (`installed_tier` or `components`) |
+| `unpriced_oracle_components` | Explicit USD-budget context cannot consume registered unpriced components |
+| `unpriced_components_invalid` | Explicit USD-budget context has malformed/incompatible accounting metadata |
+| `oracle_missing` | `<target>/oracle.sh` absent (but manifest is present) |
+| `oracle_not_executable` | `oracle.sh` exists but lacks the executable bit |
+| `invocation_failed` | OS-level error invoking the oracle (rare) |
+| `timeout` | Oracle exceeded `--timeout` (or env-var / 300s default) |
+| `unexpected_exit` | Oracle exited with a code outside `{0, 1, 2}` |
+| `unparseable_oracle_output` | Oracle exited 0 but produced no `composite=X threshold=Y` line |
+
+**Audit JSON** (`gate.py audit <target> --json`) — emits the install manifest verbatim (no `schema_version` field; the manifest has its own schema versioning via `servo_version`). One-line JSON for shape consistency with the invocation `--json`.
+
+**Timeout machinery** — default 300s (5 min), overridable via `--timeout <seconds>` flag or `SERVO_GATE_TIMEOUT` env var. Flag wins on conflict. `--timeout 0` disables the bound. Kill sequence: `SIGTERM` → 5s grace → `SIGKILL`, applied to the oracle's process group (`os.killpg`) so any backgrounded subprocesses are killed too.
+
+**Legacy no-opt-in path** - the v1 gate writes nothing to disk. Per-iteration /
+per-variant persistence is the caller's responsibility (specs 003 / 005).
+The required-evidence path below has explicit immutable run artifacts.
+
+## Required evidence and reusable static observations (spec 037)
+
+Required constraints and weighted quality answer different questions. A
+project opts in through ordinary `checks.json.required_policy` and overlay
+installation with `--enable-required`; projects without that opt-in keep the
+v1 path above. Required FAIL vetoes success even when quality passes or its
+threshold is zero. Unknown, stale, incomplete or unavailable required evidence
+refuses with exit 2. A deterministic measurement fraction is diagnostic, not
+visual/model quality (`skills/quality-gate/required_runtime.py:704-723`).
+
+The generic layer is `skills/quality-gate/required_runtime.py`, used by
+`gate.py` and the ordinary `skills/spec-oracle/{checks,oracle_overlay}.py`
+pipeline. It freezes the check inventory, command/argument/refusal contract,
+policy and evaluator artifacts; declared result artifacts add a closed
+file/hash inventory and gate-run ownership. The gate publishes native
+overall status, required inventory, quality composite/threshold and component
+references beneath
+`<target>/.servo/gate-runs/<uuid>/`. It does not dispatch by component name or
+recompute a domain-specific verdict.
+
+`gate_consumer.request -> gate.py -> gate_consumer.accept/read` is the shared
+consumer seam. Live acceptance claims one invocation; later reads preserve
+that immutable native result and validate current pins and declared output
+references. Loop/checkpoint/resume, hooks, planner and heartbeat/triage use
+native overall authority rather than treating a high score as completion.
+Pure readback is read/hash-only, not a new subprocess, capture, comparison
+or score (`skills/quality-gate/gate_consumer.py:175-221`).
+These required-evidence changes do not lift Copilot's separate
+autonomy/cost/continuation limitations recorded below.
+
+### Bounded static design profile
+
+`skills/design-eval/static_contract.py` consumes an approved
+`vellum-confirmed-source/0.2` package under `static-css-subset/1`.
+Manifest data determines constraint IDs, roles, CSS-only application bindings,
+the resource inventory and capture environment. Vellum owns source
+interpretation, approval and live original-source freshness. Its actual clean
+producer closure is pinned and copied as six real modules:
+`confirmed_source.py`, `capture_confirmed.py`, `design_input.py`,
+`redline_intake.py`, `resolve_redline.py`, `validate_redline.py`.
+Changed helper bytes require a new approval epoch, not rebinding an old
+approval to new code.
+
+Static preparation copies exactly four evaluator helpers into
+`<target>/tools/static/`: `static_contract.py`, `static_snapshot.py`,
+`evidence_io.py` and `evidence_runtime.py`. The latter two contain only the
+used strict I/O/hash/no-follow/path/inventory primitives and
+startup/native-link/invocation/summary primitives respectively.
+The supported runtime remains the bounded macOS native-link profile and an
+explicit existing isolated Playwright/browser installation. Runtime files,
+browser membership, package origins and native resolutions are enumerated
+and hashed (`skills/design-eval/static_contract.py:657-805`). This is not
+arbitrary-platform or arbitrary-framework support.
+
+`static_snapshot.py` builds a closed, explicit resource copy and checks the
+selected source/build/output against a separate current delivery directory.
+The observer uses the existing finite color/scalar/family/text/visibility and
+settlement rules. Unsupported acquisition remains unknown rather than
+guessing success. This checks bounded static measurements, not pixels,
+actual font-face identity, backend authenticity, interactions, whole-view
+quality or application completion.
+
+The public path is prepare -> independent exact-policy review/approve ->
+ordinary overlay generate/approve/install with the final driver sealed ->
+native gate evaluate -> accept/read. Policy lives at
+`spec/oracle/static/app-policy.json`; each gate-owned acquisition publishes
+`spec/oracle/static/runs/<uuid>/observed/evidence.json` plus closed observation
+artifacts. Producer `verify-current` additionally checks the selected current
+source/build/delivery and preserves the old summary without reacquiring or
+rescoring. It remains read-only, not subprocess-free: existing bounded local
+OS/interpreter metadata and fixed source-Git HEAD queries are retained through
+the pinned helpers. The native `gate_consumer.read` boundary remains strictly
+subprocess-free. Generic native readback alone is not a claim that a particular
+static snapshot remains selected.
+
+The prospective boundary decision is
+[ADR-0046](decisions/adr-0046-component-agnostic-static-evidence.md).
+The reusable walkthrough is
+[`static-source-contract.md`](../skills/design-eval/examples/static-source-contract.md).
+Test-only non-card approvals validate the product path, not a real application
+or an old pilot run. The existing general frozen-quality engine remains
+separate and unchanged.
+
+## Agent-loop guardrails
+
+> **Servo Run stage.** The agent-loop is the portable execution loop — one stage
+> of Servo Run (see [product vision](product-vision.md#two-phases-servo-compile-and-servo-run)). It
+> optimizes an implementation against the *already-compiled* evaluation; it does
+> not decide what to evaluate. The guardrails below are what make that runtime
+> safe to fire-and-forget. A host-native `plan`/`run` phase hint may shape the
+> prompt before/during a loop, but never these guardrails — see
+> [Host-native phase hints](#host-native-phase-hints-spec-013).
+
+Spec 003 ships `/servo:agent-loop` — the headless iteration driver that subprocesses `claude -p --output-format json` against a target under hard guardrails. Each guardrail fails-closed (halt) rather than fails-open (keep burning budget); a user can fire-and-forget a loop and trust it will stop on its own. The September Copilot prototype (032-05) is now refused at its public launch boundary under [ADR-0043](decisions/adr-0043-copilot-capability-boundaries.md), rather than dropping monetary/context safeguards; see the [current capability inventory](#copilot-host-execution-primitive-inventory-mapped-or-residual).
+
+| Guardrail | Mechanism | Default | Disable | Terminal reason |
+|---|---|---|---|---|
+| Iteration cap | Counted `for` loop | 5 | (no disable) | `max_iterations_reached` |
+| Cumulative cost ceiling | Sum of `total_cost_usd` per iteration | $2.00 | `--cost-ceiling 0` | `cost_ceiling_reached` |
+| Per-iteration budget | `claude -p --max-budget-usd <remaining>` | derived from ceiling | n/a | `cost_ceiling_reached` |
+| Context-fill refusal | `(usage.input + cache_read + cache_create) / modelUsage.<model>.contextWindow` ≥ threshold | 0.75 | `--context-fill-threshold 0` | `context_full` |
+| Oracle pass | `gate.py --json` exit 0 | always | n/a | `oracle_passed` |
+| Stuck-loop / plateau (spec 003-05) | No improvement over M iterations | M=3 | `--plateau-window 0` | `oracle_plateau` |
+| Refuse-on-dirty-tree (spec 003-07) | `git status --porcelain` — any tracked-file change | on | `--allow-dirty` | `dirty_tree` |
+
+The **refuse-on-dirty-tree** preflight (slice 003-07, [ADR-0008](decisions/adr-0008-loop-on-autonomy-primitives.md) V4) guards both drivers: a scheduled / unattended run against a git target with uncommitted changes to *tracked* files refuses (rc=2 / `dirty_tree`, the breadcrumb names the paths) rather than scoring leftover state as a spurious immediate pass. Untracked files don't count (so servo's own `.servo/` + the vendored `gate.py` never self-trip it), a non-git target skips the check, and `--allow-dirty` opts out. Loop-mode **resume** skips the check — a resumed loop's tree is legitimately dirty from the prior iterations' agent mutations.
+
+The **edit-permission-wall diagnosis** (spec 031 / [ADR-0037](decisions/adr-0037-agent-loop-permission-preflight.md)) is a **post-hoc terminal-reason relabel**, not a new brake. A headless `claude -p --agent runner` in a default-permission context has its `Edit`/`Write` silently denied — it runs, costs money, and lands zero edits — yet the loop halts with a *misleading* `oracle_plateau` / `max_iterations_reached` and no fix hint. servo now tracks, per **runner** iteration only (judges are read-only, so they never count), whether the runner landed anything on disk — an **untracked-inclusive** per-invoke git delta (`_tree_snapshot`, snapshotted immediately before/after the runner invoke, before the gate call and `.servo/` write, with servo/tooling bookkeeping filtered) — into a persisted `runner_ever_edited` flag (any edit *proves* permission and disarms the diagnosis for the run) and a persisted `edit_signal_computed` flag (was the delta ever computable). At the halt the existing brakes already produce, if the runner never edited, the signal was computable, and the oracle is below threshold, the terminal reason is relabeled to `edit_permission_unavailable` (rc=2, distinct from a clean rc=0 halt) with a `terminal_breadcrumb` naming the fix (a worktree `.claude/settings.local.json` grant, or a Routine with Bash + Edit/Write granted). Because it only relabels a halt that already happened, it can never fire earlier than today and so can never lose a capable run; the oracle-below-threshold conjunct confines every signal blind-spot to already-failing runs. **Both drivers** are covered: the loop driver relabels at its `oracle_plateau`/`max_iterations_reached` halt (031-01); the goal driver computes one whole-run delta around its single `_invoke_claude_goal` and relabels at its `iteration_cap_reached`/`oracle_below_threshold` terminal (031-02) — both through one shared `_relabel_terminal_reason` helper. Cost-ceiling halts are deliberately never relabeled (running out of budget is not a permission wall). Heartbeat dispatch is unaffected: it classifies a candidate's outcome by the loop's `final_oracle_status` (still `below_threshold` for a walled run) and its summary-parseability, neither of which the relabel changes; a walled run's `edit_permission_unavailable` (rather than `oracle_plateau`) simply no longer trips the plateau→quarantine string-match (ADR-0030), which is correct — a permission wall is not a genuine plateau.
+
+The **context-fill refusal gate** is the **hard cousin** of jig's soft `jig-context-check.sh` warning. Jig's heuristic counts MCP-server entries to estimate tool-description overhead; servo's gate reads the actual per-iteration `usage` + `modelUsage.<model>.contextWindow` and refuses iteration N+1 when the prior iteration's context-fill ratio is at-or-above the threshold. Failures to compute the ratio (missing `usage`, malformed `modelUsage`, missing `contextWindow`) fail-open for *this specific gate* — the iteration cap and cost ceiling still apply.
+
+Each iteration emits one JSON line to stdout (carrying `iteration`, `agent`, `session_id`, `cost_usd`, `cost_basis`, `usage`, `model_usage`, `model`, `requested`, `cumulative_cost_usd`, `context_fill_ratio`, `oracle_exit_code`, `oracle_status`, `oracle_composite`); a final summary line carries `terminal_reason`, `iterations_completed`, `cumulative_cost_usd`, `cost_ceiling_usd`, `context_fill_threshold`, `context_fill_ratio`, `final_oracle_status`, `run_id` (and `terminal_breadcrumb` when the terminal reason is `edit_permission_unavailable` — added conditionally so other halts keep byte-identical shape, spec 031). The `schema_version: 1` first key on every line mirrors gate.py's ADR-0002 contract.
+
+### Host-scope routing (spec 003-07)
+
+Since the ADR-0008 rebase the driver has three modes. `--driver auto` (the **default**) runs a deterministic host-support probe and picks the path; `loop` and `goal` force a specific path. The probe is auditable without running anything via `loop.py <target> --explain-routing`, and is productionized from [`adr-0008-experiments/v3_audit_env.py`](decisions/adr-0008-experiments/v3_audit_env.py). Two facts decide eligibility:
+
+- **`/goal` available** — `claude --version` ≥ 2.1.139 (the release that shipped `/goal`). A non-Claude host (e.g. Codex) or an older binary fails this.
+- **hooks permitted** — the settings hierarchy (user → project → project-local → managed) carries neither `disableAllHooks` (truthy at any layer) nor `allowManagedHooksOnly` (truthy in the managed tier). Either switch disables **both** `/goal` and servo's project meta-judge (ADR-0008 V3), so only the no-hooks loop driver survives.
+
+| `--driver` | `/goal` available **and** hooks permitted | Otherwise |
+|---|---|---|
+| `auto` (default) | → goal driver | → loop driver (fail-safe downgrade; reason logged to stderr) |
+| `goal` (explicit) | → goal driver | **refuses** rc=2 / `goal_unavailable` (names the forcing factor) |
+| `loop` (explicit) | → loop driver | → loop driver |
+
+Exception (spec 038-03): `auto` whose `models` block carries a non-empty
+`escalation` ladder routes to the loop driver, with one stderr line, because
+the goal driver has no plateau signal. `--background` still needs the goal
+driver; it prints the ladder-ignored note. `--explain-routing` still reports the
+host-only verdict and does not reflect a ladder. The same is true of a plan's
+driver.
+
+The downgrade is **fail-safe** (the always-works external driver), and the refusal is **fail-closed** (an explicit `--driver goal` never silently degrades) — both consistent with spec 003's "brakes wired in from day one" posture. The loop driver remains the **portable cross-host layer** ([ADR-0008](decisions/adr-0008-loop-on-autonomy-primitives.md) Assumption 7), demoted from default to one of two first-class paths.
+
+### Execution matrix by host (spec 003-08)
+
+The host-scope *routing* above picks **which driver** runs. This matrix records the
+complementary contract — **what enforces the oracle** in each execution context.
+Servo's deterministic guardrail + oracle layer is the constant; the mechanism that
+carries it depends on how the host runs the agent:
+
+| Host / execution context | Continuation owner | servo's authority mechanism | Spec |
+|---|---|---|---|
+| **Claude Code, interactive** | human (+ optional `/goal`) | meta-judge `Stop` hook (backstop) + `gate.py` | 004 / [ADR-0006](decisions/adr-0006-meta-judge-output-contract.md) |
+| **Claude Code, headless `claude -p`** | `/goal` (goal driver) | hard caps on the outer call + a **final `gate.py`** run | 003-06 |
+| **Routine / continuous invocation** | `/goal` (one continuous session) | **`gate.py`** — loop-body run each turn + (local driver) a final run; meta-judge **moot** (no per-turn `Stop`) | 003-08 |
+| **Hook-restricted / non-Claude host** (e.g. Codex) | external `loop.py` driver | servo's hand-rolled loop — every brake servo-side, no hooks, no `/goal` | 003-01..05 |
+
+Two load-bearing [ADR-0008](decisions/adr-0008-loop-on-autonomy-primitives.md) V4
+findings fix the bottom two rows:
+
+- **In a Routine the meta-judge is moot.** A Routine runs the task as a *single
+  continuous agent invocation* — no per-turn `Stop` event — so the project
+  meta-judge `Stop` hook never fires there, *independent of the cloud's hook
+  policy*. The deterministic authority is `gate.py` (the loop-body run each turn +,
+  for the local goal driver, a final authoritative run), never the `Stop` hook.
+  The meta-judge stays the **interactive-only** backstop.
+- **Scheduled reruns need a clean baseline.** A scheduled run reusing a persistent
+  tree can inherit a dirty working tree from a prior run → a spurious immediate
+  pass. Each scheduled run must start from a **clean committed baseline** — a
+  **fresh clone**, or `git reset --hard` to the committed state — and servo's
+  **refuse-on-dirty-tree** brake (003-07) enforces this fail-closed (`--background`
+  runs the check *before* detaching). Routines are **vendored-`gate.py`-portable**
+  (003-07): the oracle resolves relative to `$CLAUDE_PROJECT_DIR` after the cloud
+  clone.
+
+**Detached + scheduled surfaces (003-08).** `loop.py --background` launches the goal
+driver in a new OS session (`start_new_session`) — the headless analog of the
+*interactive* `/background` agent-view action (there is **no** headless
+`--background` flag on `claude -p`, verified on 2.1.175). The run-id + `state.json`
+are the inspect/await surface; the detached child's output goes to
+`<target>/.servo/runs/<run-id>/background.log`. **Routines** themselves are created
+from the web/desktop app, not the CLI (no `routine` / `schedule` subcommand);
+`loop.py --emit-routine-prompt` makes a target Routine-ready (vendors `gate.py`) and
+emits the paste-ready `/goal` prompt with a portable relative gate command.
+
+## Host-native phase hints (spec 013)
+
+> **Advisory only — parked, docs-first.** [ADR-0011](decisions/adr-0011-host-native-phase-hints.md)
+> (Accepted) settles the contract; [spec 013](specs/013-host-phase-aware-loops/spec.md)
+> is where any runtime code lands, and its first slice (013-01) is this section.
+> No runtime behavior changes yet.
+
+Host tools (Claude Code, Codex) are gaining native planning / implementation
+modes. Servo may consume them, but only as **advisory adapter hints** layered
+on top of its existing authority surfaces — never as a replacement for them.
+
+**The vocabulary is small and host-neutral:** `plan`, `run`, `evaluate`, and
+`triage`. These name *intent* a host adapter can render into its own local
+concept; they are not a new servo lifecycle, state machine, or CLI verb family.
+
+**Authority is unchanged.** Regardless of which phase hint a host reports:
+
+- `gate.py` + the project-owned `oracle.sh` remain the only pass / fail /
+  env-error authority (see [Quality-gate JSON contract](#quality-gate-json-contract)).
+- `<target>/.servo/runs/<run-id>/state.json` (agent-loop, [ADR-0004](decisions/adr-0004-session-state-file-format.md)),
+  `<target>/.servo/triage/inbox.jsonl` (heartbeat, [ADR-0010](decisions/adr-0010-triage-inbox-schema.md)),
+  and any frozen eval ledger ([ADR-0005](decisions/adr-0005-eval-oracle-component.md))
+  remain the durable, canonical record — a host's reported mode is never
+  serialized into these as workflow truth.
+- Design-eval's fidelity score still comes only from the frozen
+  `score_design_fidelity` component ([ADR-0009](decisions/adr-0009-design-fidelity-eval-recipe.md)),
+  never a host "evaluate mode" transcript.
+- Heartbeat dispatch still requires `actionable AND open`, the oracle
+  preflight, and cost ceilings ([ADR-0010](decisions/adr-0010-triage-inbox-schema.md),
+  [ADR-0012](decisions/adr-0012-heartbeat-whole-pass-cost-ceiling.md)) — a
+  `triage` hint may help summarize candidates, never substitute for the gate.
+
+**Status: 013-01 (this section) is the only implemented slice; 013-02/03 stay
+`DEFERRED`** behind a real adapter-hint consumer — see [spec 013](specs/013-host-phase-aware-loops/spec.md).
+
+**Missing or unsupported host-mode surfaces degrade gracefully.** If a host
+can't select or observe a native phase, servo keeps running with the existing
+prompt and loop behavior. That is a no-op, never an `env_error` — the same
+posture as the context-fill gate's fail-open-on-unreadable-signal design
+(see [Agent-loop guardrails](#agent-loop-guardrails)).
+
+**Current host surfaces (re-verified 2026-07-01, per ADR-0011's verification
+requirement — re-check before any code consumes them):**
+
+| Host | Surface | Maps to |
+|---|---|---|
+| Claude Code | Plan Mode (Shift+Tab twice) — drafts a plan, no edits/commands/commits until approved | `plan` |
+| Claude Code | Routines (`/schedule`, cloud-scheduled/webhook/repo-event) — already servo's ADR-0008/ADR-0012 scheduling primitive | `run` / `triage` |
+| Codex CLI | `read-only` approval mode — browses and proposes, no changes until approved | `plan` |
+| Codex CLI | `auto` approval mode (default) — reads/edits/runs inside the working dir | `run` |
+
+Neither host exposes a distinct "evaluate" or "triage" mode — those intents
+stay servo-side (`gate.py`, heartbeat), which is exactly ADR-0011's point:
+the vocabulary belongs to servo, hosts only render it.
+
+**See also:** [Agent-loop guardrails](#agent-loop-guardrails) (`run`),
+[heartbeat triage inbox](#runtime-artifacts) (`triage`), and
+[spec 012 design-eval](specs/012-design-eval/spec.md) (`evaluate`).
+
+## Copilot host hook inventory (mapped-or-unmappable)
+
+> Spec 032 (Copilot as a third committed host,
+> [ADR-0038](decisions/adr-0038-copilot-third-host.md)); the target-side hook
+> mapping is slice 032-04.
+
+servo's Copilot plugin package is **hook-free** — the committed `hosts/copilot/`
+ships no `.github/hooks/` (ADR-0038 invariant). servo's one hook, the oracle
+`Stop` (the meta-judge), is installed **target-side** by
+`/servo:oracle-hook install --host copilot`, which writes a Copilot `agentStop`
+hook into the *consuming repo's* `.github/hooks/servo-oracle.json` and installs a
+ported `copilot_hook_adapter.py` (jig's stdin-reshaping half only) plus the
+`meta-judge.sh` into the target's `.servo/hooks/`.
+
+Per the ADR-0038 honesty invariant, every servo hook is **mapped or recorded as
+an explicit residual — enumerated over the source set, never silently dropped or
+mechanically renamed**. This inventory is enumerated in `skills/oracle-hook/hook.py`
+(`CLAUDE_TO_COPILOT_HOOK_EVENTS` + `COPILOT_HOOK_RESIDUAL`) and pinned by a test,
+so a future added hook forces a new row here rather than degrading silently:
+
+| servo hook (Claude event) | Copilot event | Output vocabulary | Status |
+|---|---|---|---|
+| `Stop` (meta-judge) | `agentStop` | Canonical `{"decision":"block","reason":…}` body forwarded by adapter | **static payload mapping; advisory** |
+
+**Payload-mapping inventory — Residual set: empty** for the adapter's event map,
+not for live runtime capabilities. No servo hook in this single-hook inventory
+is dropped. Only
+the *input payload* differs (Copilot camelCase `sessionId`/`cwd`/`transcriptPath`
+plus snake_case `stop_hook_active`; Claude snake_case). The adapter reshapes it:
+it exports `CLAUDE_PROJECT_DIR` from the payload's `cwd` (Copilot exposes no such
+env var — the load-bearing bit for the meta-judge's oracle lookup) and forwards
+`stop_hook_active`, so the meta-judge's runaway guard and `gate.py` scoring work
+unchanged in deterministic adapter fixtures. This does **not** prove that the
+forwarded decision re-drives a native turn; that continuation contract remains
+unavailable. No permissions-floor `preToolUse` hook is installed by this adapter.
+The Claude loop's ADR-0037 post-hoc zero-edit diagnosis remains separate from
+hook payload mapping and from a native permission grant.
+
+**Live-firing residual.** A repo `agentStop` hook firing under headless
+`copilot -p` is not reliably observable (jig 113-08). The install is therefore
+verified *statically* — the emitted-JSON shape + the adapter unit test
+(`skills/oracle-hook/test_copilot_hook_adapter.py`) — and live firing is recorded
+as a residual in [refinement-todo](refinement-todo.md).
+
+## Native evaluation and monetary compatibility (spec 034)
+
+Native authoring commands explicitly select `--backend copilot`; they preserve
+fresh expansion/review and human per-AC approval. Frozen scoring selects new
+`judge.transport: copilot` definitions with a commanded non-auto model, deliberate
+`decoding_mode: native-default` and exact `runtime_version`
+([ADR-0040](decisions/adr-0040-copilot-frozen-native-decoding.md)). The four-field
+native judge schema rejects numeric/unknown controls and native score/actual
+injection. Existing API/Claude-CLI hashes/meanings are not migrated. Exact CLI
+version is a compatibility bound, not a guarantee of stable server-side defaults.
+
+Generic native cases require `candidate_policy: component-file-utf8-v1` and
+component-contained `candidate_file`. The producer publishes real UTF-8 output
+there; path/policy are frozen, moving bytes are not. Scoring snapshots each case
+once for its sample batch and records path/policy/SHA256. Constraint actual-value
+extraction remains unsupported and refuses before judging
+([ADR-0042](decisions/adr-0042-native-generic-candidate-files.md)).
+Content/vision retain their existing acquisition/capture/reference/statistical
+policies; native invocation usage is preserved without a guessed USD conversion.
+
+Optional `.servo/install.json.unpriced_components` lists names also registered
+in `components`. Native install and already-installed native re-freeze mark
+before activation; reverse updates clear after successful non-native approval.
+Removal clears only its component and omits an empty marker. Native ledger
+`cost_usd` is null. USD-bounded loop/goal/background/Routine and heartbeat callers
+refuse known unpriced components before dispatch and at oracle gateways
+([ADR-0041](decisions/adr-0041-unpriced-oracles-refuse-usd-execution.md)).
+
+Actual Goal/Routine gate commands carry `--usd-budget-context`: the vendored
+self-contained gate checks its already-loaded manifest before invoking oracle.sh.
+Default standalone attended gate/scoring keeps the same 0/1/2 behavior. Heartbeat
+persists a real invoked child's outcome/known Claude spend before an accounting
+halt; a true pre-dispatch refusal leaves findings open without synthetic outcomes.
+The gate's narrow loaded-manifest validator remains inline for clone portability,
+rather than importing a third runtime dependency solely to satisfy extraction.
+This is project-owned accounting, not a security/exhaustive-cost boundary over
+arbitrary oracle code, and does not repair historical API-eval accounting.
+
+Executed source/package/installed native proofs and fixture consent are separated
+in [native evidence](specs/034-copilot-installed-runtime/native-evidence.md).
+
+## Copilot host execution-primitive inventory (mapped-or-residual)
+
+Current support is governed by [ADR-0043](decisions/adr-0043-copilot-capability-boundaries.md)
+and spec 034, not the September invocation prototype. Executed
+[Copilot 1.0.96-2 help/limits](specs/034-copilot-installed-runtime/copilot-contract.txt)
+documents a minimum-30 AI-credit **soft** cap observed after a response.
+No conversion to USD or owner-authorized weakening of the monetary contract
+has been adopted.
+
+| Surface | Current Copilot support |
+|---------|-------------------------|
+| Installed scaffold / project-owned quality gate | Supported without Claude or Jig; oracle 0/1/2 authority unchanged. |
+| Native loop / goal / background / Routine / resume | Refused before dispatch/target writes (`native_capability_unavailable`). Soft credits cannot replace hard monetary/context safeguards. |
+| Refusal output | Schema 2, explicit backend, `env_error`, unavailable spend/context `null`; no fabricated zero-cost native run. |
+| Planner / heartbeat native execution | Incomplete, deferred with native autonomy; existing Claude clamps and whole-pass authority unchanged. |
+| Independent native authoring / frozen judging | Explicit native consumers in 034-04/05/06; actual installed/model/image proofs distinct from package discovery. New configurations freeze native defaults/runtime, not unsupported numeric controls. Generic file-v1 is constraint-free. |
+| Target-side `agentStop` | Advisory static adapter; actual per-turn continuation remains unproved (034-07). |
+
+Public `main()` and direct `run_loop(host="copilot")` both refuse unsupported
+autonomy (`skills/agent-loop/loop.py:1164`, `_refuse_copilot_capability`;
+`skills/agent-loop/loop.py:2473`, `run_loop`).
+No blanket permission grant or fallback Claude call occurs through those launch
+paths. September adapter parsing fixtures remain historical prototype coverage,
+not proof of a supported native loop.
+
+New Claude version-1 state records additive backend identity. Explicit
+non-Claude metadata/native version-2 state refuses through Claude even with
+`--resume-anyway`. Unmarked legacy version-1 state retains the historical Claude
+interpretation for compatibility: the September prototype did not persist host
+identity, so its origin cannot always be recovered. Known native prototype state
+must not be blindly resumed or converted.
+
+The native scaffold uses the executing runtime rather than an unrelated Claude
+environment root (`skills/scaffold-init/scaffold.py:60`, `plugin_root`) and reads
+the package's parent `.plugin/plugin.json` for availability metadata
+(`skills/scaffold-init/scaffold.py:103`, `_plugin_manifest_version`). Actual
+local marketplace install/clean-consumer execution and static zip checks are
+distinguished in [delivery evidence](specs/034-copilot-installed-runtime/delivery-evidence.md).
+
+## Decision records
+
+Relevant decisions are linked beside the contracts they govern. The canonical
+status and complete inventory live in the
+[decision index](decisions/README.md); architecture does not duplicate it.
+
+## Open questions (not yet ADR-worthy)
+
+- **`.servo/install.json` checked in vs ignored** — currently `.gitignore`d; revisit when team-shared servo installs become a use case.
+- **Scaffold-init interaction with jig-scaffolded projects** — likely fine (no path collisions) but worth an explicit slice-level test in 001-03 or 001-05.
+- **Why `oracle.sh` remains project-owned plain bash** — revisit only if a
+  Python or Node oracle is proposed; current drivers are zero runtime
+  dependency, inspectability, and easy project ownership.
+
+=== skills/quality-gate/SKILL.md
+---
+name: servo:quality-gate
+description: |
+  Run the scaffolded `oracle.sh` against a target project and surface a
+  closed-contract result (0 = pass / 1 = evaluated failure / 2 = env error).
+  Also exposes an `audit` subcommand that prints the servo install manifest
+  without invoking the oracle.
+
+  Fire this skill when the user wants to:
+
+    - "score this code" / "score this project" / "run quality gate"
+    - "run the oracle" / "what's the oracle score?"
+    - "check the oracle" / "did the oracle pass?"
+    - "show me the gate result" / "is the gate passing?"
+    - "what does this servo install include?" (→ audit subcommand)
+
+  Do NOT fire on:
+
+    - "set up servo" / "scaffold oracle" / "install servo" — those are
+      `/servo:scaffold-init`'s territory (a sibling skill, not this one).
+    - "fix the failing test" / "make tests pass" / "debug this test" —
+      out of scope. The gate reports; it does not modify code or tests.
+    - "run my tests" / "lint this" — call the underlying tool directly;
+      the gate is the composite scorer, not a single-tool runner.
+    - "review my code" / "code review" — that's a separate workflow.
+
+  When in doubt, ask which servo skill the user means rather than invent
+  a trigger match.
+---
+
+# /servo:quality-gate
+
+Run the scaffolded `<target>/oracle.sh` and surface a normalized result. The gate is the **truth-source** every other servo runtime skill consumes: closed 0/1/2 exit codes, structured stdout summary, optional one-line JSON for programmatic callers, and a bounded oracle runtime (default 5 min) so unattended loops can't hang.
+
+## When to use this skill
+
+Use when the user asks to **run** an already-scaffolded oracle. Scaffolding the oracle is a different skill (`/servo:scaffold-init`); this one only invokes it. The helper is at `${CLAUDE_PLUGIN_ROOT}/skills/quality-gate/gate.py`.
+
+Default scalar calls remain stateless. Explicit approved required policy uses
+schema 2 and preserves `.servo/gate-runs/<UUID>/gate.json`, binding immutable
+component records from the same single invocation. See
+[required policy and carrier](../spec-oracle/examples/required-policy.md).
+Generation/installation alone never approve policy.
+
+In enabled projects `0 = pass`, `1 = evaluated failure`, `2 = unavailable
+evidence/environment refusal`. Status is `pass|fail|env_error`, with
+`required_constraints_failed`, `quality_below_threshold`,
+`required_and_quality_failed`, or `required_evidence_unavailable` as appropriate.
+Quality policy remains independently authoritative; weights/threshold and
+override provenance are preserved. A
+contradiction veto cannot be averaged away or cleared by THRESHOLD=0.
+Unknown takes precedence while retaining known failures. **Only the overall
+gate record is completion authority**, not a component's passing envelope.
+Default projects retain the v1 contract below. Supported loop/goal, hook advice
+and heartbeat consumers preserve the original overall payload as `oracle` plus
+exact `gate_ref: {path, hash}` and validate invocation-bound evidence without
+reevaluation/rescore. Unknown versions and unavailable mandatory refs refuse.
+Inspect required IDs/reasons and raw component evidence, repair implementation
+on contradiction and rerun; repair acquisition/bindings on refusal. Policy
+changes require explicit reviewed reapproval. Existing customized hooks need
+explicit migration, not silent replacement. Source provenance is not
+served-build attestation; native Copilot unattended autonomy remains unsupported.
+
+For frozen command checks declaring `result_artifact`, report readback also
+revalidates the same run's manifest and complete output file inventory with
+the producer's pure `validate_output_references` helper. Changed captures or
+envelope bytes, missing/partial/unlisted output, duplicate/foreign-run paths
+and symlinks/escapes make evidence unavailable even when the outer component
+record is unchanged. The refusal retains original `oracle`, `gate_ref` and
+raw reasons, with a separate `consumer_error`; it does not execute, recapture
+or rescore. Acquisition refusals may honestly lack output or component refs
+and remain unavailable. Repeated reports do not claim another live execution;
+the exclusive `consumer-accepted.json` marker is only for live acceptance.
+Legacy v1 and commands without a declared output contract are unchanged.
+
+## Two subcommands
+
+### `gate.py <target>` — invoke the oracle
+
+Runs `<target>/oracle.sh` under a timeout, parses its `composite=X threshold=Y` summary, and emits a normalized line on stdout. Exit code passes through `0/1/2`.
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/quality-gate/gate.py" <target>
+```
+
+Default output (single line on stdout):
+
+```
+gate: composite=0.9 threshold=0.5 status=pass exit=0
+```
+
+### `gate.py audit <target>` — print install manifest
+
+Prints what was installed (tier, signals, components) without invoking the oracle. Useful for introspection.
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/quality-gate/gate.py" audit <target>
+```
+
+Sample output:
+
+```
+servo install at /path/to/repo
+  tier:        tier-0
+  installed:   2026-05-18T12:34:56Z
+  signals:     tests=true lint=false ci=false language=python
+  components:  (1)
+    - pytest (weight 1)
+```
+
+## Options
+
+| Flag | Applies to | What it does |
+|---|---|---|
+| `--json` | both subcommands | Emit one-line JSON (default schema 1; explicitly enabled required policy schema 2) instead of the human-readable text summary. |
+| `--verbose` | `gate.py <target>` only | Default/v1: re-emit oracle stdout/stderr (or a `raw` JSON key), including the last 30 lines of each failed generated check's output, prefixed with `<check>: `. Enabled/v2: inspect the immutable bound evidence artifacts instead; unbound console output is not added to the preserved payload. |
+| `--timeout <seconds>` | `gate.py <target>` only | Bound the oracle's runtime in seconds. `0` disables the timeout. Defaults to `SERVO_GATE_TIMEOUT` env var, else 300s (5 min). |
+
+Example invocations:
+
+```bash
+# Default: human-readable summary
+python3 gate.py /path/to/repo
+
+# Structured JSON for programmatic callers
+python3 gate.py /path/to/repo --json
+
+# Tight timeout for a quick smoke check
+python3 gate.py /path/to/repo --timeout 30
+
+# Audit (no oracle invocation)
+python3 gate.py audit /path/to/repo
+python3 gate.py audit /path/to/repo --json
+```
+
+## Refusal handling
+
+For required-policy installations, do not suggest `--force` or deletion as
+recovery: re-scaffold refuses without writing. Review the per-item causes,
+repair the environment, or explicitly revise/reapprove/install the overlay.
+Enabled-empty projects stay v2 and still enforce quality. Unsupported customized
+drivers and dynamic COMPONENTS arrays refuse upgrade without partial writes.
+
+The gate uses a closed 0/1/2 exit contract (ADR-0002). When it exits 2, the `reason` field on the structured summary tells you why. **Do NOT silently retry** — surface the message verbatim to the user and offer the appropriate recovery.
+
+| `reason` | Meaning | Recovery to suggest |
+|---|---|---|
+| `target_missing` / `target_not_directory` | Bad target path | Confirm the path; if it's a relative path, check the working directory. |
+| `manifest_missing` | `.servo/install.json` absent | Run `/servo:scaffold-init` on the target first. |
+| `manifest_malformed` / `manifest_invalid_key` | Manifest exists but isn't valid | Inspect `<target>/.servo/install.json`. Most likely re-scaffold with `/servo:scaffold-init` and `--force`. |
+| `oracle_missing` | `oracle.sh` absent (but manifest is there) | Suspicious — manifest says there's a servo install but the oracle is gone. Re-scaffold with `/servo:scaffold-init --force`. |
+| `oracle_not_executable` | `oracle.sh` lost its exec bit | Run `chmod +x <target>/oracle.sh` (the stderr message names the exact path). Never auto-chmod. |
+| `timeout` | Oracle exceeded `--timeout` / env-var / 300s default | Surface the timeout. Offer to re-run with a longer `--timeout`. If the oracle is genuinely supposed to take >5 min, document it. |
+| `unparseable_oracle_output` | Oracle exited 0 but produced no `composite=X threshold=Y` line | Likely a bug in the oracle. The raw oracle output is surfaced on stderr — show it to the user. Most likely the oracle was hand-edited; ask the user to fix or re-scaffold. |
+| `unexpected_exit` | Oracle exited with a code outside `{0, 1, 2}` (signal kill, bash error 126/127, app bug returning 99, etc.) | Per ADR-0002 the gate's exit stays 2; the original code is in the `code` field. Likely a bug in a component or its tool. Surface and ask user. |
+| `invocation_failed` | OS-level error invoking the oracle (rare) | Surface the OSError verbatim; usually permissions or filesystem state. |
+
+## Examples
+
+**Score a project (default)**:
+
+```
+user: score this project
+assistant: → python3 .../gate.py /path/to/repo
+        → "gate: composite=0.9 threshold=0.5 status=pass exit=0"
+        → exit 0
+```
+
+**JSON for a programmatic caller**:
+
+```
+user: give me the gate result as JSON
+assistant: → python3 .../gate.py /path/to/repo --json
+        → {"schema_version": 1, "exit_code": 0, "status": "pass",
+           "composite": 0.9, "threshold": 0.5, "missing": []}
+```
+
+**Audit — what's installed**:
+
+```
+user: what does this servo install include?
+assistant: → python3 .../gate.py audit /path/to/repo
+        → "servo install at /path/to/repo"
+        → "  tier:        tier-0"
+        → "  signals:     tests=true language=python"
+        → "  components:  (1)"
+        → "    - pytest (weight 1)"
+```
+
+**Refusal — missing manifest**:
+
+```
+assistant: → python3 .../gate.py /path/to/repo
+        stderr: gate: .servo/install.json not found at /path/to/repo/.servo/install.json; run /servo:scaffold-init first
+        stdout: gate: composite=null threshold=null status=env_error exit=2 reason=manifest_missing
+assistant: [surfaces the message verbatim; offers to run /servo:scaffold-init; does NOT silently retry]
+```
+
+**Refusal — timeout**:
+
+```
+assistant: → python3 .../gate.py /path/to/repo --timeout 60
+        stderr: gate: oracle timed out after 60.0s (killed via SIGTERM → SIGKILL)
+        stdout: gate: composite=null threshold=null status=env_error exit=2 reason=timeout timeout=60.0s
+assistant: [surfaces the timeout; offers to re-run with --timeout 300 or --timeout 0 (disable)]
+```
+
+## After invocation
+
+The default scalar-only v1 gate is stateless: caller-owned per-call logs remain
+separate (specs 003 / 005 own per-iteration / per-variant logging at
+`<target>/.servo/runs/` and `<target>/.servo/races/`). Explicit required-policy
+v2 invocations preserve their validated overall gate record at
+`<target>/.servo/gate-runs/<run_id>/gate.json`, binding exact component evidence.
+Pre-invocation missing-carrier refusal is not an attestable successful run.
+
+## External-driver / bring-your-own-implementer contract
+
+`gate.py` can be invoked **standalone by an external driver** — a CI pipeline, another agent, or a human — as the pass/fail authority over a Compiled oracle, fully independent of `/servo:agent-loop`. This is [ADR-0021](../../docs/decisions/adr-0021-oracle-first-agent-loop-optional-consumer.md)'s **oracle-as-a-service** flow: Compile produces the frozen, reviewable oracle; some driver performs the edits (see [`skills/agent-loop/SKILL.md`'s "Oracle-as-a-service / bring-your-own-implementer"](../agent-loop/SKILL.md#oracle-as-a-service--bring-your-own-implementer) for why the native loop isn't always that driver); `quality-gate` judges.
+
+This already works today with **no new code** — it falls directly out of properties this skill already has:
+
+- **Invocation-scoped** (see "After invocation" above) — every call evaluates
+  current inputs without assuming who made the prior edit. Default v1 keeps
+  no gate history; enabled v2 preserves that exact run, never borrowing an old
+  successful result.
+- **`--json`** — a structured, versioned (`schema_version`) one-line result any external caller can parse without depending on Claude Code's tool-call machinery.
+- **A closed `{0, 1, 2}` exit-code contract** (ADR-0002) — `0` = pass,
+  `1` = evaluated failure (below threshold in v1; quality and/or required
+  failure in v2), `2` = environment/evidence refusal. External drivers must
+  understand the opt-in schema before consuming its reasons/artifacts; the
+  numeric exit remains a plain CI/human/agent integration point.
+
+So the recipe for an external driver is: scaffold + freeze with `/servo:scaffold-init`, make your edits with whatever you have, then run `python3 gate.py <target> --json` (or the plain-text form) and branch on the exit code — exactly the invocation shown under "Score a project" / "JSON for a programmatic caller" above, just called by something other than `/servo:agent-loop`.
+
+=== skills/quality-gate/gate.py
+"""
+servo quality-gate — slices 002-01 + 002-02 + 002-03 + 002-04
+
+Runtime wrapper around the scaffolded `<target>/oracle.sh`. Locates the oracle,
+runs it via subprocess (with a bounded timeout — see slice 002-04), parses its
+`composite=X threshold=Y` summary, and emits a normalized line (default) or
+one-line JSON (`--json`). Closed 0/1/2 exit contract per ADR-0002 (unexpected
+oracle exits remap to 2 with a structured reason). Refuses to run against a
+target that lacks `.servo/install.json` (spec 001's manifest — see slice
+002-03).
+
+Usage:
+    python3 gate.py <target>                 # invoke: structured summary
+    python3 gate.py <target> --json          # invoke: one-line JSON payload
+    python3 gate.py <target> --verbose       # invoke: + re-emit oracle output
+    python3 gate.py <target> --timeout 60    # invoke: bound at 60s (0 = disable)
+    python3 gate.py <target> --usd-budget-context  # bounded caller: refuse unpriced
+    python3 gate.py audit <target>           # audit: human summary of install.json
+    python3 gate.py audit <target> --json    # audit: install.json verbatim
+
+Reads SERVO_GATE_TIMEOUT env var as the default timeout when no `--timeout`
+flag is supplied. The flag wins on conflict (clarify Q2 + slice 002-04 DoR).
+
+Future slices add SKILL.md surface (002-05).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+# JSON output schema version per ADR-0002. Bump on any field rename, type
+# change, or semantic shift; pure additive changes MAY keep version=1.
+SCHEMA_VERSION = 1
+
+# Closed exit-code contract per ADR-0002.
+EXIT_PASS = 0
+EXIT_BELOW_THRESHOLD = 1
+EXIT_ENV_ERROR = 2
+ALLOWED_ORACLE_EXIT_CODES = frozenset({0, 1, 2})
+
+STATUS_PASS = "pass"
+STATUS_BELOW_THRESHOLD = "below_threshold"
+STATUS_ENV_ERROR = "env_error"
+
+# Oracle stdout format from templates/oracle.sh.template:
+#   printf 'oracle: composite=%s threshold=%s\n' "$composite" "$THRESHOLD"
+_ORACLE_SUMMARY_RE = re.compile(
+    r"oracle:\s+composite=(\S+)\s+threshold=(\S+)"
+)
+
+# Oracle stderr format on missing-components path:
+#   echo "oracle: missing components: ${missing[*]}" >&2
+# Anchored: a failed check's output is on stderr too, as "<check>: <line>".
+_ORACLE_MISSING_RE = re.compile(
+    r"^oracle:\s+missing components:\s+(.+?)\s*$",
+    re.MULTILINE,
+)
+
+# Oracle.sh `COMPONENTS=( ... )` entries are quoted `"name:weight"` pairs.
+# Used by `audit` to enrich the component list with weights (best-effort).
+_ORACLE_COMPONENT_ENTRY_RE = re.compile(
+    r'"([A-Za-z_][A-Za-z0-9_-]*):([0-9.]+)"'
+)
+
+# Required manifest keys per spec 001-03 schema. Other keys (`servo_version`,
+# `timestamp`, `signals`) are loaded if present but not required by the gate.
+_MANIFEST_REQUIRED_KEYS = ("installed_tier", "components")
+
+# Slice 002-04: default timeout for oracle invocation, in seconds. Five
+# minutes — long enough for real test suites, short enough that a wedged
+# subprocess is caught well before the architecture.md cost ceiling.
+DEFAULT_TIMEOUT_SECONDS = 300
+
+# Grace period between SIGTERM and SIGKILL when killing a timed-out oracle.
+_KILL_GRACE_SECONDS = 5
+
+# Env var that overrides the default timeout when `--timeout` is not supplied.
+# `--timeout 0` (or `SERVO_GATE_TIMEOUT=0`) disables the timeout entirely
+# (clarify Q2: 0 means "no bound").
+_TIMEOUT_ENV_VAR = "SERVO_GATE_TIMEOUT"
+
+
+def _parse_oracle_summary(stdout: str) -> tuple[Optional[float], Optional[float]]:
+    match = _ORACLE_SUMMARY_RE.search(stdout)
+    if not match:
+        return None, None
+    try:
+        composite = float(match.group(1))
+        threshold = float(match.group(2))
+    except ValueError:
+        return None, None
+    return composite, threshold
+
+
+def _parse_missing_components(stderr: str) -> list[str]:
+    match = _ORACLE_MISSING_RE.search(stderr)
+    if not match:
+        return []
+    # Oracle joins missing component names with whitespace; split on any whitespace.
+    return match.group(1).split()
+
+
+def _parse_component_weights(oracle_path: Path) -> dict[str, float]:
+    """Best-effort parse of oracle.sh's COMPONENTS array for name:weight pairs.
+
+    Audit uses this to enrich the human-readable component list with weights;
+    the manifest only carries component names. Falls back to an empty dict
+    silently — audit text mode will then omit weights for unknown components.
+    Coupling deferred to refinement-todo: a future manifest extension could
+    carry weights directly and obsolete this parser.
+    """
+    if not oracle_path.exists():
+        return {}
+    try:
+        text = oracle_path.read_text()
+    except OSError:
+        return {}
+    block_match = re.search(r"COMPONENTS=\((.*?)\)", text, re.DOTALL)
+    if not block_match:
+        return {}
+    weights: dict[str, float] = {}
+    for entry_match in _ORACLE_COMPONENT_ENTRY_RE.finditer(block_match.group(1)):
+        name, weight = entry_match.groups()
+        try:
+            weights[name] = float(weight)
+        except ValueError:
+            continue
+    return weights
+
+
+def _load_manifest(target: Path) -> dict:
+    """Load and validate `<target>/.servo/install.json`.
+
+    Raises:
+      FileNotFoundError — manifest absent
+      ValueError        — invalid JSON or wrong top-level type
+      KeyError(name)    — required key missing (`installed_tier` or `components`)
+    """
+    manifest_path = target / ".servo" / "install.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(manifest_path)
+    try:
+        raw = manifest_path.read_text()
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg} (line {exc.lineno})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("manifest must be a JSON object")
+    for key in _MANIFEST_REQUIRED_KEYS:
+        if key not in data:
+            raise KeyError(key)
+    return data
+
+
+def _resolve_timeout(flag_value: Optional[float]) -> Optional[float]:
+    """Pick the effective timeout in seconds. Returns None for unbounded.
+
+    Precedence: `--timeout` flag → `SERVO_GATE_TIMEOUT` env var → default.
+    `0` (from either source) disables the timeout (clarify Q2: 0 = no bound).
+    A malformed env var falls back to the default.
+    """
+    if flag_value is not None:
+        return None if flag_value == 0 else flag_value
+    env_value = os.environ.get(_TIMEOUT_ENV_VAR)
+    if env_value is not None:
+        try:
+            parsed = float(env_value)
+        except ValueError:
+            sys.stderr.write(
+                f"gate: ignoring malformed {_TIMEOUT_ENV_VAR}={env_value!r}; "
+                f"using default {DEFAULT_TIMEOUT_SECONDS}s\n"
+            )
+            return float(DEFAULT_TIMEOUT_SECONDS)
+        return None if parsed == 0 else parsed
+    return float(DEFAULT_TIMEOUT_SECONDS)
+
+
+def _run_oracle_bounded(
+    oracle: Path, target: Path, timeout_seconds: Optional[float], *, env=None
+) -> tuple[str, str, int, bool]:
+    """Invoke oracle.sh under an optional timeout.
+
+    Returns `(stdout, stderr, returncode, timed_out)`. On timeout:
+      1. SIGTERM the oracle's process group (covers any backgrounded children).
+      2. Wait up to `_KILL_GRACE_SECONDS` for graceful exit.
+      3. SIGKILL the process group if still alive.
+    """
+    proc = subprocess.Popen(
+        [str(oracle)],
+        cwd=str(target),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        # New session → child is its own process-group leader; killpg targets
+        # the whole tree (oracle + any backgrounded subprocesses spawned by
+        # components like `pytest &`).
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        return stdout or "", stderr or "", proc.returncode, False
+    except subprocess.TimeoutExpired:
+        # Phase 1: SIGTERM the whole process group.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=_KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            # Phase 2: SIGKILL the whole process group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            stdout, stderr = proc.communicate()
+        # On timeout, the caller (run_gate) emits EXIT_ENV_ERROR unconditionally;
+        # the actual oracle returncode is not surfaced. Return what the OS
+        # reports so the field is always populated even though it's unused.
+        rc = proc.returncode if proc.returncode is not None else -1
+        return stdout or "", stderr or "", rc, True
+
+
+def _check_manifest(
+    target: Path, *, json_mode: bool, verbose: bool, usd_budget_context: bool = False,
+) -> tuple[int, Optional[dict]]:
+    """Check manifest precondition. Returns (exit_code, manifest_or_none)."""
+    manifest_path = target / ".servo" / "install.json"
+
+    def accounting_invalid(detail: str) -> tuple[int, Optional[dict]]:
+        return (
+            _refuse(
+                f"cannot establish USD accounting from unpriced_components in "
+                f".servo/install.json at {manifest_path}: {detail}; repair installation "
+                f"registration before bounded execution (ADR-0041)",
+                reason="unpriced_components_invalid", json_mode=json_mode, verbose=verbose,
+            ),
+            None,
+        )
+
+    try:
+        manifest = _load_manifest(target)
+    except FileNotFoundError:
+        return (
+            _refuse(
+                f".servo/install.json not found at {manifest_path}; "
+                f"run /servo:scaffold-init first",
+                reason="manifest_missing",
+                json_mode=json_mode,
+                verbose=verbose,
+            ),
+            None,
+        )
+    except ValueError as exc:
+        if usd_budget_context:
+            return accounting_invalid(f"manifest malformed: {exc}")
+        return (
+            _refuse(
+                f"manifest at {manifest_path} is malformed: {exc}",
+                reason="manifest_malformed",
+                json_mode=json_mode,
+                verbose=verbose,
+            ),
+            None,
+        )
+    except KeyError as exc:
+        missing_key = exc.args[0]
+        if usd_budget_context:
+            return accounting_invalid(f"manifest missing required key: {missing_key}")
+        return (
+            _refuse(
+                f"manifest at {manifest_path} missing required key: "
+                f"'{missing_key}'",
+                reason="manifest_invalid_key",
+                json_mode=json_mode,
+                verbose=verbose,
+            ),
+            None,
+        )
+    except OSError as exc:
+        if not usd_budget_context:
+            raise  # Preserve standalone behavior; only opted-in callers enforce accounting.
+        return accounting_invalid(f"manifest unreadable: {exc}")
+
+    # Use the already-loaded manifest, not another parser or skill dependency:
+    # the vendored helper must remain self-contained in Goal/Routine clones.
+    # Standalone attended scoring deliberately does not enforce this marker.
+    if usd_budget_context and "unpriced_components" in manifest:
+        marker = manifest["unpriced_components"]
+        if (
+            not isinstance(marker, list)
+            or any(not isinstance(name, str) or not name.strip() for name in marker)
+            or len(set(marker)) != len(marker)
+        ):
+            return accounting_invalid("marker must be a unique list of nonempty component names")
+        components = manifest["components"]
+        if (
+            not isinstance(components, list)
+            or any(not isinstance(name, str) or not name.strip() for name in components)
+            or not set(marker).issubset(components)
+        ):
+            return accounting_invalid("marker names must belong to the registered components list")
+        if marker:
+            return (
+                _refuse(
+                    f"USD-bounded oracle refused: unpriced_components in "
+                    f".servo/install.json at {manifest_path}: {', '.join(marker)}. "
+                    f"Native oracle USD spend is unknown. Use standalone attended "
+                    f"quality-gate/scoring without --usd-budget-context, or reinstall "
+                    f"these components with a priced provider (ADR-0041).",
+                    reason="unpriced_oracle_components", json_mode=json_mode, verbose=verbose,
+                ),
+                None,
+            )
+    return 0, manifest
+
+
+def _format_float(value: Optional[float]) -> str:
+    if value is None:
+        return "null"
+    # Drop trailing zeros (0.7000 → 0.7) but preserve "0.0" / "1.0".
+    text = f"{value:g}"
+    if "." not in text and "e" not in text:
+        text = f"{value:.1f}"
+    return text
+
+
+def _emit_summary(
+    *,
+    exit_code: int,
+    status: str,
+    composite: Optional[float],
+    threshold: Optional[float],
+    missing: list[str],
+    reason: Optional[str],
+    code: Optional[int],
+    timeout_seconds: Optional[float] = None,
+    raw_stdout: str,
+    raw_stderr: str,
+    json_mode: bool,
+    verbose: bool,
+) -> None:
+    """Emit the gate's structured summary on stdout, plus optional raw passthrough."""
+    if json_mode:
+        payload: dict = {
+            "schema_version": SCHEMA_VERSION,
+            "exit_code": exit_code,
+            "status": status,
+            "composite": composite,
+            "threshold": threshold,
+            "missing": missing,
+        }
+        if reason is not None:
+            payload["reason"] = reason
+        if code is not None:
+            payload["code"] = code
+        if timeout_seconds is not None:
+            # Named to match the `--timeout` flag and SERVO_GATE_TIMEOUT env
+            # var. Conveys "the timeout budget that fired", not actual wall
+            # elapsed (those can diverge by up to the SIGTERM→SIGKILL grace).
+            payload["timeout_seconds"] = timeout_seconds
+        if verbose:
+            payload["raw"] = {"stdout": raw_stdout, "stderr": raw_stderr}
+        sys.stdout.write(json.dumps(payload) + "\n")
+    else:
+        parts = [
+            "gate:",
+            f"composite={_format_float(composite)}",
+            f"threshold={_format_float(threshold)}",
+            f"status={status}",
+            f"exit={exit_code}",
+        ]
+        if missing:
+            parts.append(f"missing={','.join(missing)}")
+        if reason is not None:
+            parts.append(f"reason={reason}")
+        if code is not None:
+            parts.append(f"code={code}")
+        if timeout_seconds is not None:
+            parts.append(f"timeout={_format_float(timeout_seconds)}s")
+        sys.stdout.write(" ".join(parts) + "\n")
+        if verbose:
+            if raw_stdout:
+                sys.stdout.write(raw_stdout)
+                if not raw_stdout.endswith("\n"):
+                    sys.stdout.write("\n")
+            if raw_stderr:
+                sys.stderr.write(raw_stderr)
+                if not raw_stderr.endswith("\n"):
+                    sys.stderr.write("\n")
+
+
+def _refuse(
+    message: str,
+    *,
+    reason: str,
+    json_mode: bool,
+    verbose: bool,
+) -> int:
+    """Print a human-readable stderr message and emit a structured env_error summary."""
+    sys.stderr.write(f"gate: {message}\n")
+    _emit_summary(
+        exit_code=EXIT_ENV_ERROR,
+        status=STATUS_ENV_ERROR,
+        composite=None,
+        threshold=None,
+        missing=[],
+        reason=reason,
+        code=None,
+        raw_stdout="",
+        raw_stderr="",
+        json_mode=json_mode,
+        verbose=verbose,
+    )
+    return EXIT_ENV_ERROR
+
+
+def run_gate(
+    target: Path,
+    *,
+    json_mode: bool = False,
+    verbose: bool = False,
+    timeout_seconds: Optional[float] = None,
+    usd_budget_context: bool = False,
+) -> int:
+    """Invoke `<target>/oracle.sh`, parse its output, emit a structured summary."""
+    if not target.exists():
+        return _refuse(
+            f"target does not exist: {target}",
+            reason="target_missing", json_mode=json_mode, verbose=verbose,
+        )
+    if not target.is_dir():
+        return _refuse(
+            f"target is not a directory: {target}",
+            reason="target_not_directory", json_mode=json_mode, verbose=verbose,
+        )
+
+    # The sibling is also copied by supported gate vendors. No producer-name
+    # dispatch and no result lookup outside this invocation's directory.
+    import importlib.util
+    runtime_path = Path(__file__).resolve().with_name("required_runtime.py")
+    if not runtime_path.is_file():
+        try:
+            required_enabled = (target / ".servo/required-policy.json").exists()
+            for path, marker in (
+                (target / ".servo/install.json", r'"required_policy"\s*:'),
+                (target / "oracle.sh", r"# SERVO_REQUIRED_DRIVER:"),
+            ):
+                if path.is_file() and re.search(
+                        marker, path.read_text(errors="replace")):
+                    required_enabled = True
+        except OSError as exc:
+            return _refuse(
+                f"cannot inspect required installation: {exc}",
+                reason="installation_unreadable", json_mode=json_mode, verbose=verbose,
+            )
+        if required_enabled:
+            message = f"required evidence runtime missing: {runtime_path}"
+            sys.stderr.write(f"gate: {message}\n")
+            item = {"id": "<runtime>", "status": "unknown", "reason": message,
+                    "evidence_index": None}
+            payload = {
+                "schema_version": 2, "kind": "gate_result", "run_id": None,
+                "status": "env_error", "exit_code": 2,
+                "reason": "required_evidence_unavailable", "composite": None,
+                "threshold": None, "threshold_override": None, "policy_hash": None,
+                "components": [], "missing": [],
+                "required": {"status": "unknown", "ids": ["<runtime>"],
+                             "passed": [], "failed": [], "unknown": ["<runtime>"],
+                             "counts": {"pass": 0, "fail": 0, "unknown": 1},
+                             "items": [item]},
+            }
+            if json_mode:
+                print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+            else:
+                print("gate: status=env_error exit=2 reason=required_evidence_unavailable")
+            return EXIT_ENV_ERROR
+    if runtime_path.is_file():
+        spec = importlib.util.spec_from_file_location("required_runtime", runtime_path)
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+        try:
+            required_enabled = runtime.enabled(target)
+        except OSError:
+            required_enabled = False
+        if required_enabled:
+            # Reuse, rather than bypass, the existing accounting/manifest
+            # guard. Translate its refusal into the enabled v2 carrier.
+            import io
+            from contextlib import redirect_stdout
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc, _ = _check_manifest(
+                    target, json_mode=True, verbose=False,
+                    usd_budget_context=usd_budget_context)
+            preflight = json.loads(output.getvalue())["reason"] if rc else None
+            return runtime.run_gate(target, _run_oracle_bounded, timeout_seconds,
+                                    json_mode, verbose, preflight_error=preflight)
+
+    # Manifest precondition (002-03): refuse if not a servo-scaffolded install.
+    rc, _manifest = _check_manifest(
+        target, json_mode=json_mode, verbose=verbose, usd_budget_context=usd_budget_context,
+    )
+    if rc != 0:
+        return rc
+
+    oracle = target / "oracle.sh"
+    if not oracle.exists():
+        return _refuse(
+            f"oracle.sh not found at {oracle}; run /servo:scaffold-init first",
+            reason="oracle_missing", json_mode=json_mode, verbose=verbose,
+        )
+    if not os.access(oracle, os.X_OK):
+        return _refuse(
+            f"oracle.sh at {oracle} is not executable; "
+            f"run `chmod +x {oracle}` to recover",
+            reason="oracle_not_executable", json_mode=json_mode, verbose=verbose,
+        )
+
+    try:
+        raw_stdout, raw_stderr, oracle_rc, timed_out = _run_oracle_bounded(
+            oracle, target, timeout_seconds
+        )
+    except OSError as exc:
+        return _refuse(
+            f"failed to invoke oracle.sh: {exc}",
+            reason="invocation_failed", json_mode=json_mode, verbose=verbose,
+        )
+
+    composite, threshold = _parse_oracle_summary(raw_stdout)
+    missing = _parse_missing_components(raw_stderr)
+
+    # Slice 002-04: timeout → rc=2 with `reason=timeout timeout=<seconds>s`.
+    if timed_out:
+        sys.stderr.write(
+            f"gate: oracle timed out after {timeout_seconds}s (killed via "
+            f"SIGTERM → SIGKILL)\n"
+        )
+        _emit_summary(
+            exit_code=EXIT_ENV_ERROR,
+            status=STATUS_ENV_ERROR,
+            composite=composite,
+            threshold=threshold,
+            missing=missing,
+            reason="timeout",
+            code=None,
+            timeout_seconds=timeout_seconds,
+            raw_stdout=raw_stdout,
+            raw_stderr=raw_stderr,
+            json_mode=json_mode,
+            verbose=verbose,
+        )
+        return EXIT_ENV_ERROR
+
+    # ADR-0002 closed contract: remap any non-{0,1,2} exit to 2.
+    if oracle_rc not in ALLOWED_ORACLE_EXIT_CODES:
+        sys.stderr.write(
+            f"gate: oracle exited with unexpected code {oracle_rc} "
+            f"(expected 0/1/2)\n"
+        )
+        _emit_summary(
+            exit_code=EXIT_ENV_ERROR,
+            status=STATUS_ENV_ERROR,
+            composite=composite,
+            threshold=threshold,
+            missing=missing,
+            reason="unexpected_exit",
+            code=oracle_rc,
+            raw_stdout=raw_stdout,
+            raw_stderr=raw_stderr,
+            json_mode=json_mode,
+            verbose=verbose,
+        )
+        return EXIT_ENV_ERROR
+
+    # AC #4: oracle exit 0 but no parseable summary → unparseable_oracle_output env error.
+    if oracle_rc == EXIT_PASS and (composite is None or threshold is None):
+        sys.stderr.write(
+            "gate: oracle exited 0 but produced no parseable "
+            "'composite=X threshold=Y' line\n"
+        )
+        # AC #4: surface the raw output on stderr so a human can diagnose
+        # even without --verbose (this is the only refusal mode where the
+        # raw output is the actual evidence of failure).
+        if raw_stdout:
+            sys.stderr.write("--- oracle stdout ---\n")
+            sys.stderr.write(raw_stdout)
+            if not raw_stdout.endswith("\n"):
+                sys.stderr.write("\n")
+        if raw_stderr:
+            sys.stderr.write("--- oracle stderr ---\n")
+            sys.stderr.write(raw_stderr)
+            if not raw_stderr.endswith("\n"):
+                sys.stderr.write("\n")
+        _emit_summary(
+            exit_code=EXIT_ENV_ERROR,
+            status=STATUS_ENV_ERROR,
+            composite=None,
+            threshold=None,
+            missing=missing,
+            reason="unparseable_oracle_output",
+            code=None,
+            raw_stdout=raw_stdout,
+            raw_stderr=raw_stderr,
+            json_mode=json_mode,
+            verbose=verbose,
+        )
+        return EXIT_ENV_ERROR
+
+    # Happy paths: oracle_rc is in {0, 1, 2}.
+    status = {
+        EXIT_PASS: STATUS_PASS,
+        EXIT_BELOW_THRESHOLD: STATUS_BELOW_THRESHOLD,
+        EXIT_ENV_ERROR: STATUS_ENV_ERROR,
+    }[oracle_rc]
+    _emit_summary(
+        exit_code=oracle_rc,
+        status=status,
+        composite=composite,
+        threshold=threshold,
+        missing=missing,
+        reason=None,
+        code=None,
+        raw_stdout=raw_stdout,
+        raw_stderr=raw_stderr,
+        json_mode=json_mode,
+        verbose=verbose,
+    )
+    return oracle_rc
+
+
+def run_audit(target: Path, *, json_mode: bool = False) -> int:
+    """Print the servo install manifest without invoking the oracle."""
+    if not target.exists():
+        return _refuse(
+            f"target does not exist: {target}",
+            reason="target_missing", json_mode=json_mode, verbose=False,
+        )
+    if not target.is_dir():
+        return _refuse(
+            f"target is not a directory: {target}",
+            reason="target_not_directory", json_mode=json_mode, verbose=False,
+        )
+
+    rc, manifest = _check_manifest(target, json_mode=json_mode, verbose=False)
+    if rc != 0:
+        return rc
+    assert manifest is not None  # _check_manifest returns 0 → non-None.
+
+    if json_mode:
+        # AC #4: emit manifest verbatim as JSON. One-line for shape-consistency
+        # with the invocation `--json` payload (002-02 AC #2) and with the
+        # refusal-mode JSON emitted by `_emit_summary`.
+        sys.stdout.write(json.dumps(manifest) + "\n")
+    else:
+        # AC #3: human-readable summary.
+        weights = _parse_component_weights(target / "oracle.sh")
+        sys.stdout.write(f"servo install at {target}\n")
+        sys.stdout.write(f"  tier:        {manifest.get('installed_tier', '?')}\n")
+        sys.stdout.write(f"  installed:   {manifest.get('timestamp', '?')}\n")
+        signals = manifest.get("signals", {})
+        if isinstance(signals, dict) and signals:
+            # Lowercase booleans to match JSON convention (true/false, not
+            # Python's True/False). Other types stringified as-is.
+            sigparts = " ".join(
+                f"{k}={'true' if v is True else 'false' if v is False else v}"
+                for k, v in signals.items()
+            )
+            sys.stdout.write(f"  signals:     {sigparts}\n")
+        else:
+            sys.stdout.write("  signals:     (none)\n")
+        components = manifest.get("components", [])
+        if components:
+            sys.stdout.write(f"  components:  ({len(components)})\n")
+            for name in components:
+                weight = weights.get(name)
+                if weight is not None:
+                    sys.stdout.write(f"    - {name} (weight {weight:g})\n")
+                else:
+                    sys.stdout.write(f"    - {name}\n")
+        else:
+            sys.stdout.write("  components:  (none)\n")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+
+    # Hand-rolled subcommand dispatch (mirrors scaffold.py's `detect` shape).
+    # Keeps the bare `gate.py <target>` form working alongside `gate.py audit <target>`.
+    if argv and argv[0] == "audit":
+        audit_parser = argparse.ArgumentParser(
+            prog="gate.py audit",
+            description="Print the servo install manifest without invoking the oracle.",
+        )
+        audit_parser.add_argument(
+            "target",
+            type=Path,
+            help="Path to the servo-scaffolded target project.",
+        )
+        audit_parser.add_argument(
+            "--json",
+            action="store_true",
+            dest="json_mode",
+            help="Emit the manifest verbatim as JSON instead of the human summary.",
+        )
+        args = audit_parser.parse_args(argv[1:])
+        return run_audit(args.target.resolve(), json_mode=args.json_mode)
+
+    parser = argparse.ArgumentParser(
+        prog="gate.py",
+        description=(
+            "Run the scaffolded oracle.sh against a target and emit a "
+            "closed-contract exit code (0 = pass, 1 = below threshold, "
+            "2 = env error) with a structured stdout summary."
+        ),
+    )
+    parser.add_argument(
+        "target",
+        type=Path,
+        help="Path to the target project (contains oracle.sh and .servo/install.json).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_mode",
+        help="Emit one-line JSON instead of the default text summary.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Re-emit the oracle's raw stdout/stderr beneath the summary.",
+    )
+    parser.add_argument(
+        "--usd-budget-context",
+        action="store_true",
+        help=(
+            "For USD-bounded orchestration only: refuse registered unpriced "
+            "oracle components before invocation. Standalone attended scoring "
+            "does not require this flag (ADR-0041)."
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Bound the oracle's runtime in seconds. 0 disables the timeout. "
+            f"Defaults to ${_TIMEOUT_ENV_VAR} env var, or "
+            f"{DEFAULT_TIMEOUT_SECONDS}s if neither is set."
+        ),
+    )
+    args = parser.parse_args(argv)
+    timeout_seconds = _resolve_timeout(args.timeout)
+    return run_gate(
+        args.target.resolve(),
+        json_mode=args.json_mode,
+        verbose=args.verbose,
+        timeout_seconds=timeout_seconds,
+        usd_budget_context=args.usd_budget_context,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+=== skills/scaffold-init/test_failure_output.py
+"""A failed generated check shows the tail of its tool's output on stderr.
+
+Every tool is a stub on PATH, so no real toolchain is needed.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCAFFOLD = REPO_ROOT / "skills" / "scaffold-init" / "scaffold.py"
+GATE = REPO_ROOT / "skills" / "quality-gate" / "gate.py"
+
+PYTEST = {"pyproject.toml": "[tool.pytest.ini_options]\n"}
+RUFF = {"ruff.toml": ""}
+# check -> (stubbed command, files that make scaffold-init detect it)
+CHECKS = {
+    "pytest": ("pytest", PYTEST),
+    "vitest": ("vitest", {"package.json": '{"devDependencies": {"vitest": "*"}}'}),
+    "jest": ("jest", {"package.json": '{"devDependencies": {"jest": "*"}}'}),
+    "node_test": ("npm", {"package.json": '{"scripts": {"test": "node --test"}}'}),
+    "cargo": ("cargo", {"Cargo.toml": "[package]\n"}),
+    "go": ("go", {"go.mod": "module x\n"}),
+    "eslint": ("eslint", {".eslintrc.json": "{}\n"}),
+    "ruff": ("ruff", RUFF),
+}
+# 40 lines, odd ones on stdout and even ones on stderr.
+NOISY = ('for i in $(seq 1 40); do\n'
+         '  if [ $((i % 2)) = 1 ]; then echo "line $i"; else echo "line $i" >&2; fi\n'
+         'done\n')
+
+
+class FailureOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="servo-failure-output-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.bin = self.root / "bin"
+        self.scratch = self.root / "scratch"
+        self.bin.mkdir()
+        self.scratch.mkdir()
+        self.env = dict(os.environ, CLAUDE_PLUGIN_ROOT=str(REPO_ROOT),
+                        XDG_STATE_HOME=str(self.root / "state"),
+                        TMPDIR=str(self.scratch),
+                        PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        self.env.pop("THRESHOLD", None)
+
+    def project(self, *file_sets):
+        target = Path(tempfile.mkdtemp(dir=self.root))
+        for files in file_sets:
+            for name, text in files.items():
+                (target / name).write_text(text)
+        subprocess.run([sys.executable, str(SCAFFOLD), str(target)],
+                       check=True, capture_output=True, env=self.env)
+        return target
+
+    def stub(self, command, body):
+        path = self.bin / command
+        path.write_text("#!/usr/bin/env bash\n" + body)
+        path.chmod(0o755)
+
+    def run_in(self, target, *command):
+        return subprocess.run(command, cwd=target, env=self.env,
+                              capture_output=True, text=True)
+
+    def gate(self, target, *flags):
+        return self.run_in(target, sys.executable, str(GATE), str(target), *flags)
+
+    def test_failed_check_prints_last_30_lines_with_its_name(self):
+        for name, (command, files) in CHECKS.items():
+            with self.subTest(check=name):
+                target = self.project(files)
+                self.stub(command, NOISY + "exit 7\n")
+                result = self.run_in(target, "./oracle.sh")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "oracle: composite=0.0000 threshold=0.5\n")
+                self.assertEqual(result.stderr.splitlines(),
+                                 [f"{name}: line {i}" for i in range(11, 41)])
+                verbose = self.gate(target, "--verbose")
+                self.assertEqual(verbose.returncode, 1)
+                self.assertIn(f"{name}: line 40\n", verbose.stderr)
+                self.assertEqual(self.gate(target).stderr, "")
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_passing_check_stays_quiet(self):
+        for name, (command, files) in CHECKS.items():
+            with self.subTest(check=name):
+                target = self.project(files)
+                self.stub(command, NOISY)
+                result = self.run_in(target, "./oracle.sh")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "oracle: composite=1.0000 threshold=0.5\n")
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_only_the_failed_check_reports_and_weights_hold(self):
+        target = self.project(PYTEST, RUFF)
+        self.stub("pytest", NOISY)
+        self.stub("ruff", "printf 'E501 too long'\nexit 1\n")  # no final newline
+        result = self.run_in(target, "./oracle.sh")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "oracle: composite=0.6667 threshold=0.5\n")
+        self.assertEqual(result.stderr, "ruff: E501 too long\n")
+
+    def test_tool_output_is_not_taken_for_the_oracles_own_message(self):
+        for lead in ("", r"\r"):
+            with self.subTest(lead=lead):
+                target = self.project(PYTEST)
+                self.stub("pytest", f"printf 'x{lead}\\n{lead}oracle: missing components: "
+                                    "ruff\\n'\nexit 1\n")
+                payload = json.loads(self.gate(target, "--json").stdout)
+                self.assertEqual(payload["missing"], [])
+                self.assertEqual(payload["status"], "below_threshold")
+
+    def test_undecodable_output_does_not_break_the_gate(self):
+        for name, (command, files) in CHECKS.items():
+            with self.subTest(check=name):
+                target = self.project(files)
+                self.stub(command, "printf 'caf\\351 \\342\\234\\225 end\\n'\nexit 1\n")
+                result = self.gate(target, "--json", "--verbose")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["raw"]["stderr"],
+                                 f"{name}: caf \u2715 end\n")
+
+    def test_score_survives_errexit_and_no_temp_dir(self):
+        # The required-policy runtime calls score_<name> bare under `set -e`.
+        self.env["TMPDIR"] = str(self.root / "absent")
+        for name, (command, files) in CHECKS.items():
+            with self.subTest(check=name):
+                target = self.project(files)
+                self.stub(command, NOISY + "exit 7\n")
+                text = (target / "oracle.sh").read_text()
+                prefix = text[:text.index('\nweighted_sum="0"')]
+                result = self.run_in(target, "bash", "-c", f"{prefix}\nscore_{name}")
+                self.assertEqual((result.returncode, result.stdout), (0, "0.0\n"),
+                                 result.stderr)
+
+    def test_process_left_running_by_the_tool_does_not_block(self):
+        target = self.project(PYTEST)
+        self.stub("pytest", "sleep 20 &\necho boom\nexit 1\n")
+        start = time.monotonic()
+        result = self.run_in(target, "./oracle.sh")
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(result.stderr, "pytest: boom\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+=== templates/components/cargo.sh.fragment
+# SEED:start cargo
+score_cargo() {
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "missing: cargo" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if cargo test --quiet >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "cargo: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end cargo
+
+=== templates/components/eslint.sh.fragment
+# SEED:start eslint
+score_eslint() {
+  if command -v eslint >/dev/null 2>&1; then
+    runner=("eslint" ".")
+  elif command -v npx >/dev/null 2>&1; then
+    runner=("npx" "--no-install" "eslint" ".")
+  else
+    echo "missing: eslint (install eslint or npx)" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if "${runner[@]}" >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "eslint: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end eslint
+
+=== templates/components/go.sh.fragment
+# SEED:start go
+score_go() {
+  if ! command -v go >/dev/null 2>&1; then
+    echo "missing: go" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if go test ./... >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "go: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end go
+
+=== templates/components/jest.sh.fragment
+# SEED:start jest
+score_jest() {
+  if command -v jest >/dev/null 2>&1; then
+    runner=("jest" "--silent")
+  elif command -v npx >/dev/null 2>&1; then
+    runner=("npx" "--no-install" "jest" "--silent")
+  else
+    echo "missing: jest (install jest or npx)" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if "${runner[@]}" >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "jest: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end jest
+
+=== templates/components/node_test.sh.fragment
+# SEED:start node_test
+score_node_test() {
+  # Node's built-in test runner is declared in a package.json script, so the
+  # faithful invocation is `npm test` (it runs whatever the project wired up).
+  # Fall back to a bare `node --test` when npm is unavailable.
+  if command -v npm >/dev/null 2>&1; then
+    runner=("npm" "test" "--silent")
+  elif command -v node >/dev/null 2>&1; then
+    runner=("node" "--test")
+  else
+    echo "missing: node/npm (install Node.js)" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if "${runner[@]}" >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "node_test: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end node_test
+
+=== templates/components/pytest.sh.fragment
+# SEED:start pytest
+score_pytest() {
+  if ! command -v pytest >/dev/null 2>&1; then
+    echo "missing: pytest" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if pytest -q >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "pytest: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end pytest
+
+=== templates/components/ruff.sh.fragment
+# SEED:start ruff
+score_ruff() {
+  if ! command -v ruff >/dev/null 2>&1; then
+    echo "missing: ruff" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if ruff check . >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "ruff: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end ruff
+
+=== templates/components/vitest.sh.fragment
+# SEED:start vitest
+score_vitest() {
+  if command -v vitest >/dev/null 2>&1; then
+    runner=("vitest" "run")
+  elif command -v npx >/dev/null 2>&1; then
+    runner=("npx" "--no-install" "vitest" "run")
+  else
+    echo "missing: vitest (install vitest or npx)" >&2
+    return 2
+  fi
+  # A file, not a pipe: a process the tool leaves running must not block us.
+  local log
+  log="$(mktemp 2>/dev/null)" || log=/dev/null
+  if "${runner[@]}" >"$log" 2>&1; then
+    echo "1.0"
+  else
+    # Shown by `gate.py --verbose`, which reads stderr as strict UTF-8. The
+    # prefix also keeps tool output apart from the oracle's own messages.
+    tail -n 30 "$log" | LC_ALL=C tr -d '\000\r' | {
+      if command -v iconv >/dev/null 2>&1; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+      else
+        LC_ALL=C tr -d '\200-\377'
+      fi
+    } | awk '{ print "vitest: " $0 }' >&2 || true
+    echo "0.0"
+  fi
+  [ "$log" = /dev/null ] || rm -f "$log"
+}
+# SEED:end vitest
+
