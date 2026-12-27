@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 needs: [007-02, 007-03, 007-04]
 ---
 

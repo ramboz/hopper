@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR-0007: a project may have a test environment beside its worker
 
-Proposed on 2026-12-27. Only the owner accepts it, as it makes a new opening in the walls. The owner asked for the wider form on the same day: not only a browser, but also what an Android app needs, for example.
+Accepted by the owner on 2026-12-27. The owner had asked for the wider form: not only a browser, but also what an Android app needs, for example.
 
 ## Context
 
