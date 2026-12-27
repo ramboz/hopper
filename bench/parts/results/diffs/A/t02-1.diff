@@ -1,0 +1,356 @@
+diff --git a/README.md b/README.md
+index ee5cde6..a36c885 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,7 @@ that time. The tests run with `pytest`.
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --back S005 --name N --contact C [party and vehicle]` | books a return: both ways or neither |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -49,6 +50,12 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
++**Return tickets.** `book --back` makes two bookings, one each way, with 10 percent off each, taken after the weekend surcharge. The sailing back is on the reverse route
++(ULS-BRN for BRN-ULS) and advertised later than the sailing there. Both are booked or neither; a return can't go on a waiting list. While it is a return, a way can be moved
++only to a sailing on the same route, and the way there stays before the way back. When the customer cancels one way, the other costs the full fare at the rates it was booked
++at, also if it has been sailed or missed. We keep the difference out of the refund, never more than the refund, and count it as paid on the other booking. If we cancel a
++sailing, the other way keeps its discount.
++
+ **Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+@@ -65,9 +72,11 @@ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves
+ place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+ frees them.
+ 
+-**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
++**Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes, except
++that cancelling the other way of a return raises the fare of the booking on it.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++What is kept for the other way of a return is a pair of `return` entries, out of one booking and into the other. No money moves, so the cash report leaves them out.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..8509df6 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -72,7 +72,17 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+     return booking
+ 
+ 
++def other_way(data, booking):
++    """The other booking of a return ticket, or None."""
++    return store.find(data["bookings"], booking["pair"], "booking") if booking.get("pair") else None
++
++
+ def refund_now(data, booking, now):
+-    """What the customer would get back by cancelling now."""
++    """What cancelling now would do: the money paid back, and what is kept of it for the full fare of the other way."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    refund = percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    other, kept = other_way(data, booking), 0
++    if other and other["status"] != "cancelled":
++        difference = fares.total({**other["rates"], "return": 0}, other["party"]) - fares.total(other["rates"], other["party"])
++        kept = min(difference, refund)  # we never ask for more than the refund
++    return refund - kept, kept
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..f0af295 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -76,6 +76,11 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
++    if args.back:
++        if args.wait:
++            raise base.BadInput("a return can't go on a waiting list")
++        pair = desk.book_return(data, now, args.sailing, args.back, args.name, args.contact, get_party(args), get_vehicle(args))
++        return [f"{pair[0]['id']} and {pair[1]['id']} booked, {to_pay(sum(map(bookings.paid, pair)))}"]
+     what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+@@ -88,8 +93,12 @@ def cmd_change(data, now, args):
+ 
+ 
+ def cmd_cancel(data, now, args):
+-    refund, promoted = desk.cancel(data, now, args.booking)
+-    return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
++    refund, kept, promoted = desk.cancel(data, now, args.booking)
++    line = f"{args.booking} cancelled, {show_money(refund)} paid back"
++    if kept:
++        other = store.find(data["bookings"], args.booking, "booking")["pair"]
++        line += f", {show_money(kept)} kept for the full fare of {other}"
++    return [line, *promoted_lines(promoted)]
+ 
+ 
+ def cmd_show(data, now, args):
+@@ -99,8 +108,11 @@ def cmd_show(data, now, args):
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+               ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+               ("Paid", show_money(bookings.paid(b)))]
++    if b.get("pair"):
++        fields.append(("Pair", b["pair"] + (" (return ticket)" if b["rates"].get("return") else "")))
+     if b["status"] == "booked":
+-        fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
++        refund, kept = bookings.refund_now(data, b, now)
++        fields.append(("Refund", show_money(refund) + (f" ({show_money(kept)} kept for the full fare of {b['pair']})" if kept else "")))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+ 
+ 
+@@ -209,6 +221,7 @@ def build_parser():
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
++    c.add_argument("--back", metavar="SAILING", help="the sailing back, for a return ticket")
+     add_party(c)
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..ca5b694 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,6 +26,33 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
++def check_return(out, back):
++    """Do these two sailings make a way there and a way back?"""
++    if back["route"] != "-".join(reversed(out["route"].split("-"))):
++        raise SkerryError(f"{back['id']} is not the way back of {out['id']}")
++    if back["advertised"] <= out["advertised"]:
++        raise SkerryError(f"{back['id']} does not leave after {out['id']}")
++
++
++def book_return(data, now, sid, back_sid, name, contact, party, vehicle):
++    """Books both ways, or neither. Returns the two bookings."""
++    if not name.strip():
++        raise BadInput("a booking needs a name")
++    bookings.check_party(party)
++    ways = [store.find(data["sailings"], wanted, "sailing") for wanted in (sid, back_sid)]
++    check_return(*ways)
++    rates = []
++    for sailing in ways:
++        check_space(data, sailing, party, vehicle, now)
++        rates.append({**fares.rates_for(data, sailing, vehicle), "return": fares.RETURN_PCT})
++    pair = [bookings.make(data, now, sailing["id"], name, contact, party, vehicle, way) for sailing, way in zip(ways, rates)]
++    for booking, other in zip(pair, reversed(pair)):
++        booking["pair"] = other["id"]
++        store.note(data, now, "book", booking["id"], sailing=booking["sailing"], people=bookings.people(party),
++                   cents=bookings.paid(booking), pair=other["id"])
++    return pair
++
++
+ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+@@ -55,6 +82,14 @@ def change(data, now, bid, sid):
+     check_bookable(old, now)
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
++    if booking["rates"].get("return"):  # it stays a return ticket, so it has to stay one way of it
++        if new["route"] != old["route"]:
++            raise SkerryError(f"{bid} is part of a return and stays on {old['route']}")
++        other = bookings.other_way(data, booking)
++        if other and other["status"] != "cancelled":
++            back = store.find(data["sailings"], other["sailing"], "sailing")
++            check_return(*((new, back) if old["advertised"] < back["advertised"] else (back, new)))
++        rates["return"] = booking["rates"]["return"]
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+     bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
+@@ -65,9 +100,14 @@ def change(data, now, bid, sid):
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+-    refund = bookings.refund_now(data, booking, now)
++    refund, kept = bookings.refund_now(data, booking, now)
++    other = bookings.other_way(data, booking)
+     _cancelled(data, now, booking, refund)
+-    return refund, waitlist.promote(data, booking["sailing"], now)
++    if other and other["status"] != "cancelled" and other["rates"].pop("return", None):  # no longer a return
++        bookings.pay(booking, now, "return", -kept)
++        bookings.pay(other, now, "return", kept)
++        store.note(data, now, "full-fare", other["id"], **{"from": bid}, cents=kept)
++    return refund, kept, waitlist.promote(data, booking["sailing"], now)
+ 
+ 
+ def _cancelled(data, now, booking, refund):
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..e7e1b3f 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -6,18 +6,21 @@ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "pair")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+ 
+ def rates_text(rates):
+-    return " ".join(f"{key}={rates[key]}" for key in fares.RATE_KEYS)
++    return " ".join(f"{key}={rates[key]}" for key in (*fares.RATE_KEYS, "return") if key in rates)
+ 
+ 
+ def parse_rates(text):
+     given = dict(part.split("=") for part in text.split())
+-    return {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    rates = {key: int(given.get(key, 0)) for key in fares.RATE_KEYS}
++    if "return" in given:
++        rates["return"] = int(given["return"])
++    return rates
+ 
+ 
+ def payments_text(payments):
+@@ -43,7 +46,7 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"], b.get("pair", "")])
+     return len(rows)
+ 
+ 
+@@ -68,6 +71,8 @@ def _booking(data, now, row):
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+     to_dt(booking["booked_at"])
++    if row.get("pair"):
++        booking["pair"] = row["pair"]
+     if row.get("rates"):
+         booking["rates"] = parse_rates(row["rates"])
+         if row.get("payments"):
+@@ -102,4 +107,8 @@ def read_file(data, now, path):
+             raise SkerryError(f"line {line}: {error}") from None
+         data["bookings"].append(booking)
+         store.note(data, now, "import", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]))
++    pairs = {b["id"]: b.get("pair") for b in data["bookings"]}
++    for bid, other in pairs.items():
++        if other and (other == bid or pairs.get(other) != bid):
++            raise SkerryError(f"{bid} and {other} are not the two ways of one return")
+     return len(rows)
+diff --git a/skerry/fares.py b/skerry/fares.py
+index 284da19..346cd31 100644
+--- a/skerry/fares.py
++++ b/skerry/fares.py
+@@ -8,6 +8,7 @@ from skerry.base import BadInput, NotFound, SkerryError, line_day, percent
+ KINDS = ("adult", "child", "infant", "bike", "car", "van")
+ RATE_KEYS = ("adult", "child", "infant", "vehicle", "weekend")
+ WEEKEND_PCT = 10
++RETURN_PCT = 10  # off each way of a return ticket
+ 
+ 
+ def set_fare(data, now, route, kind, cents):
+@@ -38,7 +39,8 @@ def rates_for(data, sailing, vehicle):
+ def total(rates, party):
+     """What a party pays at these rates."""
+     whole = sum(party[kind] * rates[kind] for kind in ("adult", "child", "infant")) + rates["vehicle"]
+-    return whole + percent(whole, rates["weekend"])
++    whole += percent(whole, rates["weekend"])
++    return whole - percent(whole, rates.get("return", 0))  # only return tickets have "return"
+ 
+ 
+ def refund_pct(minutes):
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..bbce6dd 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -29,6 +29,7 @@ def load(data, first, last):
+ 
+ def cash(data, day):
+     """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    moved = [p["cents"] for b in data["bookings"] for p in b["payments"]
++             if p["at"][:10] == day and p["kind"] != "return"]  # "return" moves money between the two ways, not in or out
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git b/tests/test_return.py b/tests/test_return.py
+new file mode 100644
+index 0000000..7ad12d9
+--- /dev/null
++++ b/tests/test_return.py
+@@ -0,0 +1,75 @@
++from tests.helpers import Case
++
++
++class Return(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++        self.ok("sailing", "add", "ULS-BRN", "2031-05-08 10:00", "--seats", 2, "--deck", 30)  # S005, a Thursday
++        self.ok("fare", "set", "ULS-BRN", "adult", "12.50")
++        self.ok("fare", "set", "ULS-BRN", "child", "6.25")
++
++    def book_both(self, adults=1):
++        return self.ok("book", "S001", "--back", "S005", "--name", "Ada", "--contact", "x", "--adults", adults)
++
++    def paid(self):
++        return [sum(p["cents"] for p in b["payments"]) for b in self.files()["bookings"]]
++
++    def cash(self, day):
++        return [line.split()[-1] for line in self.ok("report", "cash", day).splitlines()[1:]]
++
++    def test_ten_percent_off_each_way(self):
++        self.assertEqual(self.book_both(), "B0001 and B0002 booked, 22.50 to pay\n")
++        self.assertEqual(self.paid(), [1125, 1125])
++
++    def test_both_or_neither(self):
++        self.refused("book", "S001", "--back", "S005", "--name", "Ada", "--contact", "x", "--adults", 3)
++        self.assertEqual(self.files()["bookings"], [])
++
++    def test_only_the_way_back(self):
++        for back in ("S001", "S002", "S004"):
++            self.refused("book", "S001", "--back", back, "--name", "Ada", "--contact", "x")
++        self.refused("book", "S001", "--back", "S005", "--name", "Ada", "--contact", "x", "--wait", code=2)
++
++    def test_cancel_one_way_keeps_difference(self):
++        self.book_both()
++        self.assertIn("Refund    10.00 (1.25 kept", self.ok("show", "B0001"))
++        self.assertIn("10.00 paid back, 1.25 kept for the full fare of B0002", self.ok("cancel", "B0001"))
++        self.assertEqual(self.paid(), [0, 1250])
++        self.assertEqual(self.cash("2031-04-01"), ["22.50", "-10.00", "12.50"])
++        self.assertIn("12.50 paid back", self.ok("cancel", "B0002"))
++        self.assertEqual(self.paid(), [0, 0])
++
++    def test_kept_is_no_more_than_refund(self):
++        self.book_both()
++        self.assertIn("0.00 paid back", self.ok("cancel", "B0001", now="2031-05-01 09:00"))
++        self.assertEqual(self.paid(), [1125, 1125])
++        self.assertEqual(self.files()["bookings"][1]["rates"].get("return"), None)
++
++    def test_cancel_way_back_after_sailing_there(self):
++        self.book_both()
++        self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
++        self.assertIn("1.25 kept", self.ok("cancel", "B0002", now="2031-05-02 10:00"))
++        self.assertEqual(self.paid(), [1250, 0])
++
++    def test_our_cancellation_keeps_discount(self):
++        self.book_both()
++        self.ok("sailing", "cancel", "S001")
++        self.assertIn("11.25 paid back\n", self.ok("cancel", "B0002"))
++
++    def test_move_stays_a_return(self):
++        self.book_both()
++        self.refused("change", "B0001", "S004")
++        self.assertIn("nothing to pay", self.ok("change", "B0001", "S002"))
++        self.ok("sailing", "add", "BRN-ULS", "2031-05-09 10:00", "--seats", 10)
++        self.refused("change", "B0001", "S006")
++
++    def test_export_import(self):
++        self.book_both()
++        path = self.folder / "b.csv"
++        self.ok("export", path)
++        other = self.folder / "other"
++        other.mkdir()
++        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
++        self.ok("import", path, data=other)
++        self.assertEqual(self.files(other)["bookings"], self.files()["bookings"])

@@ -1,0 +1,162 @@
+diff --git a/README.md b/README.md
+index ee5cde6..dbc39ac 100644
+--- a/README.md
++++ b/README.md
+@@ -37,6 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
++| `report routes --from DAY --to DAY` | money taken and paid back for each route |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+@@ -69,8 +70,11 @@ frees them.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+-**Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+-day the boat leaves. `show` prints everything we keep about a booking.
++**Money by route.** An amount belongs to the route the booking was for when the money moved; what is paid or given back on a move belongs to the new one. Earlier moves are read from
++`journal.log`. Money whose route isn't recorded there, such as that of a booking moved before it was imported, is listed as `unknown`.
++
++**Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included. `report load` goes by the
++day the boat leaves, `report routes` by the day the money moved. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..40b0ef9 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -140,6 +140,10 @@ def cmd_report_cash(data, now, args):
+     return reports.cash(data, base.parse_day(args.day))
+ 
+ 
++def cmd_report_routes(data, now, args):
++    return reports.routes(data, store.read_journal(args.data), base.parse_day(args.first), base.parse_day(args.last))
++
++
+ def cmd_export(data, now, args):
+     return [f"{exchange.write_file(data, args.file)} bookings written"]
+ 
+@@ -229,6 +233,9 @@ def build_parser():
+     c = add(report, "load", cmd_report_load)
+     c.add_argument("--from", dest="first", metavar="DAY", required=True)
+     c.add_argument("--to", dest="last", metavar="DAY", required=True)
++    c = add(report, "routes", cmd_report_routes)
++    c.add_argument("--from", dest="first", metavar="DAY", required=True)
++    c.add_argument("--to", dest="last", metavar="DAY", required=True)
+     add(report, "cash", cmd_report_cash).add_argument("day")
+     add(commands, "export", cmd_export).add_argument("file")
+     add(commands, "import", cmd_import, changes=True).add_argument("file")
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..da10880 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -32,3 +32,46 @@ def cash(data, day):
+     moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
++
++
++def _moves(journal):
++    """The moves of each booking, in the order they were made."""
++    moves = {}
++    for line in journal:
++        stamp, action, subject, *figures = line.split()
++        if action == "change":
++            moves.setdefault(subject, []).append({"at": stamp, **dict(f.split("=", 1) for f in figures)})
++    return moves
++
++
++def _payment_sailings(booking, moves):
++    """Each payment with the sailing the booking was for when the money moved, or None if that isn't recorded."""
++    unmatched = list(moves)
++    found, lost = [], False
++    for p in booking["payments"]:
++        sid = booking["sailing"]  # a refund comes with cancelling, and a cancelled booking never moves again
++        if p["kind"] == "change":
++            move = next((m for m in unmatched if m["at"] == p["at"] and int(m["cents"]) == p["cents"]), None)
++            if move:
++                unmatched.remove(move)
++                sid = move["to"]
++            else:  # moved before it was imported here, or the journal has lost the line
++                sid, lost = None, True
++        found.append((p, sid))
++    first = None if lost else moves[0]["from"] if moves else booking["sailing"]
++    return [(p, first if p["kind"] == "fare" else sid) for p, sid in found]
++
++
++def routes(data, journal, first, last):
++    """The money taken and paid back for each route, on the days from the first to the last."""
++    route_of = {s["id"]: s["route"] for s in data["sailings"]}
++    sums = {route: [0, 0] for route in sorted(set(route_of.values()))}
++    moves = _moves(journal)
++    for booking in data["bookings"]:
++        for payment, sid in _payment_sailings(booking, moves.get(booking["id"], [])):
++            if first <= line_day(payment["at"]) <= last:
++                sums.setdefault(route_of[sid] if sid else "unknown", [0, 0])[payment["cents"] < 0] += payment["cents"]
++    total = [sum(column) for column in zip(*sums.values())] or [0, 0]
++    rows = [(name, show_money(taken), show_money(back), show_money(taken + back))
++            for name, (taken, back) in [*sums.items(), ("total", total)]]
++    return [f"{name:<8}{taken:>10}{back:>11}{net:>10}" for name, taken, back, net in [("route", "taken", "paid back", "net"), *rows]]
+diff --git b/tests/test_routes.py b/tests/test_routes.py
+new file mode 100644
+index 0000000..6dee46e
+--- /dev/null
++++ b/tests/test_routes.py
+@@ -0,0 +1,45 @@
++from tests.helpers import Case
++
++
++class Routes(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def rows(self, first="2031-04-01", last="2031-04-30", **options):
++        out = self.ok("report", "routes", "--from", first, "--to", last, **options)
++        return {line.split()[0]: line.split()[-3:] for line in out.splitlines()[1:]}
++
++    def test_money_stays_with_the_route_of_its_time(self):
++        self.book("S001", "Ada Holm")
++        self.ok("change", "B0001", "S004")  # same minute as the booking
++        self.ok("change", "B0001", "S002")
++        self.ok("cancel", "B0001")
++        self.assertEqual(self.rows(), {"BRN-TRV": ["7.50", "0.00", "7.50"], "BRN-ULS": ["12.50", "-20.00", "-7.50"],
++                                       "total": ["20.00", "-20.00", "0.00"]})
++
++    def test_free_move(self):
++        self.ok("fare", "set", "BRN-TRV", "adult", "12.50")
++        self.book("S001", "Ada Holm")
++        self.ok("change", "B0001", "S004")
++        self.ok("cancel", "B0001")
++        self.assertEqual(self.rows()["BRN-ULS"], ["12.50", "0.00", "12.50"])
++        self.assertEqual(self.rows()["BRN-TRV"], ["0.00", "-12.50", "-12.50"])
++
++    def test_days_are_line_time(self):
++        self.book("S001", "Ada Holm", now="2031-04-01 00:30")
++        self.book("S001", "Bo Lund", now="2031-05-01 00:30")
++        self.assertEqual(self.rows()["total"], ["12.50", "0.00", "12.50"])
++
++    def test_moved_before_import_is_unknown(self):
++        self.book("S001", "Ada Holm")
++        self.ok("change", "B0001", "S004")
++        file, other = self.folder / "b.csv", self.folder / "other"
++        self.ok("export", file)
++        other.mkdir()
++        (other / "sailings.json").write_text((self.data / "sailings.json").read_text())
++        self.ok("import", file, data=other)
++        self.ok("cancel", "B0001", data=other)
++        rows = self.rows(data=other)
++        self.assertEqual(rows["unknown"], ["20.00", "0.00", "20.00"])
++        self.assertEqual(rows["BRN-TRV"], ["0.00", "-20.00", "-20.00"])

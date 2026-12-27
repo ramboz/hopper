@@ -1,0 +1,363 @@
+diff --git a/README.md b/README.md
+index ee5cde6..d5c0f29 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,7 @@ that time. The tests run with `pytest`.
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
++| `change B0001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH\|none]` | takes people or the vehicle off, or changes the vehicle's length |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+@@ -53,7 +54,13 @@ joined.
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+-Only a booking with the status `booked` can be moved or cancelled.
++Only a booking with the status `booked` can be moved, changed or cancelled.
++
++**Dropping.** `change` with numbers or a vehicle changes who comes along; what isn't named stays. It can't be combined with a move. For now people can't be added, nor a
++vehicle of another kind. What is dropped is valued at the booking's own fare, and the customer gets back the share that cancelling would give of the difference, by the advertised
++time, and never more than was paid and not already kept. The rest of that value is **kept** (never more than what is still paid): `show` lists it, cancelling later does not
++refund it, and it stays after a move and in exports. If we cancel the sailing, it is paid back too. Another length for the same kind of vehicle costs and returns nothing; a
++longer one needs room on the deck and no waiting list. Changes are taken until 30 minutes before the boat leaves, and freed places go to the waiting list at once.
+ 
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+@@ -84,7 +91,7 @@ read into a folder with the same sailings and no bookings gives the same booking
+ 
+ ## Older files
+ 
+-Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read.
++Files from before 2.0 have no `infants` and have `paid` instead of `payments`; they can still be read. Files without `kept` have nothing kept.
+ A data folder from an earlier version goes on working as it is.
+ 
+ ## Exit codes
+diff --git a/docs/specs/001-change-party/slice-01-drop.md b/docs/specs/001-change-party/slice-01-drop.md
+index 61886c6..ec71b39 100644
+--- a/docs/specs/001-change-party/slice-01-drop.md
++++ b/docs/specs/001-change-party/slice-01-drop.md
+@@ -1,5 +1,5 @@
+ ---
+-status: ready
++status: done
+ tests: acceptance/test_001_01.py
+ ---
+ 
+@@ -25,3 +25,9 @@ tests: acceptance/test_001_01.py
+ 14. Until 001-02, a change that raises any of the three numbers, or gives a vehicle of another kind (or one where there was none), is refused with exit 1, also if it drops something else.
+ 15. A refused command changes nothing. `change B0001 S002` works as before.
+ 16. `README.md` describes the command and what is kept.
++
++## Notes
++
++- A booking now has `kept` (cents). Refunds by the customer start from `bookings.refundable`, not `bookings.paid`.
++- `waitlist.promote` takes the clock to use. Only a drop passes the boat's real time; the other callers still go by the advertised one (see the spec, "Found on the way").
++- Seen while building, not changed: `report cash` groups payments by their UTC day (`reports.cash`), though ADR-0002 and the README say line time. Money moved between 00:00 and 02:00 line time is counted on the day before.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..1a5aa4f 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -66,7 +66,7 @@ def paid(booking):
+ 
+ def make(data, now, sid, name, contact, party, vehicle, rates):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+-               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
++               "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": [], "kept": 0}
+     pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+@@ -75,4 +75,10 @@ def make(data, now, sid, name, contact, party, vehicle, rates):
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+-    return percent(paid(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++    return percent(refundable(booking), fares.refund_pct(sailings.minutes_left(sailing, now)))
++
++
++def refundable(booking):
++    """What was paid, without what was kept when something was dropped."""
++    money = paid(booking)
++    return money - min(booking["kept"], max(money, 0))
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..118ac50 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -83,6 +83,16 @@ def cmd_book(data, now, args):
+ 
+ 
+ def cmd_change(data, now, args):
++    numbers = {kind: n for kind, n in get_party(args).items() if n is not None}
++    named = bool(numbers) or args.vehicle is not None
++    if named == (args.sailing is not None):
++        raise base.BadInput("name either a sailing, or what changes: --adults, --children, --infants, --vehicle")
++    if named:
++        vehicle = args.vehicle
++        if vehicle is not None:
++            vehicle = False if vehicle == "none" else bookings.parse_vehicle(vehicle)
++        back, promoted = desk.drop(data, now, args.booking, numbers, vehicle)
++        return [f"{args.booking} changed, {to_pay(-back)}", *promoted_lines(promoted)]
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+ 
+@@ -99,6 +109,8 @@ def cmd_show(data, now, args):
+               ("People", bookings.show_party(b["party"])), ("Vehicle", bookings.show_vehicle(b["vehicle"])),
+               ("Booked", show_time(b["booked_at"])), ("Fare", show_money(fares.total(b["rates"], b["party"]))),
+               ("Paid", show_money(bookings.paid(b)))]
++    if b["kept"]:
++        fields.append(("Kept", show_money(b["kept"])))
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+@@ -212,7 +224,10 @@ def build_parser():
+     add_party(c)
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+-    c.add_argument("sailing")
++    c.add_argument("sailing", nargs="?")
++    for option in ("--adults", "--children", "--infants"):
++        c.add_argument(option, type=int)
++    c.add_argument("--vehicle", help="such as car:4.5, or none")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..0df568f 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, percent
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -62,6 +62,46 @@ def change(data, now, bid, sid):
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
++def drop(data, now, bid, numbers, vehicle):
++    """Takes people or the vehicle off a booking, or changes the vehicle's length.
++
++    numbers holds the new number for each kind that was named, vehicle is None if not named, False for none.
++    Returns what was paid back, and who came off the waiting list.
++    """
++    if any(n < 0 for n in numbers.values()):
++        raise BadInput("a number of people can't be negative")
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking)
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    sailings.check_open(sailing)
++    if sailings.minutes_to_boat(sailing, now) < waitlist.LAST_BOOKING:
++        raise SkerryError(f"changes for {sailing['id']} have ended")
++    old, party = booking["vehicle"], {**booking["party"], **numbers}
++    new = old if vehicle is None else vehicle or None
++    if any(party[kind] > booking["party"][kind] for kind in party) or (new and (not old or new["kind"] != old["kind"])):
++        raise SkerryError("people and other vehicles can't be added yet")
++    if party == booking["party"] and new == old:
++        raise SkerryError(f"{bid} is like that already")
++    bookings.check_party(party)
++    if new and new["length_dm"] > old["length_dm"]:
++        if waitlist.waiting(data, sailing["id"]):
++            raise SkerryError(f"{sailing['id']} has a waiting list")
++        if bookings.deck_need(new) > bookings.room(data, sailing)[1] + bookings.deck_need(old):
++            raise SkerryError(f"{sailing['id']} has no room on the deck for that")
++
++    rates = dict(booking["rates"])
++    if not new:
++        rates["vehicle"] = 0
++    value = fares.total(booking["rates"], booking["party"]) - fares.total(rates, party)
++    share = percent(value, fares.refund_pct(sailings.minutes_left(sailing, now)))  # by the advertised time
++    back = min(share, max(bookings.refundable(booking), 0))
++    kept = max(min(booking["kept"] + value - back, bookings.paid(booking) - back), 0)
++    bookings.pay(booking, now, "change", -back)
++    booking.update(party=party, vehicle=new, rates=rates, kept=kept)
++    store.note(data, now, "change", bid, sailing=sailing["id"], people=bookings.people(party), cents=-back)
++    return back, waitlist.promote(data, sailing["id"], now, sailings.minutes_to_boat)
++
++
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..8554ee6 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -6,7 +6,7 @@ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "kept")
+ NEEDED = ("sailing", "name", "contact", "adults")
+ STATUSES = ("booked", "checked_in", "no_show", "cancelled")
+ 
+@@ -43,7 +43,7 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"], b["kept"]])
+     return len(rows)
+ 
+ 
+@@ -68,6 +68,7 @@ def _booking(data, now, row):
+     booking = {"id": bid, "sailing": sailing["id"], "name": row["name"], "contact": row["contact"], "party": party, "vehicle": vehicle,
+                "status": status, "booked_at": row.get("booked_at") or now}
+     to_dt(booking["booked_at"])
++    booking["kept"] = int(row.get("kept") or 0)
+     if row.get("rates"):
+         booking["rates"] = parse_rates(row["rates"])
+         if row.get("payments"):
+diff --git a/skerry/sailings.py b/skerry/sailings.py
+index 98fb51a..5bbd16b 100644
+--- a/skerry/sailings.py
++++ b/skerry/sailings.py
+@@ -38,6 +38,11 @@ def minutes_left(sailing, now):
+     return minutes_between(now, sailing["advertised"])
+ 
+ 
++def minutes_to_boat(sailing, now):
++    """Minutes until the boat really leaves, delays counted."""
++    return minutes_between(now, sailing["departs"])
++
++
+ def ordered(items):
+     return sorted(items, key=lambda s: (s["departs"], s["id"]))
+ 
+diff --git a/skerry/store.py b/skerry/store.py
+index a092e28..210de54 100644
+--- a/skerry/store.py
++++ b/skerry/store.py
+@@ -10,7 +10,8 @@ LISTS = ("sailings", "bookings", "waitlist")
+ 
+ 
+ def upgrade_booking(booking):
+-    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments."""
++    """Bookings from before 2.0 have no infants, no weekend rate, and one sum instead of payments. Older ones have nothing kept either."""
++    booking.setdefault("kept", 0)
+     booking["party"].setdefault("infant", 0)
+     booking["rates"].setdefault("infant", 0)
+     booking["rates"].setdefault("weekend", 0)
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..c8111d5 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -18,11 +18,11 @@ def join(data, now, sid, name, contact, party, vehicle, rates):
+     return entry
+ 
+ 
+-def promote(data, sid, now):
++def promote(data, sid, now, minutes_left=sailings.minutes_left):
+     """Turns waiting parties into bookings, first come first served. Returns the pairs of numbers."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+     done = []
+-    if sailing["status"] != "open" or sailings.minutes_left(sailing, now) < LAST_BOOKING:
++    if sailing["status"] != "open" or minutes_left(sailing, now) < LAST_BOOKING:
+         return done
+     for entry in waiting(data, sid):
+         if not bookings.fits(data, sailing, entry["party"], entry["vehicle"]):
+diff --git b/tests/test_drop.py b/tests/test_drop.py
+new file mode 100644
+index 0000000..c00d103
+--- /dev/null
++++ b/tests/test_drop.py
+@@ -0,0 +1,95 @@
++from tests.helpers import Case
++
++HALF = "2031-04-30 00:00"
++
++
++class Drop(Case):
++    def setUp(self):
++        super().setUp()
++        self.world()
++
++    def booking(self):
++        return self.files()["bookings"][0]
++
++    def drop(self, *args, **options):
++        return self.ok("change", "B0001", *args, **options)
++
++    def pair(self):
++        self.book("S001", "Ada Holm", 2)
++
++    def test_dropped_at_own_rates_and_others_stay(self):  # 1, 2, 3
++        self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
++        self.ok("fare", "set", "BRN-ULS", "child", "20.00")
++        self.assertEqual(self.drop("--children", 0), "B0001 changed, 6.25 paid back\n")
++        self.assertEqual(self.booking()["party"], {"adult": 2, "child": 0, "infant": 0})
++        self.assertEqual(self.drop("--vehicle", "none"), "B0001 changed, 28.00 paid back\n")
++        self.assertIsNone(self.booking()["vehicle"])
++
++    def test_share_is_by_the_advertised_time(self):  # 4, ADR-0003
++        self.pair()
++        self.ok("sailing", "delay", "S001", 24 * 60)
++        self.assertIn("6.25 paid back", self.drop("--adults", 1, now=HALF))
++
++    def test_kept_adds_up_and_stays_out_of_refunds(self):  # 6, 8
++        self.book("S001", "Ada Holm", 3)
++        self.drop("--adults", 2, now=HALF)
++        self.drop("--adults", 1, now=HALF)
++        self.assertEqual(self.booking()["kept"], 1250)
++        shown = self.ok("show", "B0001", now=HALF)
++        self.assertIn("Kept      12.50", shown)
++        self.assertIn("Refund    6.25", shown)
++        self.assertIn("25.00 paid back", self.ok("sailing", "cancel", "S001", now=HALF))
++
++    def test_unpaid_gets_nothing_and_keeps_nothing(self):  # 5, 6
++        path = self.folder / "in.csv"
++        path.write_text("sailing,name,contact,adults,rates\nS001,Ada,x,2,adult=1250\n")
++        self.ok("import", path)
++        self.assertIn("nothing to pay", self.drop("--adults", 1))
++        self.assertEqual(self.booking()["kept"], 0)
++
++    def test_kept_in_files(self):  # 7, ADR-0010
++        self.pair()
++        self.drop("--adults", 1, now=HALF)
++        path = self.folder / "out.csv"
++        self.ok("export", path)
++        (self.data / "bookings.json").unlink()
++        path.write_text(path.read_text().replace(",625\n", ",six\n"))
++        self.refused("import", path)
++        path.write_text(path.read_text().replace(",six\n", ",625\n"))
++        self.ok("import", path)
++        self.assertEqual(self.booking()["kept"], 625)
++
++    def test_length(self):  # 9
++        self.book("S001", "Ada Holm", 1, "--vehicle", "car:4.5")
++        self.refused("change", "B0001", "--vehicle", "car:29.6")
++        self.assertIn("nothing to pay", self.drop("--vehicle", "car:29.5"))
++        self.book("S001", "Bo", 1, "--vehicle", "bike:2.0", "--wait")
++        self.refused("change", "B0001", "--vehicle", "car:29.6")
++        self.assertIn("W0001 is now B0002", self.drop("--vehicle", "car:4.0"))
++
++    def test_list_goes_by_the_time_the_boat_leaves(self):  # 10, 12
++        self.book("S001", "Ada Holm", 10)
++        self.book("S001", "Bo", 1, "--wait")
++        self.ok("sailing", "delay", "S001", 60)
++        self.refused("change", "B0001", "--adults", 9, now="2031-05-01 10:31")
++        out = self.drop("--adults", 9, now="2031-05-01 10:30")
++        self.assertEqual(out, "B0001 changed, nothing to pay\nW0001 is now B0002\n")
++
++    def test_journal(self):  # 11
++        self.pair()
++        self.drop("--adults", 1)
++        self.assertIn("change B0001 sailing=S001 people=1 cents=-1250\n", (self.data / "journal.log").read_text())
++        self.assertEqual([p["cents"] for p in self.booking()["payments"]], [2500, -1250])
++
++    def test_refused_and_nothing_changes(self):  # 12-15
++        self.pair()
++        before = self.files()
++        for args in (["--adults", 0], ["--adults", 2], ["--vehicle", "none"], ["--adults", 3], ["--vehicle", "car:4.5"],
++                     ["--adults", 1, "--infants", 1]):
++            self.refused("change", "B0001", *args)
++        for args in ([], ["--adults", -1], ["--adults", "x"], ["--vehicle", ""], ["--vehicle", "NONE"], ["S002", "--adults", 1]):
++            self.assertEqual(self.run_("change", "B0001", *args)[0], 2, args)
++        self.refused("change", "B0009", "--adults", 1, code=3)
++        self.assertEqual(self.files(), before)
++        self.ok("cancel", "B0001")
++        self.refused("change", "B0001", "--adults", 1)

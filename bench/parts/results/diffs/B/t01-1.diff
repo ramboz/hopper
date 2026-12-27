@@ -1,0 +1,209 @@
+diff --git a/README.md b/README.md
+index ee5cde6..b22ce1c 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,8 @@ that time. The tests run with `pytest`.
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+ | `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
+ | `change B0001 S002` | moves a booking to another sailing |
++| `split B0001 --name N --contact C [--adults N] [--children N] [--infants N]` | gives those people a booking of their own on the same sailing; no money moves |
++| `join B0001 B0002` | puts the second booking into the first; no money moves |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+ | `bookings [--sailing S001] [--all]` | the bookings |
+@@ -55,6 +57,10 @@ advertised time, also when the sailing is late. If we cancel the sailing, everyb
+ you add `--all`.
+ Only a booking with the status `booked` can be moved or cancelled.
+ 
++**Splitting and joining.** Both work on `booked` bookings until 30 minutes before the boat leaves, a delay counted. `split` takes the same party options as `book`; a vehicle
++stays with the original booking, and the new one keeps its fare. It takes over the fare of its party out of what was paid, or all that was paid if that is less. `join` needs two
++bookings on the same sailing, with the same fares for people and weekend and at most one vehicle. The second one is then `cancelled`.
++
+ **Places.** Everybody counts as a person, infants too. There are never more people than seats, and never more on the deck than its length. Each vehicle takes its own length plus
+ 0.5 m. A booking needs at least one adult.
+ 
+@@ -68,6 +74,7 @@ frees them.
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++Money shared out or put together by `split` and `join` is entered as `transfer`, which the cash report does not count.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..17acf8a 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -64,14 +64,26 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def transfer(source, target, now, cents):
++    """Shares out money that was paid before. None of it moves, so the cash report leaves it out."""
++    pay(source, now, "transfer", -cents)
++    pay(target, now, "transfer", cents)
++
++
++def add(data, now, sid, name, contact, party, vehicle, rates):
++    """A new booking with nothing paid yet."""
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+-    pay(booking, now, "fare", fares.total(rates, party))
+     data["bookings"].append(booking)
+     return booking
+ 
+ 
++def make(data, now, sid, name, contact, party, vehicle, rates):
++    booking = add(data, now, sid, name, contact, party, vehicle, rates)
++    pay(booking, now, "fare", fares.total(rates, party))
++    return booking
++
++
+ def refund_now(data, booking, now):
+     """What the customer would get back by cancelling now."""
+     sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..b16f42a 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -87,6 +87,16 @@ def cmd_change(data, now, args):
+     return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
+ 
+ 
++def cmd_split(data, now, args):
++    new = desk.split(data, now, args.booking, args.name, args.contact, get_party(args))
++    return [f"{new['id']} split from {args.booking}, nothing to pay"]
++
++
++def cmd_join(data, now, args):
++    desk.join(data, now, args.booking, args.other)
++    return [f"{args.other} joined into {args.booking}, nothing to pay"]
++
++
+ def cmd_cancel(data, now, args):
+     refund, promoted = desk.cancel(data, now, args.booking)
+     return [f"{args.booking} cancelled, {show_money(refund)} paid back", *promoted_lines(promoted)]
+@@ -173,11 +183,12 @@ def build_parser():
+     def add_group(name):
+         return commands.add_parser(name).add_subparsers(dest="what", required=True)
+ 
+-    def add_party(command):
++    def add_party(command, vehicle=True):
+         command.add_argument("--adults", type=int, default=1)
+         command.add_argument("--children", type=int, default=0)
+         command.add_argument("--infants", type=int, default=0)
+-        command.add_argument("--vehicle", help="such as car:4.5")
++        if vehicle:
++            command.add_argument("--vehicle", help="such as car:4.5")
+ 
+     sailing = add_group("sailing")
+     c = add(sailing, "add", cmd_sailing_add, changes=True)
+@@ -213,6 +224,14 @@ def build_parser():
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
++    c = add(commands, "split", cmd_split, changes=True)
++    c.add_argument("booking")
++    c.add_argument("--name", required=True)
++    c.add_argument("--contact", required=True)
++    add_party(c, vehicle=False)
++    c = add(commands, "join", cmd_join, changes=True)
++    c.add_argument("booking")
++    c.add_argument("other")
+     add(commands, "cancel", cmd_cancel, changes=True).add_argument("booking")
+     add(commands, "show", cmd_show).add_argument("booking")
+     c = add(commands, "bookings", cmd_bookings)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..a00452b 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -1,7 +1,7 @@
+ """What the staff do at the counter and on the pier."""
+ 
+ from skerry import bookings, fares, sailings, store, waitlist
+-from skerry.base import BadInput, SkerryError
++from skerry.base import BadInput, SkerryError, minutes_between
+ 
+ CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+ 
+@@ -26,6 +26,15 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
++def check_regroup(data, booking, now):
++    """May this booking still be split or joined? The limit goes by the time the boat leaves, a delay counted."""
++    check_status(booking)
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    sailings.check_open(sailing)
++    if minutes_between(now, sailing["departs"]) < waitlist.LAST_BOOKING:
++        raise SkerryError(f"splitting and joining for {sailing['id']} has ended")
++
++
+ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+@@ -62,6 +71,51 @@ def change(data, now, bid, sid):
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+ 
++def split(data, now, bid, name, contact, party):
++    """Gives some of a booking's people a booking of their own. Returns it."""
++    if not name.strip():
++        raise BadInput("a booking needs a name")
++    bookings.check_party(party)
++    booking = store.find(data["bookings"], bid, "booking")
++    check_regroup(data, booking, now)
++    rest = {kind: count - party[kind] for kind, count in booking["party"].items()}
++    if min(rest.values()) < 0:
++        raise SkerryError(f"{bid} has only {bookings.show_party(booking['party'])} people")
++    if not rest["adult"]:
++        raise SkerryError(f"{bid} would be left without an adult")
++    rates = {**booking["rates"], "vehicle": 0}
++    share = max(min(fares.total(rates, party), bookings.paid(booking)), 0)
++    new = bookings.add(data, now, booking["sailing"], name, contact, party, None, rates)
++    booking["party"] = rest
++    bookings.transfer(booking, new, now, share)
++    store.note(data, now, "split", bid, new=new["id"], sailing=new["sailing"], people=bookings.people(party), cents=share)
++    return new
++
++
++def join(data, now, bid, other_bid):
++    """Puts the second booking into the first."""
++    booking = store.find(data["bookings"], bid, "booking")
++    other = store.find(data["bookings"], other_bid, "booking")
++    if booking is other:
++        raise SkerryError(f"{bid} can't be joined to itself")
++    check_regroup(data, booking, now)
++    check_status(other)
++    if booking["sailing"] != other["sailing"]:
++        raise SkerryError(f"{bid} and {other_bid} are on different sailings")
++    if any(booking["rates"][key] != other["rates"][key] for key in fares.RATE_KEYS if key != "vehicle"):
++        raise SkerryError(f"{bid} and {other_bid} were booked at different fares")
++    if booking["vehicle"] and other["vehicle"]:
++        raise SkerryError(f"{bid} and {other_bid} both have a vehicle")
++    if other["vehicle"]:
++        booking["vehicle"] = dict(other["vehicle"])
++        booking["rates"] = {**booking["rates"], "vehicle": other["rates"]["vehicle"]}
++    booking["party"] = {kind: count + other["party"][kind] for kind, count in booking["party"].items()}
++    moved = bookings.paid(other)
++    bookings.transfer(other, booking, now, moved)
++    other["status"] = "cancelled"
++    store.note(data, now, "join", bid, **{"from": other_bid}, sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=moved)
++
++
+ def cancel(data, now, bid):
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..c304962 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -29,6 +29,6 @@ def load(data, first, last):
+ 
+ def cash(data, day):
+     """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day and p["kind"] != "transfer"]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]

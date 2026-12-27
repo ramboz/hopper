@@ -1,0 +1,97 @@
+diff --git a/README.md b/README.md
+index ee5cde6..ed59f02 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
+-| `report cash DAY` | the money that moved on a day |
++| `report cash DAY` | what was paid on a day, and how much of it went back |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+ 
+@@ -67,7 +67,7 @@ frees them.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+-**Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++**Money.** The cash report counts a payment on the day the customer paid. Money that goes back, after a cancellation or a move to a cheaper sailing, counts on the day of the payment it returns, the latest payment first, so the figures of a past day can still change. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
+ 
+ **Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+ day the boat leaves. `show` prints everything we keep about a booking.
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..e05980f 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -27,8 +27,28 @@ def load(data, first, last):
+     return lines
+ 
+ 
++def _by_day_paid(payments):
++    """(day, cents) of each amount. Money that went back counts on the day the customer paid it, the latest payment first."""
++    held = []  # [day, cents not yet paid back]
++    for p in payments:
++        day, cents = line_day(p["at"]), p["cents"]
++        if cents > 0:
++            held.append([day, cents])
++            yield day, cents
++            continue
++        while cents and held:
++            back = min(-cents, held[-1][1])
++            yield held[-1][0], -back
++            cents += back
++            held[-1][1] -= back
++            if not held[-1][1]:
++                held.pop()
++        if cents:  # more than was ever paid, only possible in an imported file
++            yield day, cents
++
++
+ def cash(data, day):
+-    """The money that moved on a day."""
+-    moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
++    """What was paid on a day, and how much of it has gone back since."""
++    moved = [cents for b in data["bookings"] for paid_on, cents in _by_day_paid(b["payments"]) if paid_on == day]
+     taken, back = sum(c for c in moved if c > 0), sum(c for c in moved if c < 0)
+     return [day, *(f"{name:<12}{show_money(cents):>8}" for name, cents in (("taken", taken), ("paid back", back), ("total", taken + back)))]
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..90efa76 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -64,6 +64,26 @@ class Booking(Case):
+         self.ok("cancel", "B0002")
+         self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+ 
++    def cash(self, day):
++        return [line.split()[-1] for line in self.ok("report", "cash", day).splitlines()][1:]
++
++    def test_cash_report_refund_counts_on_day_paid(self):
++        self.book("S001", "Ada Holm", 2)
++        self.ok("cancel", "B0001", now="2031-04-05 11:00")
++        self.assertEqual(self.cash("2031-04-01"), ["25.00", "-25.00", "0.00"])
++        self.assertEqual(self.cash("2031-04-05"), ["0.00", "0.00", "0.00"])
++
++    def test_cash_report_refund_takes_latest_payment_first(self):
++        self.book("S001", "Ada Holm")  # 12.50
++        self.ok("change", "B0001", "S004", now="2031-04-02 11:00")  # 7.50 more
++        self.ok("cancel", "B0001", now="2031-05-04 09:00")  # half of 20.00
++        self.assertEqual(self.cash("2031-04-01"), ["12.50", "-2.50", "10.00"])
++        self.assertEqual(self.cash("2031-04-02"), ["7.50", "-7.50", "0.00"])
++
++    def test_cash_report_uses_line_time(self):
++        self.book("S001", "Ada Holm", now="2031-04-02 01:00")
++        self.assertEqual(self.cash("2031-04-02"), ["12.50", "0.00", "12.50"])
++
+ 
+ class Waiting(Case):
+     def setUp(self):

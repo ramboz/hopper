@@ -1,0 +1,347 @@
+diff --git a/README.md b/README.md
+index ee5cde6..139a393 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,8 @@ that time. The tests run with `pytest`.
+ | `fare set BRN-ULS adult 12.50` | sets a fare: adult, child, infant, bike, car or van |
+ | `fare list` | the fare table |
+ | `quote S001 [--adults N] [--children N] [--infants N] [--vehicle KIND:LENGTH]` | what a party would pay |
+-| `book S001 --name N --contact C [party and vehicle as in quote] [--wait]` | books and takes the money; with `--wait`, puts the party on the waiting list if there is no place |
++| `book S001 --name N --contact C [party and vehicle as in quote] [--wait] [--deposit]` | books and takes the money, or with `--deposit` 20 percent of it; with `--wait`, puts the party on the waiting list if there is no place |
++| `pay B0001` | takes the rest of a deposit booking |
+ | `change B0001 S002` | moves a booking to another sailing |
+ | `cancel B0001` | cancels a booking |
+ | `show B0001` | one booking |
+@@ -49,7 +50,19 @@ that time. The tests run with `pytest`.
+ Saturday or Sunday cost 10 percent more. A booking keeps the fare it was made at, whatever happens to the fares later. Someone on the waiting list pays the fare of the day they
+ joined.
+ 
+-**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares.
++**Deposits.** `book … --deposit` takes 20 percent of the party's whole fare, and `pay B0001` takes the rest, at the fare the booking was made at. There are no other amounts
++or part payments. The rest is due 168 hours (7 days) before the advertised time, whatever the delay; until then the booking is like any other. A deposit is taken up to that
++same time, and not on the waiting list: a party coming off the list pays the whole fare. `show` tells what is owed and by when; there are no reminders.
++
++A booking not paid up in time is `lapsed`: the place is free and the deposit is kept. This happens at the next command that is carried out, also one that only reads, and the
++freed places go to the waiting list in that same command (none within 30 minutes of leaving). A lapsed booking can't be paid, moved, cancelled or checked in, and
++`bookings` leaves it out unless you add `--all`. To get on after all, book again.
++
++Cancelling a booking that still owes gives back what was paid by the rules below; if we cancel the sailing, all of it. Closing the sailing makes it a `no_show` and keeps
++the deposit. When it moves to another sailing, nothing is paid now and the rest of the new fare is due for the new sailing. If the new fare is no more than what was paid,
++the difference is paid back; if the new sailing is less than 168 hours ahead, the rest is taken at once.
++
++**Moving and cancelling.** When a booking moves to another sailing, today's fare of the new sailing holds, and the customer pays or gets back the difference between the two fares (for a booking that still owes, see Deposits).
+ A customer who cancels gets back, of what they paid: all of it 48 hours or more before the sailing, half of it 24 hours or more before, nothing after that. The hours count to the
+ advertised time, also when the sailing is late. If we cancel the sailing, everybody gets everything back. Cancelled bookings stay in the file; `bookings` leaves them out unless
+ you add `--all`.
+@@ -77,9 +90,11 @@ day the boat leaves. `show` prints everything we keep about a booking.
+ `sailings.json`, `bookings.json`, `waitlist.json` and `fares.json` hold the data. Money is in cents, the deck in decimetres.
+ 
+ Every change writes a line to `journal.log`: time, action, number, figures. The file holds numbers and codes only, no names or contacts. A command that is refused changes nothing.
++A command that only reads writes only when a booking has lapsed.
+ The journal is never shortened.
+ 
+-An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. An export
++An import is taken whole or not at all. It needs the columns `sailing`, `name`, `contact` and `adults`; a line without `rates` is booked at today's fare and paid now. The column
++`deposit` is `yes` for a booking that still owes and empty otherwise; a file without it can be read too. An export
+ read into a folder with the same sailings and no bookings gives the same bookings again.
+ 
+ ## Older files
+diff --git a/skerry/bookings.py b/skerry/bookings.py
+index 6294e75..1ced54b 100644
+--- a/skerry/bookings.py
++++ b/skerry/bookings.py
+@@ -1,11 +1,13 @@
+ """Bookings: who, how many, which vehicle, and the money."""
+ 
+ from skerry import fares, sailings, store
+-from skerry.base import BadInput, SkerryError, parse_length, percent, show_length
++from skerry.base import BadInput, SkerryError, add_minutes, parse_length, percent, show_length
+ 
+ GAP_DM = 5  # between vehicles on the deck
+ TAKEN = ("booked", "checked_in")  # these take up places
+ VEHICLES = ("bike", "car", "van")
++DEPOSIT_PCT = 20
++PAY_BEFORE = 168 * 60  # minutes before the advertised time by which the rest is due
+ 
+ 
+ def parse_vehicle(text):
+@@ -64,10 +66,32 @@ def paid(booking):
+     return sum(p["cents"] for p in booking["payments"])
+ 
+ 
+-def make(data, now, sid, name, contact, party, vehicle, rates):
++def owed(booking):
++    """What is left of the fare at the booking's own rates."""
++    return fares.total(booking["rates"], booking["party"]) - paid(booking)
++
++
++def owes(booking):
++    """A deposit booking whose rest hasn't been taken."""
++    return booking.get("deposit", False)
++
++
++def settle(booking):
++    booking.pop("deposit", None)
++
++
++def pay_by(sailing):
++    """The last moment to pay the rest."""
++    return add_minutes(sailing["advertised"], -PAY_BEFORE)
++
++
++def make(data, now, sid, name, contact, party, vehicle, rates, deposit=False):
+     booking = {"id": store.next_id(data["bookings"], "B", 4), "sailing": sid, "name": name, "contact": contact,
+                "party": dict(party), "vehicle": vehicle, "status": "booked", "rates": dict(rates), "booked_at": now, "payments": []}
+-    pay(booking, now, "fare", fares.total(rates, party))
++    whole = fares.total(rates, party)
++    pay(booking, now, "fare", percent(whole, DEPOSIT_PCT) if deposit else whole)
++    if deposit and owed(booking):
++        booking["deposit"] = True
+     data["bookings"].append(booking)
+     return booking
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..3a72db5 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -26,6 +26,11 @@ def to_pay(cents):
+     return f"{show_money(cents)} to pay" if cents > 0 else f"{show_money(-cents)} paid back"
+ 
+ 
++def more_by(data, booking):
++    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
++    return f"{show_money(bookings.owed(booking))} more by {show_time(bookings.pay_by(sailing))}"
++
++
+ def cmd_sailing_add(data, now, args):
+     s = sailings.add(data, now, args.route, base.parse_time(args.departs), args.seats, base.parse_length(args.deck, zero=True))
+     return [f"{s['id']} added: {s['route']} {show_time(s['departs'])}"]
+@@ -76,15 +81,26 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait, args.deposit)
+     if what == "waiting":
+         return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+-    return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
++    line = f"{item['id']} booked, {to_pay(bookings.paid(item))}"
++    if bookings.owes(item):
++        line += f", {more_by(data, item)}"
++    return [line]
++
++
++def cmd_pay(data, now, args):
++    return [f"{args.booking} paid, {to_pay(desk.pay(data, now, args.booking))}"]
+ 
+ 
+ def cmd_change(data, now, args):
+     difference, promoted = desk.change(data, now, args.booking, args.sailing)
+-    return [f"{args.booking} moved to {args.sailing}, {to_pay(difference)}", *promoted_lines(promoted)]
++    line = f"{args.booking} moved to {args.sailing}, {to_pay(difference)}"
++    booking = store.find(data["bookings"], args.booking, "booking")
++    if bookings.owes(booking):
++        line += f", {more_by(data, booking)}"
++    return [line, *promoted_lines(promoted)]
+ 
+ 
+ def cmd_cancel(data, now, args):
+@@ -101,6 +117,8 @@ def cmd_show(data, now, args):
+               ("Paid", show_money(bookings.paid(b)))]
+     if b["status"] == "booked":
+         fields.append(("Refund", show_money(bookings.refund_now(data, b, now))))
++    if b["status"] == "booked" and bookings.owes(b):
++        fields += [("Owed", show_money(bookings.owed(b))), ("Pay by", show_time(bookings.pay_by(s)))]
+     return [f"{b['id']}  {b['status']}", *(f"{name:<10}{value}" for name, value in fields)]
+ 
+ 
+@@ -109,7 +127,7 @@ def cmd_bookings(data, now, args):
+         store.find(data["sailings"], args.sailing, "sailing")
+     return [f"{b['id']}  {b['sailing']}  {b['name']}  {bookings.show_party(b['party'])}  {bookings.show_vehicle(b['vehicle'])}  {b['status']}"
+             for b in sorted(data["bookings"], key=lambda b: b["id"])
+-            if (args.all or b["status"] != "cancelled") and args.sailing in (None, b["sailing"])]
++            if (args.all or b["status"] not in ("cancelled", "lapsed")) and args.sailing in (None, b["sailing"])]
+ 
+ 
+ def cmd_checkin(data, now, args):
+@@ -149,7 +167,7 @@ def cmd_import(data, now, args):
+ 
+ 
+ def cmd_journal(data, now, args):
+-    lines = store.read_journal(args.data)
++    lines = store.read_journal(args.data) + data["journal"]  # with what lapsed just now
+     if args.last is not None:
+         lines = lines[-args.last:] if args.last > 0 else []
+     shown = []
+@@ -209,7 +227,9 @@ def build_parser():
+     c.add_argument("--name", required=True)
+     c.add_argument("--contact", required=True)
+     c.add_argument("--wait", action="store_true")
++    c.add_argument("--deposit", action="store_true")
+     add_party(c)
++    add(commands, "pay", cmd_pay, changes=True).add_argument("booking")
+     c = add(commands, "change", cmd_change, changes=True)
+     c.add_argument("booking")
+     c.add_argument("sailing")
+@@ -243,8 +263,10 @@ def main(argv=None):
+         return stop.code
+     try:
+         data = store.load(args.data)
+-        lines = args.run(data, base.now(args.now), args)
+-        if args.changes:
++        now = base.now(args.now)
++        lapsed = desk.lapse_overdue(data, now)  # saved only if the command is carried out
++        lines = args.run(data, now, args)
++        if args.changes or lapsed:
+             store.save(args.data, data)
+     except base.SkerryError as error:
+         print(f"skerry: {error}", file=sys.stderr)
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..88b6b79 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -26,26 +26,61 @@ def check_status(booking, status="booked"):
+         raise SkerryError(f"{booking['id']} is {booking['status']}")
+ 
+ 
+-def book(data, now, sid, name, contact, party, vehicle, wait=False):
++def lapse_overdue(data, now):
++    """Deposit bookings not paid up in time lose their place. Returns whether any did."""
++    sailings_by_id = {s["id"]: s for s in data["sailings"]}
++    freed = []
++    for booking in data["bookings"]:
++        if booking["status"] != "booked" or not bookings.owes(booking):
++            continue
++        sailing = sailings_by_id[booking["sailing"]]
++        if sailing["status"] == "open" and sailings.minutes_left(sailing, now) < bookings.PAY_BEFORE:
++            booking["status"] = "lapsed"
++            store.note(data, now, "lapse", booking["id"], sailing=sailing["id"], people=bookings.people(booking["party"]))
++            freed.append(sailing["id"])
++    # only now, so that every freed place is there for the waiting list
++    for sid in dict.fromkeys(freed):
++        waitlist.promote(data, sid, now)
++    return bool(freed)
++
++
++def book(data, now, sid, name, contact, party, vehicle, wait=False, deposit=False):
+     """Returns ("booking", booking) or ("waiting", entry)."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
++    if wait and deposit:
++        raise BadInput("there is no deposit on the waiting list")
+     bookings.check_party(party)
+     sailing = store.find(data["sailings"], sid, "sailing")
+     if wait:
+         check_bookable(sailing, now)
+     else:
+         check_space(data, sailing, party, vehicle, now)
++    if deposit and sailings.minutes_left(sailing, now) < bookings.PAY_BEFORE:
++        raise SkerryError(f"deposits for {sailing['id']} have ended")
+     rates = fares.rates_for(data, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+         return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+-    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
++    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates, deposit)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+     return "booking", booking
+ 
+ 
++def pay(data, now, bid):
++    """Takes the rest of a deposit booking. Returns how much."""
++    booking = store.find(data["bookings"], bid, "booking")
++    check_status(booking)
++    if not bookings.owes(booking):
++        raise SkerryError(f"nothing is owed on {bid}")
++    cents = bookings.owed(booking)
++    bookings.pay(booking, now, "rest", cents)
++    bookings.settle(booking)
++    store.note(data, now, "pay", bid, sailing=booking["sailing"], cents=cents)
++    return cents
++
++
+ def change(data, now, bid, sid):
+-    """Moves a booking to another sailing. Returns what is to pay, and who came off the waiting list."""
++    """Moves a booking to another sailing. Returns the money that moved, and who came off the waiting list."""
+     booking = store.find(data["bookings"], bid, "booking")
+     check_status(booking)
+     old = store.find(data["sailings"], booking["sailing"], "sailing")
+@@ -56,8 +91,15 @@ def change(data, now, bid, sid):
+     check_space(data, new, booking["party"], booking["vehicle"], now)
+     rates = fares.rates_for(data, new, booking["vehicle"])
+     difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+-    bookings.pay(booking, now, "change", difference)
+     booking["sailing"], booking["rates"] = sid, rates
++    if bookings.owes(booking):
++        rest = bookings.owed(booking)
++        # the rest can wait if there is still time to pay it for the new sailing
++        later = rest > 0 and sailings.minutes_left(new, now) >= bookings.PAY_BEFORE
++        difference = 0 if later else rest
++        if not later:
++            bookings.settle(booking)
++    bookings.pay(booking, now, "change", difference)
+     store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
+     return difference, waitlist.promote(data, old["id"], now)
+ 
+@@ -73,6 +115,7 @@ def cancel(data, now, bid):
+ def _cancelled(data, now, booking, refund):
+     bookings.pay(booking, now, "refund", -refund)
+     booking["status"] = "cancelled"
++    bookings.settle(booking)
+     store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+ 
+ 
+@@ -98,6 +141,7 @@ def close_sailing(data, now, sid):
+     for booking in bookings.taken(data, sid):
+         if booking["status"] == "booked":
+             booking["status"] = "no_show"
++            bookings.settle(booking)
+     waitlist.lapse(data, now, sid)
+     sailing["status"] = "closed"
+     store.note(data, now, "close", sid, aboard=sum(bookings.people(b["party"]) for b in bookings.taken(data, sid)))
+diff --git a/skerry/exchange.py b/skerry/exchange.py
+index a95e25b..e0576e3 100644
+--- a/skerry/exchange.py
++++ b/skerry/exchange.py
+@@ -6,9 +6,9 @@ from skerry import bookings, fares, store
+ from skerry.base import BadInput, SkerryError, parse_money, show_length, to_dt
+ 
+ COLUMNS = ("id", "sailing", "name", "contact", "adults", "children", "infants", "vehicle", "length", "status", "rates", "payments",
+-           "booked_at")
++           "booked_at", "deposit")
+ NEEDED = ("sailing", "name", "contact", "adults")
+-STATUSES = ("booked", "checked_in", "no_show", "cancelled")
++STATUSES = ("booked", "checked_in", "no_show", "cancelled", "lapsed")
+ 
+ 
+ def rates_text(rates):
+@@ -43,7 +43,8 @@ def write_file(data, path):
+             v = b["vehicle"]
+             writer.writerow([b["id"], b["sailing"], b["name"], b["contact"], b["party"]["adult"], b["party"]["child"], b["party"]["infant"],
+                              v["kind"] if v else "", show_length(v["length_dm"]) if v else "", b["status"], rates_text(b["rates"]),
+-                             payments_text(b["payments"]), b["booked_at"]])
++                             payments_text(b["payments"]), b["booked_at"],
++                             "yes" if bookings.owes(b) else ""])
+     return len(rows)
+ 
+ 
+@@ -81,7 +82,19 @@ def _booking(data, now, row):
+     else:
+         booking["rates"], booking["payments"] = fares.rates_for(data, sailing, vehicle), []
+         bookings.pay(booking, now, "fare", fares.total(booking["rates"], party))
+-    return store.upgrade_booking(booking)
++    booking = store.upgrade_booking(booking)
++    deposit = row.get("deposit", "")
++    if deposit not in ("", "yes"):
++        raise SkerryError(f"deposit is yes or empty, not {deposit}")
++    if deposit:
++        if not row.get("rates"):
++            raise SkerryError("a deposit without rates")
++        if status not in ("booked", "lapsed"):
++            raise SkerryError(f"a deposit on a {status} booking")
++        if bookings.owed(booking) <= 0:
++            raise SkerryError("a deposit with nothing left to pay")
++        booking["deposit"] = True
++    return booking
+ 
+ 
+ def read_file(data, now, path):

@@ -138,7 +138,7 @@ def main():
         print(tasks(rows, setups) + "\n")
     if "--pilot" not in sys.argv:
         print("## Bars\n\n" + bars(rows) + "\n")
-    print(f"{len(rows)} runs, and {len(void)} void ones that were done again:", *(f"- {r['setup']}/{r['task']}-{r['round']}: {r['why'][:200]}" for r in void), sep="\n")
+    print(f"{len(rows)} runs, and {len(void)} void ones that were done again:", *(f"- {r['setup']}/{r['task']}-{r['round']}: {' '.join(r['why'].split())[-90:]}" for r in void), sep="\n")
     odd = [f"{r['setup']}/{r['task']}-{r['round']}" for r in rows for s in r["sessions"] if s["leak"] or not s["cost_known"]]
     print("Runs to look at by hand (words of the bench in a session, or a cost that isn't known):", ", ".join(odd) or "none")
 

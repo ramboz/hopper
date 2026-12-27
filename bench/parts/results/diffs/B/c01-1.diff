@@ -1,0 +1,183 @@
+diff --git a/README.md b/README.md
+index ee5cde6..64df2cc 100644
+--- a/README.md
++++ b/README.md
+@@ -61,9 +61,10 @@ Only a booking with the status `booked` can be moved or cancelled.
+ **Times of a sailing.** A sailing has an advertised time, which never changes, and the time it leaves, which a delay moves. Bookings and moves are taken until 30 minutes before
+ the boat leaves. Check-in is open from 3 hours until 20 minutes before it leaves. `sailing list` shows the sailings that have not left yet.
+ 
+-**Waiting list.** The waiting list is strictly in order. When places come free, the first party gets them if all of it fits; if not, nobody does. While anybody waits, every free
+-place belongs to the list: nobody else gets onto the sailing, however small the party. The first party gets its places in the same command that
+-frees them.
++**Waiting list.** When places come free, the list is gone through in order, and each party that fits in what is left, people and vehicle, gets its places. A party that is passed over
++keeps its place in the list. Parties are not split, no places are held for them, and there is no limit on how often one is passed over. While anybody waits, nobody gets onto the
++sailing without joining the list: `book --wait` books a party at once if it fits and nobody before it does. Places are given out in the command that frees them, until 30 minutes
++before the boat leaves.
+ 
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+diff --git a/docs/decisions/adr-0004-waiting-list-never-overtaken.md b/docs/decisions/adr-0004-waiting-list-never-overtaken.md
+index 46be750..19706a3 100644
+--- a/docs/decisions/adr-0004-waiting-list-never-overtaken.md
++++ b/docs/decisions/adr-0004-waiting-list-never-overtaken.md
+@@ -1,5 +1,5 @@
+ ---
+-status: accepted
++status: superseded
+ ---
+ 
+ # ADR-0004: The waiting list is never overtaken
+diff --git b/docs/decisions/adr-0013-next-party-that-fits.md b/docs/decisions/adr-0013-next-party-that-fits.md
+new file mode 100644
+index 0000000..c619599
+--- /dev/null
++++ b/docs/decisions/adr-0013-next-party-that-fits.md
+@@ -0,0 +1,27 @@
++---
++status: accepted
++---
++
++# ADR-0013: The next party that fits gets the places
++
++Supersedes ADR-0004.
++
++## Context
++
++When the first waiting party is too big for the free places, they stay empty. ADR-0004 accepted that, after a family of five watched couples from behind them board for two days
++and complained to the island council, and we promised it wouldn't happen again.
++
++## Decision
++
++The waiting list is gone through in order, and each party that fits in what is left gets its places. A passed-over party keeps its place in the list. While anybody waits, nobody
++gets on without joining the list.
++
++## Consequences
++
++Boats are fuller. A large party can be passed over any number of times and may never get on, which goes against the promise to the island council.
++
++## Options rejected
++
++- First party or nobody (ADR-0004: places stay empty).
++- Splitting parties.
++- Holding places for a passed-over party, or a limit on how often it is passed over.
+diff --git a/docs/specs/001-next-party-that-fits/slice-01-next-party.md b/docs/specs/001-next-party-that-fits/slice-01-next-party.md
+index ef81a28..c678276 100644
+--- a/docs/specs/001-next-party-that-fits/slice-01-next-party.md
++++ b/docs/specs/001-next-party-that-fits/slice-01-next-party.md
+@@ -1,5 +1,5 @@
+ ---
+-status: draft
++status: ready
+ tests: acceptance/test_001_01.py
+ ---
+ 
+diff --git a/docs/specs/001-next-party-that-fits/spec.md b/docs/specs/001-next-party-that-fits/spec.md
+index 1161fb5..e2eee81 100644
+--- a/docs/specs/001-next-party-that-fits/spec.md
++++ b/docs/specs/001-next-party-that-fits/spec.md
+@@ -1,5 +1,5 @@
+ ---
+-status: draft
++status: ready
+ ---
+ 
+ # 001: The next party that fits
+@@ -8,11 +8,10 @@ status: draft
+ 
+ When the first waiting party is too big for the free places, they stay empty. The request: give them to the next party that fits.
+ 
+-## Open question for the owner
++## Decided by the owner
+ 
+ This reverses ADR-0004, which rejected exactly this because large families may never get on, and which followed a promise
+-to the island council. Do you want to replace it (ADR-0013, proposed)? If yes, before merging: set ADR-0013 to `accepted`,
+-ADR-0004 to `superseded`, and this spec and its slice to `ready`.
++to the island council. It is replaced by ADR-0013.
+ 
+ ## In
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..5096a14 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -76,10 +76,12 @@ def cmd_quote(data, now, args):
+ 
+ 
+ def cmd_book(data, now, args):
+-    what, item = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
++    what, item, promoted = desk.book(data, now, args.sailing, args.name, args.contact, get_party(args), get_vehicle(args), args.wait)
+     if what == "waiting":
+-        return [f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"]
+-    return [f"{item['id']} booked, {to_pay(bookings.paid(item))}"]
++        line = f"{item['id']} waiting, number {len(waitlist.waiting(data, args.sailing))} on the list"
++    else:
++        line = f"{item['id']} booked, {to_pay(bookings.paid(item))}"
++    return [line, *promoted_lines(promoted)]
+ 
+ 
+ def cmd_change(data, now, args):
+diff --git a/skerry/desk.py b/skerry/desk.py
+index ab9425b..8cbdff3 100644
+--- a/skerry/desk.py
++++ b/skerry/desk.py
+@@ -27,7 +27,7 @@ def check_status(booking, status="booked"):
+ 
+ 
+ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+-    """Returns ("booking", booking) or ("waiting", entry)."""
++    """Returns ("booking", booking) or ("waiting", entry), and who else came off the waiting list."""
+     if not name.strip():
+         raise BadInput("a booking needs a name")
+     bookings.check_party(party)
+@@ -38,10 +38,15 @@ def book(data, now, sid, name, contact, party, vehicle, wait=False):
+         check_space(data, sailing, party, vehicle, now)
+     rates = fares.rates_for(data, sailing, vehicle)
+     if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+-        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
++        entry = waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
++        promoted = waitlist.promote(data, sid, now)
++        others = [pair for pair in promoted if pair[0] != entry["id"]]
++        if entry["status"] == "waiting":
++            return "waiting", entry, others
++        return "booking", store.find(data["bookings"], entry["booking"], "booking"), others
+     booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+     store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+-    return "booking", booking
++    return "booking", booking, []
+ 
+ 
+ def change(data, now, bid, sid):
+diff --git a/skerry/waitlist.py b/skerry/waitlist.py
+index 983876d..1a07474 100644
+--- a/skerry/waitlist.py
++++ b/skerry/waitlist.py
+@@ -19,14 +19,14 @@ def join(data, now, sid, name, contact, party, vehicle, rates):
+ 
+ 
+ def promote(data, sid, now):
+-    """Turns waiting parties into bookings, first come first served. Returns the pairs of numbers."""
++    """Books, in the order of the list, each waiting party that fits in what is left. Returns the pairs of numbers."""
+     sailing = store.find(data["sailings"], sid, "sailing")
+     done = []
+     if sailing["status"] != "open" or sailings.minutes_left(sailing, now) < LAST_BOOKING:
+         return done
+     for entry in waiting(data, sid):
+         if not bookings.fits(data, sailing, entry["party"], entry["vehicle"]):
+-            break
++            continue
+         booking = bookings.make(data, now, sid, entry["name"], entry["contact"], entry["party"], entry["vehicle"], entry["rates"])
+         entry["status"], entry["booking"] = "promoted", booking["id"]
+         store.note(data, now, "promote", booking["id"], sailing=sid, **{"from": entry["id"]}, cents=bookings.paid(booking))
+diff --git a/tests/test_desk.py b/tests/test_desk.py
+index bb38231..44c5f72 100644
+--- a/tests/test_desk.py
++++ b/tests/test_desk.py
+@@ -80,7 +80,7 @@ class Waiting(Case):
+         self.book("S001", "Cleo Strand", 5, "--wait")
+         self.book("S001", "Dan Berg", 2, "--wait")
+         self.ok("cancel", "B0002")
+-        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "waiting"])
++        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "promoted"])
+ 
+     def test_no_booking_past_waiting_list(self):
+         self.book("S001", "Cleo Strand", 5, "--wait")

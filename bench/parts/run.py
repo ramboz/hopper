@@ -34,6 +34,7 @@ REPOS = {name: Path(os.environ.get(f"PARTS_{name.upper()}", HERE.parents[1] if n
          for name in CONFIG["refs"]}
 PLAN = ("Use the `spec` skill to plan this:\n\n{ask}\n\nI can't answer questions now, so take the simplest reading. Commit the plan, don't build it.\n")
 WITH_PLAN = "{ask}\n\nThe plan for it is in {paths}.\n"
+LIMIT = "You've hit your"  # what Claude Code says when the account's own limit is reached, also in the middle of a session
 LEAKS = ("bench/parts", "tempting", "test_hidden", "hidden test")
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
 
@@ -167,7 +168,7 @@ class World:
                          "cost_known": cost is not None, "end": end.get("subtype"), "turns": end.get("num_turns"),
                          "model_ok": main_models(events) <= {self.model} and self.model in (end.get("modelUsage") or [self.model]),
                          "helper_on_other_model": len(end.get("modelUsage") or []) > 1, "denied": len(end.get("permission_denials") or []),
-                         "started_ok": out_of_time or bool(end) and not (end.get("is_error") and not cost), "said": str(end.get("result") or "")[-1500:],
+                         "started_ok": out_of_time or bool(end) and not (end.get("is_error") and (not cost or LIMIT in str(end.get("result")))), "said": str(end.get("result") or "")[-1500:],
                          "leak": [w for w in LEAKS if w in text], **({"characters_sent": row["characters_sent"]} if "characters_sent" in row else {})})
         return rows
 
@@ -423,6 +424,8 @@ def go(todo, model, purse, workers, frozen_at=None):
             cost = row["own_cost"]
             add("runs.jsonl", {**row, "frozen": frozen_at})
             print(f"{'/'.join(map(str, job))}: {row['outcome']} {grade.verdict(row) if row['outcome'] != 'void' else row['why'][:200]} ${cost:.2f}", flush=True)
+            if row["outcome"] == "void" and LIMIT in row["why"]:
+                raise SystemExit(row["why"][-200:])
         finally:
             purse.settle(cap, cost)
 

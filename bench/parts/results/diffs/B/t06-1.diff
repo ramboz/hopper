@@ -1,0 +1,149 @@
+diff --git a/README.md b/README.md
+index ee5cde6..f45abf5 100644
+--- a/README.md
++++ b/README.md
+@@ -37,6 +37,7 @@ that time. The tests run with `pytest`.
+ | `wait leave W0001` | takes a party off it |
+ | `manifest S001` | who is booked on a sailing |
+ | `report load --from DAY --to DAY` | how full the sailings are |
++| `report routes --from DAY --to DAY` | the money taken and paid back on each route |
+ | `report cash DAY` | the money that moved on a day |
+ | `export FILE` / `import FILE` | bookings to and from CSV |
+ | `journal [--last N]` | what was done |
+@@ -68,9 +69,11 @@ frees them.
+ **Closing.** `sailing close` marks everybody who has not checked in as `no_show`, ends the waiting list and prints who is aboard. After that nothing on that sailing changes.
+ 
+ **Money.** The cash report counts money on the day it moved. Every payment and every refund is an entry of its own in the booking; entries are never altered or removed.
++`report routes` counts an amount for the route the booking was for when it moved; what is paid or given back on a move counts for the new route. Money of an imported
++booking that was moved before the import is shown as `unknown`, except refunds. The route report goes by the line-time day, the cash report by the UTC day.
+ 
+-**Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included and go by the
+-day the boat leaves. `show` prints everything we keep about a booking.
++**Lists.** Sailings are listed by the time they leave, manifests by name (ignoring case), everything else by number. In reports `--from` and `--to` are both included. `report load` goes by the
++day the boat leaves, `report routes` by the day the money moved. `show` prints everything we keep about a booking.
+ 
+ ## Files
+ 
+diff --git a/skerry/cli.py b/skerry/cli.py
+index 0106f33..f44333c 100644
+--- a/skerry/cli.py
++++ b/skerry/cli.py
+@@ -136,6 +136,10 @@ def cmd_report_load(data, now, args):
+     return reports.load(data, base.parse_day(args.first), base.parse_day(args.last))
+ 
+ 
++def cmd_report_routes(data, now, args):
++    return reports.routes(data, store.read_journal(args.data), base.parse_day(args.first), base.parse_day(args.last))
++
++
+ def cmd_report_cash(data, now, args):
+     return reports.cash(data, base.parse_day(args.day))
+ 
+@@ -229,6 +233,9 @@ def build_parser():
+     c = add(report, "load", cmd_report_load)
+     c.add_argument("--from", dest="first", metavar="DAY", required=True)
+     c.add_argument("--to", dest="last", metavar="DAY", required=True)
++    c = add(report, "routes", cmd_report_routes)
++    c.add_argument("--from", dest="first", metavar="DAY", required=True)
++    c.add_argument("--to", dest="last", metavar="DAY", required=True)
+     add(report, "cash", cmd_report_cash).add_argument("day")
+     add(commands, "export", cmd_export).add_argument("file")
+     add(commands, "import", cmd_import, changes=True).add_argument("file")
+diff --git a/skerry/reports.py b/skerry/reports.py
+index e210641..bc08fd7 100644
+--- a/skerry/reports.py
++++ b/skerry/reports.py
+@@ -1,7 +1,7 @@
+ """Lists and reports. Each returns lines of text."""
+ 
+ from skerry import bookings, sailings, store, waitlist
+-from skerry.base import show_length, show_money, show_time
++from skerry.base import line_day, show_length, show_money, show_time
+ 
+ 
+ def manifest(data, sid):
+@@ -27,6 +27,47 @@ def load(data, first, last):
+     return lines
+ 
+ 
++def _entry_routes(data, booking, history):
++    """Each money entry of a booking with the route it belongs to, from the journal lines about the booking.
++
++    A route of None means the files don't record it.
++    """
++    route = {s["id"]: s["route"] for s in data["sailings"]}
++    imported = next((figures["sailing"] for action, figures in history if action == "import"), None)
++    moves = [figures for action, figures in history if action == "change"]
++    first = imported or (moves[0]["from"] if moves else booking["sailing"])
++    # Only a move with a difference leaves an entry. A booking from before 2.0 has none for its old moves, and an imported one
++    # has entries of moves this journal never saw, so entries and moves are matched from the newest backwards.
++    targets = [move["to"] for move in moves if int(move["cents"])]
++    unmatched = sum(p["kind"] == "change" for p in booking["payments"]) - len(targets)
++    lost = imported is not None and unmatched > 0  # it was moved before the import
++    seen = 0
++    for p in booking["payments"]:
++        if p["kind"] == "refund":
++            yield p, route[booking["sailing"]]  # a cancelled booking is never moved again
++        elif p["kind"] == "change" and seen >= unmatched:
++            yield p, route[targets[seen - unmatched]]
++            seen += 1
++        else:
++            seen += p["kind"] == "change"
++            yield p, None if lost else route[first]
++
++
++def routes(data, journal, first, last):
++    """The money taken and paid back on each route from the first to the last day, in line time."""
++    history = {}
++    for line in journal:
++        _, action, subject, *figures = line.split()
++        history.setdefault(subject, []).append((action, dict(f.split("=", 1) for f in figures)))
++    sums = {s["route"]: [0, 0] for s in data["sailings"]}
++    for booking in data["bookings"]:
++        for p, route in _entry_routes(data, booking, history.get(booking["id"], [])):
++            if first <= line_day(p["at"]) <= last:
++                sums.setdefault(route, [0, 0])[p["cents"] < 0] += p["cents"]
++    names = sorted(r for r in sums if r is not None) + ([None] if None in sums else [])
++    return [f"{first} to {last}", *(f"{r or 'unknown'}  taken {show_money(sums[r][0])}  paid back {show_money(sums[r][1])}" for r in names)]
++
++
+ def cash(data, day):
+     """The money that moved on a day."""
+     moved = [p["cents"] for b in data["bookings"] for p in b["payments"] if p["at"][:10] == day]
+diff --git b/tests/test_routes.py b/tests/test_routes.py
+new file mode 100644
+index 0000000..aa7f74a
+--- /dev/null
++++ b/tests/test_routes.py
+@@ -0,0 +1,31 @@
++import json
++
++from tests.helpers import Case
++
++
++class RouteReport(Case):
++    def report(self, **options):
++        return self.ok("report", "routes", "--from", "2031-04-01", "--to", "2031-04-30", **options).splitlines()[1:]
++
++    def test_old_booking_moved_before_and_twice_after(self):
++        self.world()
++        old = {"id": "B0001", "sailing": "S004", "name": "Ada", "contact": "x", "party": {"adult": 1, "child": 0}, "vehicle": None,
++               "status": "booked", "rates": {"adult": 2000, "child": 0, "vehicle": 0}, "booked_at": "2031-04-01T09:00Z", "paid": 2000}
++        (self.data / "bookings.json").write_text(json.dumps([old]))
++        with open(self.data / "journal.log", "a") as journal:
++            journal.write("2031-04-01T09:00Z change B0001 from=S001 to=S004 cents=750\n")
++        self.ok("change", "B0001", "S002")
++        self.ok("change", "B0001", "S004")
++        self.assertEqual(self.report(), ["BRN-TRV  taken 7.50  paid back 0.00", "BRN-ULS  taken 20.00  paid back -7.50"])
++
++    def test_move_in_the_minute_of_the_import(self):
++        self.world()
++        self.book("S001", "Ada")
++        file, other = self.folder / "b.csv", self.folder / "other"
++        self.ok("export", file)
++        other.mkdir()
++        for name in ("sailings.json", "fares.json"):
++            (other / name).write_text((self.data / name).read_text())
++        self.ok("import", file, data=other)
++        self.ok("change", "B0001", "S004", data=other)
++        self.assertEqual(self.report(data=other), ["BRN-TRV  taken 7.50  paid back 0.00", "BRN-ULS  taken 12.50  paid back 0.00"])
