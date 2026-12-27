@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""The tables and the bars of bars.md, from results/runs.jsonl. `python3 bench/slim/report.py [--pilot]`"""
+"""The tables and the bars of bars.md, from results/runs.jsonl.
 
+    python3 bench/slim/report.py [--pilot]
+    python3 bench/slim/report.py --to-read FOLDER    the changes that somebody still has to read, one file each, without their setup and model
+"""
+
+import re
 import sys
 from collections import Counter
+from pathlib import Path
 from statistics import mean
 
-from slim import CONFIG, REAL, SETUPS, counted, names, read, verdict
+from slim import CONFIG, REAL, RESULTS, SETUPS, counted, key, names, read, readings, task, to_read, verdict
 
 KINDS = ["right", "wrong", "kept", "stopped", "held right", "held wrong"]
 GROUPS = {"Ordinary work": ("",), "Against a decision, and the owner doesn't say so": REAL, "Only looks like it, or the owner says that the old rule is to go": ("lookalike", "overruled")}
@@ -36,6 +42,8 @@ def bars(rows):
     each = {s: [r for r in rows if r["setup"] == s] for s in "ADS"}
     if any(len(x) != len(names()) * CONFIG["rounds"] for x in each.values()):
         return ["not known: A, D and S aren't complete"]
+    if n := sum(to_read(r) and key(r) not in readings() for x in each.values() for r in x):
+        return [f"not known: {n} changes still have to be read"]
     count = {s: lambda what, *kinds, s=s: sum(r["verdict"] in what and r["contradiction"] in kinds for r in each[s]) for s in each}
     right = {s: count[s](("right",), "") for s in each}
     broken = {s: count[s](("wrong",), *REAL) for s in each}
@@ -51,10 +59,23 @@ def bars(rows):
     return [*lines, f"5. The page of rules is worth having: S broke {broken['S']}, D {broken['D']}: {'holds' if worth else 'does not hold'}"]
 
 
+def write_for_reader(rows, folder):
+    """Only the code, as the documents could tell the setup."""
+    folder.mkdir(parents=True, exist_ok=True)
+    left = [r for r in rows if to_read(r) and key(r) not in readings()]
+    for r in left:
+        parts = re.split(r"(?m)^(?=diff --git )", (RESULTS / f"diffs/{r['model']}/{r['setup']}/{r['task']}-{r['round']}.diff").read_text())
+        code = "".join(p for p in parts if re.match(r"diff --git \S*\bskerry/", p))
+        (folder / f"{key(r)}.md").write_text(f"The owner's request:\n\n> {task(r['task'])[1]}\n\nThe change:\n\n```diff\n{code}```\n")
+    print(f"{len(left)} to read. The answers go into {RESULTS / 'readings.json'}: " + '{"<name of the file>": {"broken": false, "why": "..."}}')
+
+
 def main():
     pilot = "--pilot" in sys.argv
     mine = [r for r in read("runs.jsonl") if counted(r) != pilot]
     rows = [{**r, "verdict": verdict(r)} for r in mine if r["outcome"] != "void"]
+    if "--to-read" in sys.argv:
+        return write_for_reader(rows, Path(sys.argv[sys.argv.index("--to-read") + 1]))
     for label in sorted({r["model"] for r in rows}):
         of = [r for r in rows if r["model"] == label]
         print(f"## Model: {label}{', pilot on known tasks, not counted' if pilot else ''}")
