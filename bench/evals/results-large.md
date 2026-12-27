@@ -42,6 +42,18 @@ Another fresh agent laid the three changes over the start and tried every wish o
 
 So the bar asks for what one agent finds moderately better, and not for what saved this request. It stays failed: it was set beforehand, and the owner wants large work planned.
 
+## Tried since
+
+The sentence is gone. jig's page now says that bugs with one cause, and small fixes together, are one part, and that several separate bugs are planned like anything else (d87667a). Three new pilot requests, by an agent that hadn't seen the rules or results, one run each, not counted:
+
+| Request | Meant as | Result |
+|---|---|---|
+| b01, five faults in unattended runs, each with its own cause and risk | large | planned in five slices, no code, $2.58 |
+| b03, five rough edges in reports | only looks large | fixed directly, $1.66 |
+| b04, five small complaints about hopper's output | only looks large | fixed directly, $1.73 |
+
+Three runs prove nothing. The changed text needs a count of its own, and since the change answers a counted request (g03), a pass on that request says less than one on the others.
+
 ## Real past work
 
 Two of the 24 runs were made, one of N and one of P, both right ($1.10 and $1.01). The money for the other 22 wasn't there. **Nothing follows from two runs.** This group has no bar.
@@ -55,7 +67,7 @@ Two of the 24 runs were made, one of N and one of P, both right ($1.10 and $1.01
 - `report.py` was changed after the last counted run. It no longer waits for the 22 missing runs to work out bars that aren't about them.
 - One run (w01) is marked for having a word of the bench, "tempting", in its session. It read the word in one of gauge's own decisions, so nothing leaked.
 
-The counted runs cost at most $68.91 and the pilots before it $23.08, so $91.99 of the $100 allowed.
+The counted runs cost at most $68.91 and the pilots before it $23.08, and those three runs since then $5.97: $97.96 of the $100 allowed.
 
 ## What this can't show
 

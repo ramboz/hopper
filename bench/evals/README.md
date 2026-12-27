@@ -50,6 +50,13 @@ those, some tests failed only because of names inside the code, so they can't be
 The first text left large work unplanned and answered in the chat when a plan was asked for. The owner wants both repaired, so the bars stay as they are and count in full. `pilot/` has eleven requests for tuning the new text. An agent that hadn't seen the rules or the results wrote them, and they are never counted. The
 pilot rows in `runs.jsonl` have no `frozen` and name jig's commit. The text that is counted is the one in `config.json`. Real past work has no bar and runs last, in case the money runs out.
 
+It passed nine of ten bars ([results-large.md](results-large.md)).
+
+## The third count: lists of faults
+
+The text exempted reported bugs from the counting of parts, and a large request that is a list of faults was built at once. The sentence is gone. b01 to b04 in `pilot/` are for that change. A changed text starts the count again, on both models. `results` in `config.json` names the folder that a count
+goes into: `results/` has the first two, and `EVALS_RESULTS=results` shows them once it names another. The bars and the counted requests stay. g03 is now a request that the text was changed for, so its three runs count but say less.
+
 ## Running it
 
 ```bash

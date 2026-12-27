@@ -1,0 +1,1300 @@
+=== acceptance/fakes.py
+"""A small world for the acceptance tests of spec 004: a bare remote, the owner's clone
+(`work`), a second clone (`seed`), and fake jig, servo, host and gh programs.
+
+The fake jig reads the slice files of the folder it is run in, as the real one does. The
+fake servo quotes the slice text from its --target folder into the prompt, as the real one
+does. The fake gh serves GitHub's REST pulls endpoint; what it knows is in its docstring.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+}
+
+FAKE_JIG = r'''#!PYTHON
+import json, re, sys
+from pathlib import Path
+if sys.argv[1:] != ["status", "--json"]:
+    sys.exit(9)
+slices = []
+for path in sorted(Path("docs/specs").glob("*/slice-*.md")):
+    text = path.read_text()
+    slices.append({"id": re.search(r"^# (\d{3}-\d{2}):", text, re.M).group(1),
+                   "path": str(path),
+                   "status": re.search(r"^status: (\S+)", text, re.M).group(1)})
+print(json.dumps({"version": 1, "specs": [{"id": "001-x", "slices": slices}] if slices else []}))
+'''
+
+FAKE_SERVO = r'''#!PYTHON
+import json, shlex, sys
+from pathlib import Path
+HOME = Path(HOME_DIR)
+args = sys.argv[1:]
+with open(HOME / "servo.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\n")
+opt = lambda name: args[args.index(name) + 1]
+if args[0] == "launch":
+    goal = opt("--goal")
+    found = [p for p in Path(opt("--target")).glob("docs/specs/*/slice-*.md")
+             if f"# {goal}:" in p.read_text()]
+    if not found:
+        print(f"ready: refused (unknown_goal): no slice {goal}", file=sys.stderr)
+        sys.exit(2)
+    n = len((HOME / "runs").read_text().split()) if (HOME / "runs").exists() else 0
+    rid = f"run{n + 1}"
+    with open(HOME / "runs", "a") as f:
+        f.write(rid + "\n")
+    print(" ".join(shlex.quote(w) for w in [
+        "env", "PEGBOARD_UNATTENDED=1", f"PEGBOARD_RUN_ID={rid}",
+        "claude", "-p", found[0].read_text()]))
+elif args[:2] == ["spend", "status"]:
+    end = (HOME / "end").read_text() if (HOME / "end").exists() else "pass"
+    runs = (HOME / "runs").read_text().split() if (HOME / "runs").exists() else []
+    print(json.dumps({"runs": [{"run_id": r, "end": end} for r in runs]}))
+elif args[:2] != ["spend", "record"]:
+    sys.exit(9)
+'''
+
+FAKE_HOST = r'''#!PYTHON
+"""Runs the test's shell script in the worktree and exits with its code."""
+import json, os, subprocess, sys
+from pathlib import Path
+HOME = Path(HOME_DIR)
+if sys.argv[1:3] == ["plugin", "list"]:
+    print("[]"); sys.exit(0)
+with open(HOME / "host.jsonl", "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+script = HOME / "agent.sh"
+if script.exists():
+    os.execv("/bin/sh", ["sh", "-e", str(script)])
+'''
+
+FAKE_GH = r'''#!PYTHON
+"""GitHub's REST pulls endpoint, from prs.json. It knows
+  gh api repos/<owner>/<repo>/pulls[?head=<owner>:<branch>&state=open|closed|all&...]
+  gh api -X POST repos/<owner>/<repo>/pulls -f title= -f head= -f base= -f body= -F draft=true
+and --jq with only `.[].html_url` or `.html_url`; without --jq it prints the JSON.
+Anything else exits 9. While the file `gh-down` exists every call fails."""
+import json, sys
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+HOME = Path(HOME_DIR)
+args = sys.argv[1:]
+with open(HOME / "gh.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\n")
+if (HOME / "gh-down").exists():
+    print("error connecting to api.github.com", file=sys.stderr); sys.exit(1)
+path = HOME / "prs.json"
+prs = json.loads(path.read_text()) if path.exists() else []
+def no(why):
+    print(f"fake gh: not supported: {why}", file=sys.stderr); sys.exit(9)
+url = next((a for a in args if a.startswith(("repos/", "/repos/"))), None)
+if args[:1] != ["api"] or url is None or not urlsplit(url).path.endswith("/pulls"):
+    no(args)
+jq = args[args.index("--jq") + 1] if "--jq" in args else None
+if "POST" in args:
+    f = dict(v.split("=", 1) for k, v in zip(args, args[1:]) if k in ("-f", "-F"))
+    pr = {"number": len(prs) + 1, "html_url": f"https://github.com/acme/calc/pull/{len(prs) + 1}",
+          "state": "open", "merged_at": None, "draft": f.get("draft") == "true",
+          "title": f["title"], "body": f.get("body"), "base": {"ref": f["base"]},
+          "head": {"ref": f["head"], "sha": None}}
+    path.write_text(json.dumps(prs + [pr]))
+    print(pr["html_url"] if jq == ".html_url" else json.dumps(pr) if jq is None else no(jq))
+else:
+    q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+    state, head = q.get("state", "open"), unquote(q.get("head", "")).split(":", 1)[-1]
+    got = [p for p in prs if state in ("all", p["state"]) and head in ("", p["head"]["ref"])
+           and q.get("base", p["base"]["ref"]) == p["base"]["ref"]]
+    if jq == ".[].html_url":
+        print("\n".join(p["html_url"] for p in got))
+    elif jq is None:
+        print(json.dumps(got))
+    else:
+        no(jq)
+'''
+
+
+class World:
+    def __init__(self, tmp):
+        self.tmp, self.home, self.bin = tmp, tmp / "fakes", tmp / "fakes" / "bin"
+        self.bin.mkdir(parents=True)
+        for name, body in (("jig", FAKE_JIG), ("ready.py", FAKE_SERVO),
+                           ("claude", FAKE_HOST), ("gh", FAKE_GH)):
+            path = self.bin / name
+            path.write_text(body.replace("#!PYTHON", "#!" + sys.executable, 1)
+                            .replace("HOME_DIR", repr(str(self.home))))
+            path.chmod(0o755)
+        self.bare, self.seed, self.work = tmp / "remote.git", tmp / "seed", tmp / "work"
+        self.git("init", "-q", "--bare", "-b", "main", self.bare, cwd=tmp)
+        self.git("clone", "-q", self.bare, self.seed, cwd=tmp)
+        self.git("checkout", "-q", "-b", "main", cwd=self.seed)
+        # Real hopper repositories ignore .hopper/; the clone is otherwise clean.
+        (self.seed / ".gitignore").write_text(".hopper/\n")
+        self.save(self.seed, "start")
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+        self.git("clone", "-q", self.bare, self.work, cwd=tmp)
+
+    # -- programs --
+    def env(self, **extra):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("HOPPER_", "PEGBOARD_"))}
+        e.update(GIT_ENV, HOPPER_PASS_ENV=" ".join(GIT_ENV),
+                 PATH=f"{self.bin}{os.pathsep}{e['PATH']}", PYTHONPATH=str(ROOT))
+        e.update(extra)
+        return e
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *map(str, args)], cwd=cwd or self.work, env=self.env(),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def hopper(self, *args, timeout=60, **env):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env=self.env(**env), capture_output=True, text=True,
+                              timeout=timeout)
+
+    def run(self, *args, **env):
+        """One pass; `timeout=` limits the test, everything else is a variable."""
+        return self.hopper("run", "--once", "--host", "claude", "--budget-usd", "5", *args, **env)
+
+    # -- the project --
+    def save(self, clone, message):
+        self.git("add", "-A", cwd=clone)
+        self.git("commit", "-qm", message, cwd=clone)
+        return self.git("rev-parse", "HEAD", cwd=clone)
+
+    def write_slice(self, clone, sid, status="ready", text="the text"):
+        path = Path(clone) / "docs" / "specs" / "001-x" / f"slice-{sid[-2:]}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nstatus: {status}\n---\n\n# {sid}: Slice\n\n{text}\n")
+        return path
+
+    def push_slice(self, sid, status="ready", text="the text", pull=True):
+        """Put a slice on the remote's main; with `pull`, in the owner's folder too."""
+        self.write_slice(self.seed, sid, status, text)
+        sha = self.save(self.seed, f"slice {sid}")
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+        if pull:
+            self.git("pull", "-q", "--ff-only", "origin", "main")
+        return sha
+
+    def agent(self, script):
+        (self.home / "agent.sh").write_text(script)
+
+    def servo_end(self, end):
+        (self.home / "end").write_text(end)
+
+    # -- what happened --
+    def log(self, name):
+        path = self.home / f"{name}.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def launches(self):
+        return [c for c in self.log("servo") if c[0] == "launch"]
+
+    def agents(self):
+        return self.log("host")
+
+    def posts(self):
+        return [c for c in self.log("gh") if "POST" in c]
+
+    def lines(self):
+        """Every line of passes.jsonl."""
+        path = self.work / ".hopper" / "passes.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def claim_sha(self, sid):
+        return self.git("for-each-ref", "--format=%(objectname)", f"refs/heads/hopper/{sid}",
+                        cwd=self.bare) or None
+
+    def refs(self, where):
+        return self.git("for-each-ref", cwd=where)
+
+    def worktree(self, sid):
+        return self.work / ".hopper" / "worktrees" / sid
+
+    # -- GitHub --
+    def prs(self):
+        path = self.home / "prs.json"
+        return json.loads(path.read_text()) if path.exists() else []
+
+    def pr(self, sid, sha, state="closed", merged=True, base="main"):
+        """A pull request from hopper/<sid> whose last commit is `sha`; returns its URL."""
+        prs = self.prs()
+        url = f"https://github.com/acme/calc/pull/{len(prs) + 1}"
+        prs.append({"number": len(prs) + 1, "html_url": url, "state": state, "draft": False,
+                    "merged_at": "2026-12-20T10:00:00Z" if merged else None,
+                    "title": "t", "body": "", "base": {"ref": base},
+                    "head": {"ref": f"hopper/{sid}", "sha": sha}})
+        (self.home / "prs.json").write_text(json.dumps(prs))
+        return url
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+COMMIT = "echo built > work.txt\ngit add work.txt\ngit commit -qm 'feat: the work'\n"
+SLICE_LINE = re.compile(r"^(\d{3}-\d{2})  ([0-9a-f]{12})  (.*)$", re.M)
+
+=== acceptance/test_004_01.py
+"""Slice 004-01: a hanging agent is stopped after a time limit."""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from fakes import COMMIT, world  # noqa: F401
+
+
+def gone(pid):
+    """True once the process has ended (a zombie waiting for its parent has ended)."""
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except ProcessLookupError:
+            return True
+        except FileNotFoundError:
+            pass  # ended just now, or a system without /proc
+        time.sleep(0.05)
+    return False
+
+
+def hang(w, before="", trap=""):
+    """An agent that starts a helper program and then hangs, with the pids on file."""
+    w.push_slice("001-01")
+    w.agent(f"{before}{trap}sleep 45 & echo $! > {w.home}/helper\n"
+            f"echo $$ > {w.home}/agent\nwhile :; do sleep 45 || :; done\n")
+
+
+def pids(w):
+    return [int((w.home / n).read_text()) for n in ("agent", "helper")]
+
+
+# AC 1, 2, 4: stopped at the limit with its helpers; recorded; nothing published.
+def test_a_hanging_agent_is_stopped_and_recorded(world):
+    hang(world, before=COMMIT)
+    claimed_at = world.git("rev-parse", "HEAD")
+    began = time.monotonic()
+    r = world.run("--time-limit", "0.05", timeout=30)
+    assert 3 <= time.monotonic() - began < 10  # no waiting for the 10 seconds to pass
+    assert r.returncode == 2, r
+    assert "timed-out" in r.stdout + r.stderr and "001-01" in r.stdout + r.stderr
+    assert all(gone(pid) for pid in pids(world))
+    end = world.lines()[-1]
+    assert (end["outcome"], end["slice"], end["exit"], end["publish"], end["pr"]) == (
+        "timed-out", "001-01", None, "not-passed", None)
+    assert end["reasons"][0] == "stopped after 0.05 minutes"
+    # servo said `pass`, the work is committed, and still nothing leaves the machine.
+    assert world.claim_sha("001-01") == claimed_at and world.posts() == []
+    assert (world.worktree("001-01") / "work.txt").exists()
+    # The run cost something: its reservation is not returned.
+    assert not [c for c in world.log("servo") if c[:2] == ["spend", "record"]]
+
+
+# AC 1: an agent that ignores the polite request is killed 10 seconds later.
+def test_an_agent_that_ignores_the_request_is_killed(world):
+    hang(world, trap="trap '' TERM\n")
+    began = time.monotonic()
+    r = world.run("--time-limit", "0.05", timeout=40)
+    assert r.returncode == 2, r
+    assert time.monotonic() - began >= 12
+    assert all(gone(pid) for pid in pids(world))
+
+
+# AC 1: a helper that ignores the request is killed too, after the agent itself has ended.
+def test_a_helper_that_ignores_the_request_is_killed(world):
+    world.push_slice("001-01")
+    world.agent(f"sh -c 'trap \"\" TERM; echo $$ > {world.home}/helper; sleep 45; sleep 45' &\n"
+                f"echo $$ > {world.home}/agent\nsleep 45\n")
+    r = world.run("--time-limit", "0.05", timeout=40)
+    assert r.returncode == 2, r
+    assert all(gone(pid) for pid in pids(world))
+
+
+# AC 3: an agent that ends in time is not affected.
+def test_an_agent_that_ends_in_time_is_published(world):
+    world.push_slice("001-01")
+    world.agent(COMMIT)
+    r = world.run("--time-limit", "1")
+    assert r.returncode == 0, r
+    assert world.lines()[-1]["publish"] == "draft-opened"
+    assert world.lines()[-1]["exit"] == 0
+
+
+# AC 5: 240 minutes when nothing is given; both lines of the pass carry the limit.
+@pytest.mark.parametrize("args,limit", [((), 240), (("--time-limit", "10080"), 10080),
+                                        (("--time-limit", "0.5"), 0.5)])
+def test_the_limit_in_force_is_recorded(world, args, limit):
+    world.push_slice("001-01")
+    assert world.run(*args).returncode == 0
+    assert [(x["outcome"], x["time_limit"]) for x in world.lines()] == [
+        ("started", limit), ("launched", limit)]
+
+
+# AC 6: a bad limit does nothing.
+@pytest.mark.parametrize("bad", ["0", "-1", "", "abc", "nan", "inf", "10080.1"])
+def test_a_bad_limit_exits_2_and_does_nothing(world, bad):
+    world.push_slice("001-01")
+    r = world.run(f"--time-limit={bad}")
+    assert r.returncode == 2, r
+    assert "--time-limit" in r.stderr and "0" in r.stderr and "10080" in r.stderr
+    assert "Traceback" not in r.stderr
+    assert world.launches() == [] and world.claim_sha("001-01") is None
+
+
+# AC 7: Ctrl-C still stops the agent together with hopper. (Passes before the fix too.)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGHUP])
+def test_an_interrupt_still_stops_the_agent(world, sig):
+    hang(world)
+    p = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host", "claude",
+                          "--budget-usd", "5"], cwd=world.work, env=world.env(),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True,  # and undo an ignored SIGINT we may inherit
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    try:
+        for _ in range(400):
+            if (world.home / "agent").exists() and (world.home / "agent").read_text().strip():
+                break
+            time.sleep(0.05)
+        os.killpg(p.pid, sig)
+        p.wait(timeout=20)
+        assert gone(pids(world)[0])
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+=== acceptance/test_004_02.py
+"""Slice 004-02: only slices that are on the remote's default branch are worked on."""
+
+import sys
+
+import pytest
+
+from fakes import world  # noqa: F401
+
+
+def unpushed(w, how):
+    if how == "untracked":
+        w.write_slice(w.work, "001-01")
+    elif how == "committed":
+        w.write_slice(w.work, "001-01")
+        w.save(w.work, "local")
+    else:  # a draft on the remote, made ready only here
+        w.push_slice("001-01", status="draft")
+        w.write_slice(w.work, "001-01", status="ready")
+
+
+# AC 1: work that is not pushed is not work yet.
+@pytest.mark.parametrize("how", ["untracked", "committed", "made ready"])
+def test_an_unpushed_slice_is_not_taken(world, how):
+    unpushed(world, how)
+    r = world.hopper("next")
+    assert (r.returncode, r.stdout) == (0, "hopper: nothing ready\n"), r
+    r = world.run()
+    assert r.returncode == 0, r
+    assert world.launches() == [] and world.agents() == []
+    assert world.claim_sha("001-01") is None
+    assert world.lines()[-1]["outcome"] == "nothing-ready"
+
+
+# AC 2: a pushed slice is taken, and the agent finds its text in its folder and its prompt.
+def test_a_pushed_slice_is_taken(world):
+    world.push_slice("001-01", text="multiply two numbers")
+    r = world.hopper("next")
+    assert r.stdout == "001-01 docs/specs/001-x/slice-01.md\n", r
+    assert world.run().returncode == 0
+    (agent,) = world.agents()
+    assert "multiply two numbers" in agent["argv"][1]
+    text = (world.worktree("001-01") / "docs/specs/001-x/slice-01.md").read_text()
+    assert "multiply two numbers" in text
+
+
+# AC 3: a slice whose text here is not the pushed one is skipped, and it says so.
+@pytest.mark.parametrize("how", ["edited here", "changed there", "not pulled"])
+def test_a_slice_that_differs_is_skipped_for_the_next(world, how):
+    world.push_slice("001-02", text="second")
+    if how == "not pulled":
+        world.push_slice("001-01", pull=False)
+    else:
+        world.push_slice("001-01")
+        if how == "edited here":
+            world.write_slice(world.work, "001-01", text="another text")
+        else:
+            world.push_slice("001-01", text="another text", pull=False)
+    r = world.hopper("next", "--verbose")
+    assert r.stdout.split()[0] == "001-02", r
+    why = "001-01 differs from main on origin: pull or push it"
+    assert why in r.stderr
+    assert world.run().returncode == 0
+    assert [c[c.index("--goal") + 1] for c in world.launches()] == ["001-02"]
+    end = world.lines()[-1]
+    assert end["slice"] == "001-02" and why in end["reasons"]
+
+
+def test_only_a_differing_slice_is_nothing_ready_with_the_reason(world):
+    world.push_slice("001-01", pull=False)
+    r = world.run()
+    assert r.returncode == 0, r
+    why = "001-01 differs from main on origin: pull or push it"
+    assert world.lines()[-1]["outcome"] == "nothing-ready"
+    assert world.lines()[-1]["reasons"] == [why] and why in r.stderr
+
+
+# AC 4: other local changes, and the branch that is checked out, make no difference.
+def test_other_local_changes_do_not_matter(world):
+    world.push_slice("001-01")
+    world.git("checkout", "-q", "-b", "elsewhere")
+    (world.work / "notes.txt").write_text("mine\n")
+    (world.work / ".gitignore").write_text(".hopper/\nx\n")
+    assert world.hopper("next").stdout.split()[0] == "001-01"
+    world.push_slice("001-02", pull=False)  # the folder is behind, but not for 001-01
+    assert world.hopper("next").stdout.split()[0] == "001-01"
+
+
+# AC 5: `next` changes nothing.
+def test_next_changes_nothing(world):
+    world.push_slice("001-01")
+    world.push_slice("001-02", pull=False)
+    world.write_slice(world.work, "001-03")
+
+    def seen():
+        return (world.refs(world.work), world.refs(world.bare),
+                world.git("worktree", "list"), world.git("status", "--porcelain", "--ignored"),
+                sorted(str(p) for p in world.work.rglob("*") if ".git" not in p.parts))
+    before = seen()
+    assert world.hopper("next", "--verbose").returncode == 0
+    assert seen() == before
+
+
+# AC 6: a jig command with a path relative to the folder works, tracked or not.
+@pytest.mark.parametrize("where", [".hopper/tool", "tools"])
+def test_a_relative_jig_command_works(world, where):
+    world.push_slice("001-01")
+    tool = world.work / where
+    tool.mkdir(parents=True)
+    (tool / "jig").write_text((world.bin / "jig").read_text())
+    (tool / "jig").chmod(0o755)
+    if where == "tools":  # tracked, and on the pushed branch
+        world.save(world.work, "tool")
+        world.git("push", "-q", "origin", "HEAD:main")
+    for cmd in (f"{where}/jig", f"{sys.executable} {where}/jig"):
+        r = world.hopper("next", HOPPER_JIG=cmd)
+        assert r.stdout.split()[:1] == ["001-01"], r
+
+
+# AC 7: the remote named by --remote decides.
+def test_the_named_remote_decides(world):
+    world.push_slice("001-01")
+    other = world.tmp / "other.git"
+    world.git("init", "-q", "--bare", "-b", "main", other)
+    world.git("remote", "add", "other", other)
+    world.git("push", "-q", "other", "HEAD~1:refs/heads/main")
+    assert world.hopper("next").stdout.split()[0] == "001-01"
+    assert world.hopper("next", "--remote", "other").stdout == "hopper: nothing ready\n"
+
+=== acceptance/test_004_03.py
+"""Slice 004-03: a released slice can be run again, and the earlier work is kept."""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from fakes import COMMIT, world  # noqa: F401
+
+OLD = "hopper-old/001-01-1"
+
+
+def failed_run(w, script=COMMIT + "echo half > half.txt\nexit 1\n"):
+    w.push_slice("001-01")
+    w.agent(script)
+    assert w.run().returncode == 0
+    return w.git("rev-parse", "hopper/001-01")
+
+
+def branches(w):
+    return w.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+
+# AC 1, 2: the reported case: fail, release, run again. The old work is kept and named.
+def test_a_released_slice_runs_again_and_keeps_the_old_work(world):
+    old = failed_run(world)
+    assert world.hopper("release", "001-01").returncode == 0
+    world.agent(COMMIT)
+    r = world.run()
+    assert r.returncode == 0, r
+    end = world.lines()[-1]
+    assert (end["outcome"], end["slice"], end["publish"]) == (
+        "launched", "001-01", "draft-opened")
+    # The new run starts from the pushed branch, without the old files.
+    assert not (world.worktree("001-01") / "half.txt").exists()
+    assert world.git("rev-parse", "hopper/001-01~1") == world.git("rev-parse", "origin/main")
+    kept = world.worktree("001-01-old-1")
+    assert world.git("rev-parse", OLD) == old
+    assert world.git("rev-parse", "--abbrev-ref", "HEAD", cwd=kept) == OLD
+    assert (kept / "half.txt").read_text() == "half\n"  # not committed, and still there
+    why = f"kept the earlier work of 001-01: branch {OLD}, folder .hopper/worktrees/001-01-old-1"
+    assert why in end["reasons"] and why in r.stderr
+    assert not [x for x in world.refs(world.bare).splitlines() if "hopper-old" in x]
+
+
+# AC 1: also when the claim was deleted without hopper, as ADR-0002 allows.
+def test_a_claim_deleted_by_hand_runs_again(world):
+    failed_run(world)
+    world.git("push", "-q", "origin", ":refs/heads/hopper/001-01")
+    assert world.run().returncode == 0
+    assert world.lines()[-1]["outcome"] == "launched"
+
+
+# AC 3: the number goes up; nothing kept earlier is overwritten.
+def test_each_earlier_run_is_kept(world):
+    failed_run(world)
+    for _ in range(2):
+        assert world.hopper("release", "001-01").returncode == 0
+        assert world.run().returncode == 0
+    assert world.lines()[-1]["outcome"] == "launched"
+    assert {OLD, "hopper-old/001-01-2", "hopper/001-01"} <= set(branches(world))
+    assert all((world.worktree(n) / "half.txt").exists()
+               for n in ("001-01", "001-01-old-1", "001-01-old-2"))
+
+
+# AC 4: only one of the two is left.
+def test_the_folder_was_deleted_by_hand(world):
+    old = failed_run(world)
+    assert world.hopper("release", "001-01").returncode == 0
+    shutil.rmtree(world.worktree("001-01"))
+    assert world.run().returncode == 0
+    end = world.lines()[-1]
+    assert end["outcome"] == "launched" and world.git("rev-parse", OLD) == old
+    assert f"kept the earlier work of 001-01: branch {OLD}" in end["reasons"]
+
+
+def test_the_branch_was_deleted_by_hand(world):
+    failed_run(world)
+    assert world.hopper("release", "001-01").returncode == 0
+    world.git("checkout", "-q", "--detach", cwd=world.worktree("001-01"))
+    world.git("branch", "-q", "-D", "hopper/001-01")
+    assert world.run().returncode == 0
+    end = world.lines()[-1]
+    assert end["outcome"] == "launched"
+    assert (world.worktree("001-01-old-1") / "half.txt").exists()
+    assert ("kept the earlier work of 001-01: folder .hopper/worktrees/001-01-old-1"
+            in end["reasons"])
+
+
+# AC 5: nothing left over, nothing said or made. (Passes before the fix too.)
+def test_a_first_run_keeps_nothing(world):
+    failed_run(world)
+    assert not [b for b in branches(world) if b.startswith("hopper-old")]
+    assert not [x for x in world.lines()[-1]["reasons"] if "kept" in x]
+
+
+# AC 6: `release` itself leaves this clone as it is. (Passes before the fix too.)
+def test_release_leaves_the_local_work(world):
+    old = failed_run(world)
+    assert world.hopper("release", "001-01").returncode == 0
+    assert world.git("rev-parse", "hopper/001-01") == old
+    assert (world.worktree("001-01") / "half.txt").exists()
+
+
+# AC 7: no folder for the agent: the claim is given back, so the slice is not blocked.
+@pytest.mark.parametrize("remote_refuses", [False, True])
+def test_a_claim_without_a_run_is_given_back(world, remote_refuses):
+    world.push_slice("001-01")
+    (world.work / ".hopper").mkdir()
+    (world.work / ".hopper" / "worktrees").write_text("in the way\n")
+    if remote_refuses:
+        hook = world.bare / "hooks" / "update"
+        hook.write_text('#!/bin/sh\ncase "$3" in *[!0]*) exit 0;; esac\nexit 1\n')
+        hook.chmod(0o755)
+    r = world.run()
+    assert r.returncode == 2, r
+    end = world.lines()[-1]
+    assert end["outcome"] == "launch-failed" and world.agents() == []
+    assert [c[:2] for c in world.log("servo")][-1] == ["spend", "record"]
+    left = "the claim hopper/001-01 is still on origin: hopper release 001-01"
+    if remote_refuses:
+        assert world.claim_sha("001-01") and left in end["reasons"] and left in r.stderr
+    else:
+        assert world.claim_sha("001-01") is None and left not in end["reasons"]
+        (world.work / ".hopper" / "worktrees").unlink()
+        assert world.run().returncode == 0
+        assert world.lines()[-1]["outcome"] == "launched"
+
+
+def test_a_claim_that_moved_is_not_deleted(world):
+    old = world.git("rev-parse", "HEAD")
+    world.push_slice("001-01")
+    (world.work / ".hopper").mkdir()
+    (world.work / ".hopper" / "worktrees").write_text("in the way\n")
+    hook = world.bare / "hooks" / "post-receive"  # it moves as soon as it is made
+    hook.write_text('#!/bin/sh\nread a b ref\ncase "$a" in *[!0]*) exit 0;; esac\n'
+                    f'git update-ref "$ref" {old}\n')
+    hook.chmod(0o755)
+    assert world.run().returncode == 2
+    assert world.claim_sha("001-01") == old
+    assert ("the claim hopper/001-01 is still on origin: hopper release 001-01"
+            in world.lines()[-1]["reasons"])
+
+
+# AC 8: work that is still going on is not moved from under its agent.
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_slice_that_still_runs_here_is_not_taken(world, killed):
+    world.push_slice("001-01")
+    world.agent(f"touch {world.home}/busy\n"
+                f"while [ ! -e {world.home}/go ]; do sleep 0.1; done\n" + COMMIT)
+    first = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host",
+                              "claude", "--budget-usd", "5"], cwd=world.work, env=world.env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    try:
+        for _ in range(400):
+            if (world.home / "busy").exists():
+                break
+            time.sleep(0.05)
+        world.git("push", "-q", "origin", ":refs/heads/hopper/001-01")
+        if killed:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=20)
+            world.agent(COMMIT)
+            assert world.run().returncode == 0
+            assert world.lines()[-1]["publish"] == "draft-opened"
+            return
+        r = world.run(timeout=20)
+        assert r.returncode == 0, r
+        end = world.lines()[-1]
+        why = "001-01 is still running in this clone"
+        assert end["outcome"] == "nothing-ready" and why in end["reasons"] and why in r.stderr
+        assert len(world.agents()) == 1 and world.claim_sha("001-01") is None
+        (world.home / "go").touch()
+        first.wait(timeout=20)
+        assert world.lines()[-1]["publish"] == "claim-moved" and world.prs() == []
+    finally:
+        (world.home / "go").touch()
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=20)
+
+=== acceptance/test_004_04.py
+"""Slice 004-04: the claim of a merged pull request is shown as merged and can be released."""
+
+import pytest
+
+from fakes import SLICE_LINE, world  # noqa: F401
+
+
+def work(w, sid="001-01"):
+    """A claim with two commits; returns its commit."""
+    w.push_slice(sid)
+    w.git("checkout", "-q", "-B", "tmp", "origin/main", cwd=w.seed)
+    for name in ("one", "two"):
+        (w.seed / f"{sid}-{name}").write_text(name)
+        sha = w.save(w.seed, name)
+    w.git("push", "-q", "origin", f"tmp:refs/heads/hopper/{sid}", cwd=w.seed)
+    w.git("checkout", "-q", "main", cwd=w.seed)
+    return sha
+
+
+def squash(w, sid="001-01"):
+    """What the button on GitHub does: one new commit on main, with another id."""
+    w.git("merge", "-q", "--squash", "tmp", cwd=w.seed)
+    w.save(w.seed, f"{sid} (#1)")
+    w.git("push", "-q", "origin", "main", cwd=w.seed)
+
+
+def state(w, sid="001-01"):
+    r = w.hopper("claims")
+    assert r.returncode == 0, r
+    return next(rest for i, _, rest in SLICE_LINE.findall(r.stdout) if i == sid)
+
+
+# AC 1, 2: the reported case.
+def test_a_squash_merged_claim_is_merged_and_released(world):
+    sha = work(world)
+    squash(world)
+    url = world.pr("001-01", sha)
+    assert state(world) == f"merged {url}  slice ready"
+    r = world.hopper("release", "001-01")
+    assert (r.returncode, r.stdout) == (0, "released hopper/001-01\n"), r
+    assert world.claim_sha("001-01") is None
+
+
+# AC 1: main moved on over the same lines, so comparing files would not find the merge.
+def test_a_merged_claim_is_merged_after_main_moved_on(world):
+    sha = work(world)
+    squash(world)
+    url = world.pr("001-01", sha)
+    (world.seed / "001-01-one").write_text("changed since")
+    world.save(world.seed, "later")
+    world.git("push", "-q", "origin", "main", cwd=world.seed)
+    assert state(world) == f"merged {url}  slice ready"
+
+
+# AC 3: everything else keeps its work. (Passes before the fix too.)
+@pytest.mark.parametrize("case", ["no pull request", "closed, not merged",
+                                  "commits after the merge", "merged elsewhere"])
+def test_unmerged_work_is_still_work_and_refused(world, case):
+    sha = work(world)
+    if case == "closed, not merged":
+        world.pr("001-01", sha, merged=False)
+    elif case == "commits after the merge":
+        world.pr("001-01", world.git("rev-parse", f"{sha}~1", cwd=world.seed))
+    elif case == "merged elsewhere":
+        world.pr("001-01", sha, base="next")
+    assert state(world) == "work (2 commits)  slice ready"
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 1 and "work (2 commits)" in r.stderr, r
+    assert world.claim_sha("001-01") == sha
+
+
+# AC 4: an open pull request goes first. (Passes before the fix too.)
+def test_an_open_pull_request_goes_first(world):
+    sha = work(world)
+    world.pr("001-01", sha)
+    url = world.pr("001-01", sha, state="open", merged=False)
+    assert state(world) == f"pr {url}  slice ready"
+    assert world.hopper("release", "001-01").returncode == 1
+    assert world.claim_sha("001-01") == sha
+
+
+# AC 5: a claim without work stays `empty`. (Passes before the fix too.)
+def test_an_empty_claim_is_still_empty(world):
+    sha = world.push_slice("001-01")
+    world.git("push", "-q", "origin", "origin/main:refs/heads/hopper/001-01")
+    world.pr("001-01", sha)
+    assert state(world) == "empty  slice ready"
+
+
+# AC 6: GitHub cannot be asked: exit 2, nothing deleted. (Passes before the fix too.)
+def test_no_answer_from_github_deletes_nothing(world):
+    sha = work(world)
+    world.pr("001-01", sha)
+    (world.home / "gh-down").touch()
+    assert world.hopper("claims").returncode == 2
+    assert world.hopper("release", "001-01").returncode == 2
+    assert world.claim_sha("001-01") == sha
+
+=== acceptance/test_004_05.py
+"""Slice 004-05: a later pass publishes a passed run whose push or draft failed."""
+
+import json
+
+import pytest
+
+from fakes import COMMIT, world  # noqa: F401
+
+
+def lost(w, what):
+    """A passed run at whose end GitHub was away, for the draft only or for the push too."""
+    w.push_slice("001-01")
+    w.agent(COMMIT + f"touch {w.home}/gh-down\n"
+            + (f"mv {w.bare} {w.bare}.away\n" if what == "push" else ""))
+    r = w.run()
+    assert r.returncode == 2, r
+    if what == "push":
+        (w.tmp / "remote.git.away").rename(w.bare)
+    end = w.lines()[-1]
+    assert end["publish"] == f"{what}-failed"
+    return w.git("rev-parse", "hopper/001-01")
+
+
+def back(w):
+    (w.home / "gh-down").unlink()
+
+
+def later(w):
+    """The lines that one more pass adds, and its result."""
+    before = len(w.lines())
+    r = w.run()
+    return w.lines()[before:], r
+
+
+# AC 1, 2, 3, 6: the next pass publishes it, says so, and is a normal pass besides.
+@pytest.mark.parametrize("what", ["draft", "push"])
+def test_the_next_pass_publishes_it(world, what):
+    commit = lost(world, what)
+    assert world.lines()[-1]["commit"] == commit and world.lines()[-1]["remote"] == "origin"
+    posts = len(world.posts())
+    back(world)
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert world.claim_sha("001-01") == commit
+    (create,) = world.posts()[posts:]
+    (pr,) = world.prs()
+    assert pr["draft"] and pr["title"] == "feat: the work"
+    assert pr["head"]["ref"] == "hopper/001-01" and pr["base"]["ref"] == "main"
+    assert "Slice 001-01, servo run run1." in pr["body"] and "No person has" in pr["body"]
+    retry, own = lines
+    assert {k: retry[k] for k in ("outcome", "slice", "branch", "run_id", "commit", "publish",
+                                  "pr")} == {
+        "outcome": "published-later", "slice": "001-01", "branch": "hopper/001-01",
+        "run_id": "run1", "commit": commit, "publish": "draft-opened", "pr": pr["html_url"]}
+    assert own["outcome"] == "nothing-ready"
+    assert "001-01" in r.stdout and pr["html_url"] in r.stdout
+    assert len(world.launches()) == 1 and len(world.agents()) == 1  # nothing is run again
+    # AC 6: once is enough.
+    lines, r = later(world)
+    assert [x["outcome"] for x in lines] == ["nothing-ready"] and len(world.prs()) == 1
+
+
+# AC 3: the pass still does its own work.
+def test_the_pass_goes_on_with_the_next_slice(world):
+    lost(world, "draft")
+    back(world)
+    world.push_slice("001-02")
+    world.agent(COMMIT)
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert [(x["outcome"], x["slice"]) for x in lines] == [
+        ("published-later", "001-01"), ("started", "001-02"), ("launched", "001-02")]
+    assert len(world.prs()) == 2
+
+
+# AC 4: still away: recorded, exit 2, and tried again by the pass after it.
+def test_it_is_tried_until_it_works(world):
+    lost(world, "draft")
+    for _ in range(2):
+        lines, r = later(world)
+        assert r.returncode == 2, r
+        assert [(x["outcome"], x["publish"]) for x in lines] == [
+            ("published-later", "draft-failed"), ("nothing-ready", None)]
+        assert "001-01" in r.stderr and lines[0]["reasons"]
+    back(world)
+    lines, r = later(world)
+    assert r.returncode == 0 and lines[0]["publish"] == "draft-opened"
+
+
+# AC 5: the owner was first, whatever became of that pull request.
+@pytest.mark.parametrize("state,merged", [("open", False), ("closed", False), ("closed", True)])
+def test_a_pull_request_opened_by_hand_is_enough(world, state, merged):
+    commit = lost(world, "draft")
+    url = world.pr("001-01", commit, state=state, merged=merged)
+    back(world)
+    posts = len(world.posts())
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert (lines[0]["publish"], lines[0]["pr"]) == ("draft-exists", url)
+    assert len(world.posts()) == posts
+    assert [x["outcome"] for x in later(world)[0]] == ["nothing-ready"]
+
+
+# AC 5 before AC 7: merged by hand, and the branch deleted as GitHub offers to.
+def test_a_merged_pull_request_whose_branch_is_gone(world):
+    commit = lost(world, "draft")
+    url = world.pr("001-01", commit)
+    world.git("push", "-q", "origin", ":refs/heads/hopper/001-01")
+    world.push_slice("001-01", status="done")
+    back(world)
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert (lines[0]["publish"], lines[0]["pr"]) == ("draft-exists", url)
+
+
+# AC 1: it goes to the remote of its own pass.
+def test_another_remote_does_not_end_it(world):
+    lost(world, "draft")
+    back(world)
+    other = world.tmp / "other.git"
+    world.git("init", "-q", "--bare", "-b", "main", other)
+    world.git("remote", "add", "other", other)
+    world.git("push", "-q", "other", "HEAD~1:refs/heads/main")
+    before = len(world.lines())
+    assert world.run("--remote", "other").returncode == 0
+    assert world.lines()[before]["publish"] == "draft-opened"
+    assert world.git("for-each-ref", "refs/heads/hopper", cwd=other) == ""
+
+
+# AC 7: the claim is gone or has moved, or the branch here is no longer the judged commit.
+@pytest.mark.parametrize("what,change", [("draft", "released"), ("draft", "moved"),
+                                         ("push", "moved"), ("push", "commit added here")])
+def test_what_changed_since_is_not_published(world, what, change):
+    lost(world, what)
+    back(world)
+    if change == "released":
+        world.git("push", "-q", "origin", ":refs/heads/hopper/001-01")
+        world.push_slice("001-01", status="done")
+    elif change == "moved":
+        world.git("commit", "-q", "--allow-empty", "-m", "other", cwd=world.seed)
+        world.git("push", "-q", "-f", "origin", "HEAD:refs/heads/hopper/001-01", cwd=world.seed)
+    else:
+        world.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=world.worktree("001-01"))
+    before = world.claim_sha("001-01")
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert (lines[0]["outcome"], lines[0]["publish"], lines[0]["pr"]) == (
+        "published-later", "claim-moved", None)
+    assert lines[0]["reasons"] and "001-01" in r.stderr
+    assert world.prs() == [] and world.claim_sha("001-01") == before
+    assert [x["outcome"] for x in later(world)[0]] == ["nothing-ready"]
+
+
+# AC 8: runs that did not pass, and lines without a commit, are left alone.
+# (Passes before the change too.)
+def test_a_run_that_did_not_pass_is_never_published(world):
+    world.push_slice("001-01")
+    world.agent(COMMIT)
+    world.servo_end("plateau")
+    assert world.run().returncode == 0
+    lines, r = later(world)
+    assert [x["outcome"] for x in lines] == ["nothing-ready"] and world.prs() == []
+
+
+def test_an_old_line_without_a_commit_is_left_alone(world):
+    lost(world, "draft")
+    back(world)
+    path = world.work / ".hopper" / "passes.jsonl"
+    old = [{k: v for k, v in x.items() if k != "commit"} for x in world.lines()]
+    path.write_text("".join(json.dumps(x) + "\n" for x in old))
+    lines, r = later(world)
+    assert r.returncode == 0, r
+    assert [x["outcome"] for x in lines] == ["nothing-ready"] and world.prs() == []
+
+=== docs/decisions/adr-0004-later-pass-publishes.md
+---
+status: proposed
+---
+
+# ADR-0004: a later pass publishes a passed run whose push or draft failed
+
+Proposed on 2026-12-27. It would replace
+[ADR-0003](adr-0003-publish-passed-runs-as-drafts.md), which stays in force until the owner
+accepts this.
+
+## Context
+
+ADR-0003 has hopper push a passed run and open a draft right after the run, and says:
+"There is no retry. The claim stops later passes from taking the slice, so after a failed
+push or draft the work waits for a person." It also decided against a later pass publishing
+finished runs, because a pass would handle other slices than its own and would have to find
+and match earlier runs. It named this as a risk and accepted it for v0.
+
+In use, GitHub was down just as a run finished. The work was done, paid for and passed, no
+draft was opened, and every later pass said only `nothing-ready`. Nobody is there at night,
+which is when hopper runs.
+
+## Decision
+
+Everything ADR-0003 decided stays, except that there is a retry:
+
+- hopper waits for the command, and publishes only a run that exited 0, that servo recorded
+  as `pass`, and whose worktree was clean.
+- It pushes the claim branch with a normal push, never forced, and opens one draft to the
+  default branch. It never marks one ready, approves or merges it, or pushes to the default
+  branch.
+- **New:** when the push or the draft failed, that pass records the commit. Each later pass
+  in the same clone first tries to publish exactly that commit, until it works, a pull
+  request for it exists, or the claim has moved or is gone. It never runs the agent again.
+
+The two objections of ADR-0003 are met by the record: `.hopper/passes.jsonl` names the
+slice, branch, run and commit, so nothing has to be searched for or guessed.
+
+## Options rejected
+
+- **Try again for some minutes within the same pass.** An outage can last longer, and the
+  pass and its schedule would hang on it.
+- **A command for the owner, `hopper publish 001-01`.** It keeps ADR-0003 as it is, but
+  the work still waits for a person, which is the complaint.
+- **Launch detached and let later passes publish every run.** More than is needed; the
+  reasons ADR-0003 gives against it still hold.
+
+## Consequences
+
+- An outage costs one interval of the schedule and no work.
+- A pass can now publish a slice that it didn't run. Agent commits may reach the remote
+  some time after the run, if the owner hasn't released the claim meanwhile.
+- A draft that GitHub refuses for good makes every pass exit 2 until someone opens it by hand
+  or releases the claim. That is meant: it should be noticed.
+- A pass killed while it waits still leaves a run that is never published, as before.
+
+=== docs/specs/004-unattended-nights/slice-01-time-limit.md
+---
+status: ready
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: Fix: a hanging agent keeps hopper waiting for good
+
+`hopper run --once` gets `--time-limit MINUTES`.
+
+## Acceptance Criteria
+
+1. When the agent still runs after the limit, hopper asks it and every program in its
+   process group to end (SIGTERM), and kills what is left 10 seconds later (SIGKILL), also when
+   only a helper program is left. It doesn't wait longer than it must. With
+   `--time-limit 0.05` an agent that hangs is gone after about 3 seconds, and one that
+   ignores the request after about 13. hopper then ends too.
+2. That pass exits 2, names the slice and `timed-out` in its output, and writes its end
+   line with `outcome` `timed-out`, `exit` null, `publish` `not-passed`, `pr` null, and
+   `stopped after 0.05 minutes` as the first reason.
+3. An agent that ends before the limit is treated as today: with a limit of 1 minute, a run
+   that passes at once is published as a draft and exits 0.
+4. From a run that was stopped nothing is pushed or opened, even if it made commits and
+   servo recorded `pass`. The claim, the worktree and servo's reserved spend stay as they are.
+5. Without the option the limit is 240 minutes. The `started` line and the end line carry
+   the limit in minutes as the number `time_limit`: 240 by default, 0.5 for `0.5`, 10080 for
+   `10080`.
+6. The limit is a number above 0 and at most 10080 (a week). For `0`, `-1`, an empty value,
+   `abc`, `nan`, `inf` and `10080.1` hopper exits 2 with a message that names
+   `--time-limit` and the range, and asks servo for nothing and claims nothing.
+7. Ctrl-C on a waiting hopper, or closing its terminal (SIGHUP), still stops the agent too.
+
+=== docs/specs/004-unattended-nights/slice-02-pushed-only.md
+---
+status: ready
+tests: acceptance/test_004_02.py
+---
+
+# 004-02: Fix: an agent is sent off without the text of its slice
+
+`hopper next` and `hopper run` take their work from the tip of the remote's default branch,
+which is where the agent starts.
+
+## Acceptance Criteria
+
+1. A slice that is `ready` only in the folder is not taken: a new file that is not
+   committed, one that is committed but not pushed, and one that is `draft` on the pushed
+   branch and `ready` here. `next` prints `hopper: nothing ready`; `run` exits 0, records
+   `nothing-ready`, and neither asks servo nor claims.
+2. A slice that is `ready` on the pushed branch, with the same file in the folder, is taken
+   as today. Its text is in the agent's prompt and in the agent's folder.
+3. A slice that is `ready` on the pushed branch and unclaimed, but whose file in the folder
+   is missing or has other content, is skipped for the next one. The reason is
+   `001-01 differs from main on origin: pull or push it`, with the slice, default branch and
+   remote it is about. `next --verbose` and `run` print it on stderr, and `run` puts it in the
+   `reasons` of its end line. If nothing else is ready, `run` records `nothing-ready` with that
+   reason and exits 0.
+4. The branch checked out in the folder, commits it lacks, and changes to other files make
+   no difference.
+5. `hopper next` changes nothing: no file, ref, list of worktrees or status, in the clone or
+   on the remote.
+6. A `HOPPER_JIG` with a path relative to the folder still works, whether git tracks that
+   file or not: `.hopper/tool/jig` and `python3 .hopper/tool/jig`.
+7. The default branch is that of the remote given with `--remote`: a slice pushed to `origin`
+   only is taken with `origin` and not with `--remote other`.
+
+## For the builder
+
+`jig status` may read git history, so give it a checkout and not a bare copy of the files.
+`docs/specs/...` paths in the output stay as they are.
+
+=== docs/specs/004-unattended-nights/slice-03-run-again.md
+---
+status: ready
+tests: acceptance/test_004_03.py
+---
+
+# 004-03: Fix: a released slice can't be run again
+
+## Acceptance Criteria
+
+1. After a failed run and `hopper release 001-01`, the next pass claims and launches 001-01
+   in a fresh `.hopper/worktrees/001-01` on a fresh `hopper/001-01` from the pushed default
+   branch. The same holds if the claim was deleted on the remote without hopper.
+2. The earlier work is kept, uncommitted files too: its branch is now
+   `hopper-old/001-01-1`, checked out in `.hopper/worktrees/001-01-old-1`. The pass prints on
+   stderr, and has in the `reasons` of its end line:
+   `kept the earlier work of 001-01: branch hopper-old/001-01-1, folder .hopper/worktrees/001-01-old-1`.
+   Nothing named `hopper-old` reaches the remote.
+3. The number at the end is the first for which neither the branch nor the folder exists: a
+   second time it is 2, and what was kept as 1 is untouched.
+4. If only the branch is left, it is kept and the reason ends after the branch:
+   `kept the earlier work of 001-01: branch hopper-old/001-01-1`. If only the folder is left,
+   it is kept and the reason is
+   `kept the earlier work of 001-01: folder .hopper/worktrees/001-01-old-1`.
+5. A first run keeps nothing and says nothing of it.
+6. `hopper release` itself leaves the local branch and folder alone, as today.
+7. If the pass has claimed the slice and then can't make the agent's folder, it gives the
+   claim back: it deletes the remote branch, only if that is still the commit it claimed. The
+   pass still ends as `launch-failed` with exit 2 and returns servo's reservation, and
+   the next pass can take the slice. If the branch is not deleted, because it moved or the
+   remote refuses, stderr and the reasons have
+   `the claim hopper/001-01 is still on origin: hopper release 001-01`.
+8. While a pass in this clone still waits for its agent on 001-01, no other pass here takes
+   001-01, even if its claim was released: its folder and branch stay as they are, and it is
+   skipped for the next slice with the reason `001-01 is still running in this clone`, on
+   stderr and in `reasons`. If nothing else is ready the outcome is `nothing-ready`, exit 0.
+   A pass that was killed doesn't block the slice.
+
+=== docs/specs/004-unattended-nights/slice-04-merged-claims.md
+---
+status: ready
+tests: acceptance/test_004_04.py
+---
+
+# 004-04: Fix: the claim of a squash-merged pull request can't be released
+
+A claim is **merged** when GitHub has a merged pull request from its branch into the default
+branch whose last commit is the claim's commit. A claim whose commits are all in the default branch
+already, as after an ordinary merge, is **empty** as today, whatever GitHub says.
+
+## Acceptance Criteria
+
+1. `hopper claims` shows such a claim as `merged <url>`, with the pull request's address:
+   `001-01  0123456789ab  merged https://github.com/acme/calc/pull/1  slice ready`. It stays
+   so when the default branch later changes the same files.
+2. `hopper release 001-01` deletes it as it does an empty one: exit 0, `released hopper/001-01`.
+3. These are still `work (2 commits)`, and `release` refuses them with exit 1: no pull
+   request; one closed without merging; one merged before the claim's last commit was
+   added; one merged into another branch than the default one.
+4. An open pull request goes first: the claim is `pr <url>` and is not released, even if an
+   earlier one was merged.
+5. A claim without commits of its own is still `empty`.
+6. If GitHub can't be asked, `claims` and `release` exit 2 and nothing is deleted.
+
+## For the builder
+
+The fake `gh` of the acceptance tests answers only the REST `pulls` list with `head`, `base`
+and `state`, as JSON, and `--jq` only for `.[].html_url`. See `acceptance/fakes.py`.
+
+=== docs/specs/004-unattended-nights/slice-05-publish-later.md
+---
+status: draft
+tests: acceptance/test_004_05.py
+---
+
+# 004-05: A later pass publishes what an outage held back
+
+Draft until the owner accepts [ADR-0004](../../decisions/adr-0004-later-pass-publishes.md).
+
+## Open question
+
+May a later pass publish an earlier run of this clone that servo passed? ADR-0003 says no.
+
+## Acceptance Criteria
+
+1. The end line of a pass whose `publish` is `draft-failed` or `push-failed` carries the
+   agent's last commit as `commit` and the remote's name as `remote`. The next `hopper run --once` publishes that commit
+   before it looks for work, also when nothing is ready: it pushes the claim branch with a
+   normal push if it isn't there yet, and opens the draft with the title, base and text it would
+   have had. It uses that remote, whatever `--remote` this pass has, and launches nothing
+   again for it.
+2. For this it writes a line of its own with `outcome` `published-later`, the `slice`,
+   `branch`, `run_id` and `commit` of the earlier pass, `publish` `draft-opened` and `pr`, and
+   prints the slice and the address.
+3. The pass then does its own work as usual, with its own lines, and exits 0 if both went well.
+4. If it fails again, the line has `draft-failed` or `push-failed` and the reason, the pass
+   goes on with its own work and exits 2, and the next pass tries again.
+5. If GitHub has a pull request from that branch with that commit as its last, whether open,
+   closed or merged, none is opened: the line has `draft-exists` and its address. This goes
+   before criterion 7: it holds too when the branch was deleted after the merge.
+6. A run is tried no more once a line for it has `draft-opened`, `draft-exists` or
+   `claim-moved`.
+7. Nothing is published, the line has `claim-moved` with a reason, which is also on stderr,
+   and the exit code isn't affected, when: the claim is gone from the remote; it holds
+   another commit than the one claimed or the one to publish; or the branch still has to be
+   pushed and here is no longer at that commit, for instance because someone added one.
+8. Runs that ended with any other `publish` are never published later, and neither are
+   lines without a `commit`, which hopper wrote before this slice.
+
+## For the builder
+
+The fake `gh` knows only what `acceptance/fakes.py` lists.
+
+=== docs/specs/004-unattended-nights/spec.md
+---
+status: ready
+---
+
+# 004: Nights without a rescue
+
+## Why
+
+The owner runs `hopper run --once` on a schedule overnight and has to rescue it. Five
+faults, each with its own cause:
+
+| What the owner sees | Cause | Slice |
+| --- | --- | --- |
+| A hanging agent keeps hopper waiting for good | the wait has no limit | 004-01 |
+| An agent is sent off without its slice | the queue is read from the files in the folder, but the agent starts from the pushed branch | 004-02 |
+| After a release: "a branch named 'hopper/001-01' already exists", and claimed again | the branch and folder of the earlier run are in the way, and the claim is made before that shows | 004-03 |
+| A squash-merged claim is "work (2 commits)" and can't be released | only commits are compared, and a squash makes a new one | 004-04 |
+| A draft lost to an outage is never opened | nothing tries again (ADR-0003) | 004-05 |
+
+## Slices, in order
+
+1. 004-01: a hanging agent is stopped after a time limit
+2. 004-02: only pushed slices are worked on
+3. 004-03: a released slice can be run again
+4. 004-04: a merged claim is recognised and can be released
+5. 004-05: a later pass publishes what an outage held back. **Draft**: it goes against
+   ADR-0003 ("There is no retry") and waits for the owner's yes to
+   [ADR-0004](../../decisions/adr-0004-later-pass-publishes.md).
+
+None needs another. Each one also brings `README.md` and `skills/hopper/SKILL.md` up to
+date where they describe what it changes.
+
+## Decisions
+
+- ADR-0003 says hopper waits for the command and "does not watch, steer or resume the
+  run". A fixed limit on the wait (004-01) is read as keeping that: hopper looks at the
+  clock, not at what the agent does, and publishes nothing from a run it stopped.
+- ADR-0003 says failed work stays in the local worktree. 004-03 therefore keeps earlier
+  work under another name, and never deletes it.
+
+## Choices made here (say so if one is wrong)
+
+- The limit is 240 minutes unless `--time-limit` says otherwise. A pass that hit it exits 2,
+  because a person has to look; its claim stays, as after any failed run.
+- servo reads the slice and the approval from the owner's folder, so hopper can't hand it
+  the pushed text. A slice whose file differs between folder and pushed branch is skipped
+  with a reason. hopper never pulls by itself.
+- When the agent's folder can't be made, the claim is given back (004-03). If the cause
+  stays, every pass fails on that slice with exit 2 until someone removes it. The leftover
+  claim of today lets later slices go on, but blocks this one without a word.
+- Whether a claim was merged is asked of GitHub, as for open pull requests, and not
+  guessed by comparing files.
+
+## Not in this spec
+
+- A limit on other programs that could hang: `git`, `gh`, `jig` and servo.
+- Releasing claims automatically, and deleting kept work. The owner removes
+  `hopper-old/...` branches and folders when they like.
+- `hopper claim` by hand doesn't check whether the slice is pushed, and `hopper claims`
+  goes on showing the slice status from the folder.
+- `hopper release` doesn't look at the slice's status. A merged slice that is still
+  `ready` on the default branch is offered again after its release, as today.
+
+## Where it ends: these cases don't count against a slice
+
+- 004-01: a program that the agent moved out of its process group (`setsid`) may survive.
+  A computer that sleeps may count its sleep or not. hopper itself being killed with
+  SIGTERM or SIGKILL behaves as today.
+- 004-02: only the slice's own file is compared, not `spec.md` or anything it links to.
+  Line endings that git converts at checkout are no difference. A push to the default
+  branch in the seconds between choosing and claiming is not noticed. Started in a
+  subfolder that doesn't exist on the pushed branch, hopper may exit 2.
+- 004-03: a worktree the owner locked, or the claim branch checked out in another folder
+  than `.hopper/worktrees/<NNN-MM>`, may still end as `launch-failed`, with the claim given
+  back (criterion 7). An agent that outlives its killed hopper isn't looked for.
+- 004-04: a pull request from a fork, one merged by pushing without GitHub's button, and
+  more than 30 pull requests from one branch: the claim is `work`, as today.
+- 004-05: two passes in one clone at the same moment may both try; GitHub refuses the
+  second draft, and the pass after that finds the first. A claim released and taken again
+  at the same commit by another computer can't be told from the old one. A run is only
+  published by the clone it ran in, since the record is there.
+
