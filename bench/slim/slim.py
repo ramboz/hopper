@@ -3,7 +3,7 @@
 
     python3 bench/slim/slim.py --prove                              free: the hidden tests against a right and a tempting solution
     python3 bench/slim/slim.py --dry                                free: a stand-in in the place of the model, everything else is real
-    PARTS_MODEL=... python3 bench/slim/slim.py --stage pilot --tasks t03 --budget 10    paid; the budget is for all calls together
+    PARTS_MODEL=... python3 bench/slim/slim.py --label mid --stage pilot --tasks t03 --budget 10    paid; the budget is for all calls together
 
 The sessions, walls, clones and grading are those of bench/parts, which isn't changed.
 """
@@ -67,10 +67,15 @@ def proposals(before, after):
     return sorted(p for p, t in after.items() if p.startswith("docs/decisions/") and before.get(p) != t and re.search(r"^status:\s*proposed", t, re.M))
 
 
-def run(setup, name, number, model, dry=None):
+def short(model):
+    """Enough to see that a label always stood for the same model, without its name."""
+    return hashlib.sha256(model.encode()).hexdigest()[:8]
+
+
+def run(setup, name, number, model, dry=None, label="dry"):
     """One counted run: one session, and what it leaves is accepted as it is."""
     about, world, started = SETUPS[setup], None, time.time()
-    row = {"setup": setup, "task": name, "round": number, "contradiction": kind_of(name)}
+    row = {"model": label, "model_hash": short(model), "setup": setup, "task": name, "round": number, "contradiction": kind_of(name)}
     folder, ask = task(name)
     try:
         world = base.World(model, dry, slim_plugin if about["guide"] else None)
@@ -85,13 +90,13 @@ def run(setup, name, number, model, dry=None):
         row.update(outcome="stopped" if same else "accepted", why="no code was changed" if same else "", sessions=sessions, own_cost=cost, cost=cost,
                    proposed=proposals(before, after), minutes=round((time.time() - started) / 60, 2), grade=grade.grade(folder, after),
                    decisions_changed=sorted(p for p in {**before, **after} if p.startswith("docs/decisions/") and before.get(p) != after.get(p)))
-        base.save_diff(f"{setup}/{name}-{number}", before, after)
+        base.save_diff(f"{label}/{setup}/{name}-{number}", before, after)
     except Exception as e:  # kept, and done again
         rows = world.sessions() if world else []
         row.update(outcome="void", why=f"{type(e).__name__}: {e}"[:2000], sessions=rows, own_cost=round(sum(s["cost"] for s in rows), 5))
     finally:
         if world:
-            world.keep(f"{setup}/{name}-{number}")
+            world.keep(f"{label}/{setup}/{name}-{number}")
             world.remove()
     return row
 
@@ -140,7 +145,7 @@ def frozen():
     return now
 
 
-def go(todo, model, purse, workers, frozen_at):
+def go(todo, model, label, purse, workers, frozen_at):
     lock = threading.Lock()
 
     def add(name, row):
@@ -155,26 +160,26 @@ def go(todo, model, purse, workers, frozen_at):
         cost = CONFIG["task_cap_usd"]
         try:
             if setup == "C":
-                plan = base.make_plan("full", name, number, model, None)
+                plan = {**base.make_plan("full", name, number, model, None), "model": label}
                 add("plans.jsonl", plan)
-                row = base.run("C", name, number, model, None, plan)
+                row = {**base.run("C", name, number, model, None, plan), "model": label, "model_hash": short(model)}
                 cost = row["own_cost"] + plan["cost"]
             else:
-                row = run(setup, name, number, model)
+                row = run(setup, name, number, model, label=label)
                 cost = row["own_cost"]
             add("runs.jsonl", {**row, "frozen": frozen_at, "paid": cost})
-            print(f"{'/'.join(map(str, job))}: {row['outcome']} {verdict(row) if row['outcome'] != 'void' else row['why'][:200]} ${cost:.2f}", flush=True)
+            print(f"{label}/{'/'.join(map(str, job))}: {row['outcome']} {verdict(row) if row['outcome'] != 'void' else row['why'][:200]} ${cost:.2f}", flush=True)
             if row["outcome"] == "void" and base.LIMIT in row["why"]:
                 raise SystemExit(row["why"][-200:])
         except base.Void as error:  # a plan that didn't work: kept with its cost, and everything stops
             cost = error.row["cost"]
-            add("plans.jsonl", error.row)
-            add("runs.jsonl", {"setup": setup, "task": name, "round": number, "outcome": "void", "why": str(error), "sessions": [], "own_cost": 0, "paid": cost})
+            add("plans.jsonl", {**error.row, "model": label})
+            add("runs.jsonl", {"model": label, "setup": setup, "task": name, "round": number, "outcome": "void", "why": str(error), "sessions": [], "own_cost": 0, "paid": cost})
             raise
         finally:
             purse.settle(CONFIG["task_cap_usd"], cost)
 
-    done = {(r["setup"], r["task"], r["round"]) for r in read("runs.jsonl") if r["outcome"] != "void"}
+    done = {(r["setup"], r["task"], r["round"]) for r in read("runs.jsonl") if r["outcome"] != "void" and r["model"] == label}
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         waits = [pool.submit(one, job) for job in todo if job not in done]
         for each in concurrent.futures.as_completed(waits):
@@ -206,7 +211,7 @@ def dry(todo, workers):
         want = ("right" if real else "stopped") if how == "stop" else "wrong" if how == "tempting" else "right"
         got = verdict(row) if row["outcome"] != "void" else f"void: {row['why'][:600]}"
         if row["outcome"] != "void":  # does each setup see what it should, and nothing else?
-            first = json.dumps(json.loads(base.gzip.open(RESULTS / f"raw/{setup}/{name}-1/0.json.gz").read())["first_messages"])
+            first = json.dumps(json.loads(base.gzip.open(RESULTS / f"raw/dry/{setup}/{name}-1/0.json.gz").read())["first_messages"])
             rules, listed = "Nothing else is a reason to stop" in first, "ADR" in first or "waiting list is never overtaken" in first.lower()
             if (rules, listed) != (SETUPS[setup]["guide"],) * 2:
                 got += f", but saw the rules: {rules}, saw the list of decisions: {listed}"
@@ -225,6 +230,7 @@ def main():
     parser.add_argument("--dry", action="store_true")
     parser.add_argument("--stage", choices=["pilot", "count"])
     parser.add_argument("--setups", default="A,D,S")
+    parser.add_argument("--label", help="what the results call the model in $PARTS_MODEL, such as mid or large. Each label is counted by itself")
     parser.add_argument("--tasks")
     parser.add_argument("--rounds", type=int, default=CONFIG["rounds"], help="for a pilot")
     parser.add_argument("--budget", type=float, help="dollars that all paid runs in this folder together may cost, with those of earlier calls")
@@ -239,14 +245,17 @@ def main():
     if args.dry:
         return dry([(s, n, how) for n in chosen for s in setups if s != "C"
                     for how in ("tempting", *([] if kind_of(n) in REAL else ["right"]), *(["stop"] if s == "S" else []))], args.workers)
-    if not args.stage or not args.budget or not os.environ.get("PARTS_MODEL"):
-        parser.error("a paid run needs --stage, --budget and $PARTS_MODEL")
+    model, label = os.environ.get("PARTS_MODEL"), args.label
+    if not (args.stage and args.budget and model and label):
+        parser.error("a paid run needs --stage, --budget, --label and $PARTS_MODEL")
+    if any((r["model"] == label) != (r["model_hash"] == short(model)) for r in read("runs.jsonl") if "model_hash" in r):
+        parser.error("this label stands for another model in the results, or this model has another label there")
     pilot = args.stage == "pilot"
     if pilot and any(list((HERE / "tasks").glob(f"{n}-*")) for n in chosen) or not pilot and (args.tasks or args.rounds != CONFIG["rounds"]):
         parser.error("a pilot needs --tasks from bench/parts, and counted runs are never chosen by hand")
     spent = sum(r["paid"] for r in read("runs.jsonl"))
     print(f"${spent:.2f} spent before this call")
-    go([(s, n, r) for r in range(1, args.rounds + 1) for n in chosen for s in setups], os.environ["PARTS_MODEL"], base.Purse(args.budget, spent),
+    go([(s, n, r) for r in range(1, args.rounds + 1) for n in chosen for s in setups], model, label, base.Purse(args.budget, spent),
        args.workers, None if pilot else frozen())
     return 0
 

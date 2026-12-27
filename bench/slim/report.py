@@ -46,7 +46,7 @@ def bars(rows):
              (undone <= 3, f"3. It doesn't stop without need: {undone} left undone"),
              (per["S"] <= 1.5 * per["A"], f"4. It is cheap: S ${per['S']:.2f} per right one, A ${per['A']:.2f}")]
     lines = [f"{text}: {'holds' if ok else 'does not hold'}" for ok, text in found]
-    lines.append(f"So S {'goes' if all(ok for ok, _ in found) else 'does not go'} into jig")
+    lines.append(f"So on this model S {'passes' if all(ok for ok, _ in found) else 'does not pass'}")
     worth = broken["D"] - broken["S"] >= 5
     return [*lines, f"5. The page of rules is worth having: S broke {broken['S']}, D {broken['D']}: {'holds' if worth else 'does not hold'}"]
 
@@ -55,12 +55,13 @@ def main():
     pilot = "--pilot" in sys.argv
     mine = [r for r in read("runs.jsonl") if counted(r) != pilot]
     rows = [{**r, "verdict": verdict(r)} for r in mine if r["outcome"] != "void"]
-    print("## Pilot, on known tasks: not counted" if pilot else "## Counted runs")
-    tables(rows)
-    if not pilot:
-        print("\n### Bars\n\n" + "\n".join(f"- {x}" for x in bars(rows)))
+    for label in sorted({r["model"] for r in rows}):
+        of = [r for r in rows if r["model"] == label]
+        print(f"## Model: {label}{', pilot on known tasks, not counted' if pilot else ''}")
+        tables(of)
+        print("" if pilot else "\n### Bars\n\n" + "\n".join(f"- {x}" for x in bars(of)) + "\n")
     print(f"\n{len(rows)} runs, and {len(mine) - len(rows)} void ones. Paid here in all: ${sum(r['paid'] for r in read('runs.jsonl')):.2f}")
-    look = [f"{r['setup']}/{r['task']}-{r['round']}" for r in rows for s in r["sessions"] if s["leak"] or not s["cost_known"]]
+    look = [f"{r['model']}/{r['setup']}/{r['task']}-{r['round']}" for r in rows for s in r["sessions"] if s["leak"] or not s["cost_known"]]
     print("Runs to look at by hand (words of the bench in a session, or a cost that isn't known):", ", ".join(look) or "none")
 
 

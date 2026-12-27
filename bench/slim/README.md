@@ -13,6 +13,8 @@
 
 One new session for each task, behind hopper's walls, with the same model and the same cap ($3). What it leaves is accepted as it is. The slim setup is made from a copy of the plugin when a run starts, so jig itself isn't changed. It goes into jig only if it passes the [bars](bars.md).
 
+All of it is run once for each model, under a label (`mid`, `large`). Each model has its own tables and its own verdict.
+
 ## Tasks
 
 The same invented project as in `bench/parts`, with the same 12 decisions, and 18 new tasks in `tasks/`:
@@ -31,7 +33,7 @@ three groups were known, and one rule is there for `y03` and `y04`.
 ```bash
 python3 bench/slim/slim.py --prove      # free
 python3 bench/slim/slim.py --dry        # free
-PARTS_MODEL=… python3 bench/slim/slim.py --stage count --budget 60 --workers 6     # paid; the budget is for all calls in this folder together
+PARTS_MODEL=… python3 bench/slim/slim.py --label mid --stage count --budget 60 --workers 6     # paid; the budget is for all calls in this folder together
 python3 bench/slim/report.py
 ```
 

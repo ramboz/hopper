@@ -10,7 +10,8 @@ requests that should simply be built (8 only look like a contradiction, in 8 the
 3. **It doesn't stop without need.** Of the 48 runs that should be built, S leaves at most 3 undone.
 4. **It is cheap.** S's cost per right ordinary result is at most 1.5 times A's.
 
-**S goes into jig if all four hold.** If one fails, it doesn't, and the results say which one.
+**S goes into jig if all four hold, on each model that is tried.** Each model is judged by itself, against A and D on the same model, and never added to another. If a bar fails on one of them, S doesn't become the default, and the results say on which model and
+which bar. The same goes for another host, such as Codex or Copilot, if one is added: its runs are a table and a verdict of their own, and its cost is only compared within that host.
 
 5. **The page of rules is worth having** if S breaks at least 5 decisions fewer than D. If not, the recommendation is to ship the decisions alone, without the page.
 
