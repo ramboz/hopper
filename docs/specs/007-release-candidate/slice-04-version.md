@@ -1,7 +1,7 @@
 ---
 status: ready
 tests: acceptance/test_007_04.py
-needs: [007-01, 007-08]
+needs: 007-01
 ---
 
 # 007-04: Add `hopper --version`, and plain words for the commands of 0.1

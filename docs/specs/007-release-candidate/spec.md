@@ -20,17 +20,17 @@ This is the first of two waves. It is about safety, and about saying plainly wha
 |---|---|---|
 | 01 | [What is missing is said before anything is claimed](slice-01-missing.md) | — |
 | 02 | [An untried version of Claude Code is named](slice-02-untried.md) | 01 |
-| 03 | [Fix: the reason is missing in `status` when a worker didn't start](slice-03-reason.md) | 01, 06, 08 |
-| 04 | [Add `hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01, 08 |
-| 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | 08 |
-| 06 | [Fix: hopper says `merge it`, or merges, while another check fails or runs](slice-06-other-checks.md) | 08 |
+| 03 | [Fix: the reason is missing in `status` when a worker didn't start](slice-03-reason.md) | 01 |
+| 04 | [Add `hopper --version`, and plain words for the commands of 0.1](slice-04-version.md) | 01 |
+| 05 | [The guide for a new project closes two more ways around the tests](slice-05-guide.md) | — |
+| 06 | [Fix: hopper says `merge it`, or merges, while another check fails or runs](slice-06-other-checks.md) | 03, 08 |
 | 07 | [Fix: titles of pull requests that the usual check refuses](slice-07-titles.md) | 08 |
 | 08 | [Add pull request descriptions that explain the change](slice-08-descriptions.md) | — |
 
-06 to 08 were planned after 01 was built, and while 02 was. hopper builds the first slice that is free, by its number. All that is still open waits for 08, so that every later pull request explains itself.
+06 to 08 were planned after 01 was built, and while 02 to 05 were. 06 and 07 wait for 08, so that their pull requests explain themselves already.
 
-02 uses the version that 01 reads. 03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`. 03 waits for 06 for the same reason: both
-change the imports of `hopper/run.py`. In `hopper/` and `tests/` the others share files, but no lines: this was tried by merging the trials.
+02 uses the version that 01 reads. 03 and 04 don't use 01, but would conflict with it if they were built side by side: 03 in the imports of `hopper/run.py`, 04 in `tests/test_all.py`. 06 waits for 03 for the same reason: both
+change the imports of `hopper/run.py`. In `hopper/` and `tests/` 08 shares files with others, but no lines: this was tried by merging the trials.
 
 ## Where it ends
 

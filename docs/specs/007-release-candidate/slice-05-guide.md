@@ -1,7 +1,6 @@
 ---
 status: ready
 tests: acceptance/test_007_05.py
-needs: 007-08
 ---
 
 # 007-05: The guide for a new project closes two more ways around the tests
