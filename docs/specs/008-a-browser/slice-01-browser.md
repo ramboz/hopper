@@ -1,5 +1,6 @@
 ---
 status: ready
+tests: acceptance/test_008_01.py
 needs: [007-03, 007-04]
 ---
 
@@ -97,4 +98,4 @@ These are facts to build on, not criteria. The trial's code isn't in this repo.
 ## Tests
 
 servo runs the tests on Ubuntu, where there is no `sandbox-exec`. hopper looks for that command in its `PATH`, as it does for `claude`, so the tests can put a stand-in there, and one for the browser. That covers 1 to 8 and 11. Only a Mac can
-show 9 and 10: `bench/walls` does, and has to be run before the merge. A green check on GitHub says nothing about the browser's walls.
+show 9 and 10: `bench/walls` does, and has to be run before the merge. `acceptance/test_008_01.py` has the owner's tests, and `tests/test_browser.py` comes with the slice and goes into more detail. A green check on GitHub says nothing about the browser's walls.
