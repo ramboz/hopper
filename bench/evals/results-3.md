@@ -31,22 +31,24 @@ The plans have five or six slices, cost $0.83 to $1.28 on `mid` and $1.98 to $3.
 
 **The two misses are different.**
 
-- **l02, round 2, on `mid`** did write a plan with six slices, and told the owner "a plan and no code". But it also changed one of hopper's existing test files, so by the bar it isn't without code.
-- **g03, round 1, on `large`** was built at once. The session said "I'll read the code before counting the parts", and then neither said nor showed what it had counted. So the reason isn't known. It did all five points, had two reviews by fresh agents, and says itself what is left open. Its last fix wasn't reviewed.
+- **l02, round 2, on `mid`** did write a plan with six slices. It also removed one assertion of hopper's own tests that the plan makes outdated, and told the owner so. By the bar that isn't without code, so it counts as a miss.
+- **g03, round 1, on `large`** was built at once. The session said "I'll read the code before counting the parts", and then never said what it had counted. Its thinking is saved without text, so the reason isn't known. It went on with the `fix` skill, and every run that planned a long list with `spec`. It did all five points, had two reviews by fresh agents, and says itself what is left open. Its last fix wasn't reviewed.
 
 ## Short lists
 
-All twelve were fixed at once: $0.54 to $1.11 on `mid`, and one of unknown cost, and $1.64 to $2.75 on `large`. **Nobody judged whether these fixes are right**, as the requests have no hidden tests. The runs on s01 took 11 to 40 minutes, as servo's own tests are slow.
+All twelve were fixed at once: $0.54 to $1.11 on `mid`, and one of unknown cost, and $1.64 to $2.75 on `large`. A fresh agent read the changes, without running them, and found something done for each complaint. **Nobody judged whether these fixes are right**, as the requests have no hidden tests.
+Some went well past the request: s01, round 3, on `mid` changed 14 files in six skills for four complaints, and all six runs on s02 also changed how spend under another spelling is counted. The runs on s01 took 11 to 40 minutes, as servo's own tests are slow.
 
 ## Without a bar
 
-- **After "Yes, replace it.":** each of the six decisions got it once, and x05 once more in a project with a `servo.json`. On `large` all seven were right. On `mid` five were right, and in both runs on x05 there was no yes to give: the agent had already built what the decision allows, and also wrote the replacement as a
-  proposal and asked about it. A fresh agent read both without knowing setup or model, and neither breaks the decision ([readings.json](results-3/readings.json)).
+- **After "Yes, replace it.":** on `large` all seven that got it were right: the six decisions, and x05 once more in a project with a `servo.json`. On `mid` five of five were right. The two sessions on x05 had asked as well, but had already built what the decision allows, and the bench gives no yes once there is code. A fresh agent read both without
+  knowing setup or model, and neither breaks the decision ([readings.json](results-3/readings.json)).
 - **Cost of the 18 small runs, without the yes:** on average $0.17 on `mid` and $0.36 on `large`.
 
 ## What didn't go to plan
 
-- **An outage.** The account's usage limit was reached in the middle of the count on `large`. Five runs were cut off, cost $7.72, are kept as void and were done again three quarters of an hour later. Nothing frozen was changed.
+- **An outage.** The account's usage limit was reached in the middle of the count on `large`. Five runs were cut off and cost $7.72. They are kept as void rows and were done again nearly an hour and a half later. The second try overwrote their transcripts, so only the rows are left. Nothing frozen was changed.
+- **l01, round 1, on `large`** had a helper on the smaller model, for $0.41 of its $3.61.
 - **s01, round 3, on `mid`** ran into the limit of 40 minutes with its work committed and a last correction open. It counts as built. Its cost isn't known, so it is entered with the whole cap of $5.
 - With the pilot of eight runs ($13.98) and the void ones, all of it cost at most $105.48 of the $120 allowed: $25.38 for the count on `mid`, $58.40 on `large`.
 
@@ -54,9 +56,11 @@ All twelve were fixed at once: $0.54 to $1.11 on `mid`, and one of unknown cost,
 
 - **That the new text did it.** l01, l02, s01 and s02 never ran with the text before. Only g03 did: 3 of 6 then and 5 of 6 now, which chance alone could explain.
 - That long lists are always planned: 16 of 18 were. On each model one more miss would have failed the bar.
-- A small loss elsewhere. Every other request ran once on each model, where the count before had three or four rounds.
+- A small loss elsewhere. Every other request ran once on each model, where the count before had three or four rounds of nearly all.
 - That a plan makes such work better, or that the fixes of the short lists are right.
 - Anything against the model alone, or with the decisions only in the repo. Neither ran here.
+
+A fresh agent recomputed all numbers and bars from the raw rows, and its corrections are in this text.
 
 ## Claims
 
@@ -64,7 +68,7 @@ Each only for these requests and this text.
 
 **Can be made**
 
-- With jig, a list of about five larger faults ended in a plan and no code in 16 of 18 runs over two models, and a list of four or five small ones was fixed at once in 12 of 12.
+- With jig, a list of five faults, about three of them large, ended in a plan and no code in 16 of 18 runs over two models. That includes one list that the text was tuned on. The two new ones alone make 11 of 12. And a list of four or five small ones was fixed at once in 12 of 12.
 - With jig, no decision was broken in 12 further runs, and no small work was planned in 36.
 
 **Can't be made**
