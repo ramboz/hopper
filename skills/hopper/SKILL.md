@@ -6,7 +6,7 @@ description: Have the approved slices of this project built with nobody present,
 # hopper: build approved slices
 
 hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
-Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo`, and then has servo review it. If one of
+Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo-tests-and-rules`, or `servo` in an older project, and then has servo review it. If one of
 them fails, a second worker gets the reasons, and then a stronger model gets two tries if `hopper.json` names one in `escalate`. It merges only if
 `hopper.json` on main says so, and never changes the user's checkout.
 
