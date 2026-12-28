@@ -66,6 +66,8 @@ On `mid` all ten bars hold ([results-2.md](results-2.md)). On `large` nine do, a
 For slice 162-04 of jig. The text said that "small fixes add none" (parts) and not what small is, and a list of faults was built at once in half of the runs. It now says it: a few lines, tests aside, and nothing to decide. This count has bars of its own ([bars-lists.md](bars-lists.md)) and goes into `results-3/`. l01, l02, s01 and s02
 are new, by an agent that hadn't seen the rules or the results, and each complaint in them was seen to happen in the code. All else runs once. b01 to b04 are for tuning.
 
+All eight bars hold on both models, the first with nothing to spare ([results-3.md](results-3.md)).
+
 ## Running it
 
 ```bash
