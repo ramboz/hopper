@@ -11,10 +11,12 @@ Push, open a pull request and change anything on GitHub only after the user has 
 
 ## 1. Look, and change nothing
 
-- The computer: `uname` says Darwin, `servo --help` works, `gh auth status` has a login that may push to this project, and `claude plugin list` has
+- The computer: `uname` says Darwin, `servo --version` and `hopper --version` are new enough (see below), `gh auth status` has a login that may push to this project, and `claude plugin list` has
   `jig-lean` and doesn't have `jig-v3`, `servo-v1` or another jig or servo enabled here. Say what is missing, or how to turn the other one off here
   (`claude plugin disable NAME --scope local`), and stop. If the project's own committed `.claude/settings.json` enables it, that is the user's file: say what
   to change in it, ask, and go on if they say so.
+- **servo has to be `1.0.0-beta.7` or later, and hopper `0.2.0-beta.2` or later.** servo `1.0.0-rc.1` is too old: it came before the betas. If one is older, say so and stop: servo would set a status
+  that the branch rules don't ask for, and hopper would wait for a check that never comes. A clone of hopper that isn't of a release says `0.1.2`: the user takes the newest beta from its releases instead.
 - The project: language, package manager and lockfile, the commands for tests and linter, the folders of tests and docs, `.gitignore`, the workflows,
   `CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, and any `servo.json`, `hopper.json`, `acceptance/` or `docs/specs/`. Run the tests once: they have to pass on main.
 - The other workflows run on hopper's pull requests too. That is fine. Only look whether one would be red on all of them, such as a check of titles: hopper's are
@@ -22,7 +24,7 @@ Push, open a pull request and change anything on GitHub only after the user has 
 - GitHub: `gh repo view --json nameWithOwner,defaultBranchRef,visibility`, `gh api repos/OWNER/REPO/rulesets`, and
   `gh api repos/OWNER/REPO/branches/MAIN/protection` (404 means none).
 
-If the three files of step 2 are on main already, go on with what is left, such as step 5.
+If the three files of step 2 are on main already, go on with what is left, such as step 5. Look at the workflow there: an older project has the job `servo`, and keeps its names. Steps 4 and 5 say what that changes.
 
 Say it plainly, and stop, if the project doesn't fit:
 
@@ -179,18 +181,22 @@ once. A single command of a worker ends after 10 minutes, whatever the settings 
 
 ## 4. The pull request
 
-Show the user all that you changed, and what each check does. If they say yes, push the branch and open a pull request. **Its check `servo` fails with "not set up"**,
+Show the user all that you changed, and what each check does. If they say yes, push the branch and open a pull request. **Its check `servo-tests-and-rules` fails with "not set up"**,
 as main has no `servo.json` yet. That is right this once, and the user merges it. Then offer a trial on GitHub, as Ubuntu isn't this Mac: a branch from
-the new `origin/MAIN` that only adds `servo-trial.txt`, and a pull request to `MAIN`. `servo` has to pass, with the checks in its log, and `servo-review` has to say
-"nothing claimed". Then close it and delete its branch. If it fails, correct the files first, in another pull request.
+the new `origin/MAIN` that only adds `servo-trial.txt`, and a pull request to `MAIN`. `servo-tests-and-rules` has to pass, with the checks in its log, and
+`servo-code-review` has to say "not reviewed, nothing claimed". If the workflow on main has the job `servo`, the two are called `servo` and `servo-review`. Then close it and delete its branch. If it fails, correct the files first, in another pull request.
 
 ## 5. Branch rules, only after a clear yes
 
 Before you ask, show the commands, with the names filled in, and the file `ruleset.json`, and say what they do: **nobody can go around them, the user
-included.** No more pushes to main, only pull requests, and each merges only when `servo` and `servo-review` are green and it is up to date with main. hopper brings its own pull requests up to date, one in each run, and each costs
+included.** No more pushes to main, only pull requests, and each merges only when `servo-tests-and-rules` and `servo-code-review` are green
+and it is up to date with main. hopper brings its own pull requests up to date, one in each run, and each costs
 another review. This
 also holds for pull requests that are open now, for release and dependency bots, and in a hurry. Without them servo is advice, which is fine to begin
 with. If there are rules already, show how the two add up.
+
+**If the workflow on main has the job `servo`,** the rules have to ask for `servo` and `servo-review`: the new names would never come, and nothing could be merged. Put these two in place of
+the new ones in a copy of `ruleset.json`, in a temporary folder, show that copy, and use it in the first command.
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input "${CLAUDE_PLUGIN_ROOT}/skills/setup/ruleset.json"

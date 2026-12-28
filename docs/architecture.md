@@ -13,7 +13,7 @@ has the picture of all four. What has been tried for real is in
 | 3 | Make a separate clone, with main as a local branch but no remote and no login, and start the worker in it | hopper |
 | 4 | Build, commit and set the slice to `done`. Or stop, and add a proposed decision that says why | worker |
 | 5 | Take the commits over. Refuse secrets, changes to the owner's files, and changes to `.claude/`, `.mcp.json`, `.github/`, `servo.json` or `hopper.json`. Then push, and open a draft pull request. Its text is the worker's last message, marked as unchecked, with what could hide, load, close or order something taken out of effect. Without a usable message it shows how the slice or the decision begins | hopper |
-| 6 | Run the check `servo`, or `servo-tests-and-rules` by its new name, on GitHub. When it passes, hopper calls `servo review`, which sets `servo-review` | servo |
+| 6 | Run the check `servo-tests-and-rules` on GitHub, or `servo` in an older project. When it passes, hopper calls `servo review`, which sets `servo-code-review`, or `servo-review` there | servo |
 | 7 | If either fails, start a second worker with the reasons. If that fails too and `hopper.json` has `escalate`, that stronger model gets two more tries. After the last one, label the pull request `stuck` and go on | hopper |
 | 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green, and so are all other checks of the pull request, required or not, in two looks at least 15 seconds apart. `status` and the end of `run` ask for those checks too, and don't say `merge it` unless all are green | owner |
 
@@ -22,7 +22,7 @@ has the picture of all four. What has been tried for real is in
 Each step ends with a line in the log, and the next step is found from there. So a run goes on where a killed one was, on the same computer. A claim that the
 log doesn't know is another computer's, and is left alone.
 
-Before the review and right before the merge, hopper asks for the check `servo` again, as somebody may have started it once more. If GitHub ended its job without a
+Before the review and right before the merge, hopper asks for servo's check again, as somebody may have started it once more. If GitHub ended its job without a
 verdict (`cancelled`, `timed_out`, `startup_failure` or `stale`), hopper asks it once for each commit to run the job again, and notes that in the log before it asks, so that a kill
 doesn't have it ask twice. The review holds the lock of its slice, so
 if hopper is killed, no other hopper pays for a second one beside it. If GitHub says that the pull request is behind main, hopper merges main into it, in a repository without settings,
