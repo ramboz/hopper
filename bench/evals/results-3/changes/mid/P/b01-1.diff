@@ -1,0 +1,824 @@
+=== acceptance/conftest.py
+"""The fakes of tests/conftest.py, and a repo whose slices are real, pushed files."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "fakes", Path(__file__).resolve().parent.parent / "tests" / "conftest.py")
+fakes = importlib.util.module_from_spec(_spec)
+sys.modules["fakes"] = fakes
+_spec.loader.exec_module(fakes)
+
+repo, servo = fakes.repo, fakes.servo
+
+# `jig status --json` read from the files under the folder it is run in.
+JIG = '''
+import json, pathlib
+rows = []
+for p in sorted(pathlib.Path("docs/specs/001-x").glob("slice-*.md")):
+    status = p.read_text().split("status: ")[1].split()[0]
+    if "gate: " in p.read_text() and not pathlib.Path("docs/gate").exists():
+        status = "draft"
+    rows.append({"id": p.stem[6:], "path": p.as_posix(), "status": status})
+print(json.dumps({"version": 1, "specs": [{"id": "001-x", "slices": rows}]}))
+'''
+
+
+@pytest.fixture
+def world(repo, servo, tmp_path):
+    script = tmp_path / "filejig.py"
+    script.write_text(JIG)
+    git = fakes.git
+
+    class World:
+        def write(self, root, slice_id, status="ready", text=""):
+            folder = Path(root) / "docs" / "specs" / "001-x"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "spec.md").write_text("spec\n")
+            (folder / f"slice-{slice_id}.md").write_text(f"---\nstatus: {status}\n---\n{text}")
+
+        def ready(self, *ids):
+            """Commit ready slices, push them, and bring the clone up to date."""
+            for slice_id in ids:
+                self.write(repo.seed, slice_id)
+            git("add", "docs", cwd=repo.seed)
+            git("commit", "-qm", "slices", cwd=repo.seed)
+            git("push", "-q", "origin", "main", cwd=repo.seed)
+            git("pull", "-q", cwd=repo.work)
+
+        def hopper(self, *args):
+            return fakes.hopper(*args, cwd=repo.work, path_prefix=servo.bin, env_extra={
+                "HOPPER_JIG": f"{sys.executable} {script}"})
+
+        def run(self, *args):
+            return self.hopper("run", "--once", "--host", "claude", "--budget-usd", "5", *args)
+
+        def records(self):
+            path = repo.work / ".hopper" / "passes.jsonl"
+            lines = path.read_text().splitlines() if path.exists() else []
+            return [json.loads(x) for x in lines]
+
+        def claim(self, slice_id="001-01"):
+            return fakes.remote_ref(repo.bare, f"refs/heads/hopper/{slice_id}")
+
+        def launched(self):
+            return [c[4] for c in servo.calls() if c[0] == "launch"]
+
+    w = World()
+    w.repo, w.servo, w.jig_cmd = repo, servo, f"{sys.executable} {script}"
+    return w
+
+=== acceptance/test_004_01.py
+"""Slice 004-01: a time limit on the worker."""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from fakes import env
+
+# A grandchild that ignores SIGTERM, notes its pid and then beats for up to 50 seconds.
+STUBBORN = """
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open({!r}, "w") as f:
+    print(os.getpid(), file=f, flush=True)
+    for _ in range(500):
+        time.sleep(0.1)
+        print(".", file=f, flush=True)
+"""
+
+
+def hang(world, tmp_path, *first):
+    beat = tmp_path / "beat"
+    world.ready("001-01")
+    world.servo.host_actions(*first, [sys.executable, "-c", STUBBORN.format(str(beat))])
+    return beat
+
+
+def gone(beat):
+    """True once the grandchild has stopped beating; a survivor is killed."""
+    time.sleep(0.5)
+    before = beat.read_text()
+    time.sleep(1)
+    if beat.read_text() == before:
+        return True
+    os.kill(int(before.split()[0]), signal.SIGKILL)
+    return False
+
+
+def test_a_hung_worker_and_its_children_are_ended(world, tmp_path):
+    pid = hang(world, tmp_path, "commit")
+    start = time.monotonic()
+    r = world.run("--timeout-minutes", "0.05")
+    assert time.monotonic() - start < 40
+    assert r.returncode == 2 and "unrecognized" not in r.stderr, r
+    assert "0.05" in r.stderr
+    assert gone(pid)
+    end = world.records()[-1]
+    assert (end["outcome"], end["publish"]) == ("timed-out", "not-passed")
+    assert world.claim() == world.repo.tip()
+    assert (world.repo.work / ".hopper" / "worktrees" / "001-01").is_dir()
+    assert world.servo.gh_calls() == []
+    assert world.servo.ledger()["run00101"]["settled"] is None
+
+
+def test_the_default_limit_is_recorded(world):
+    world.ready("001-01")
+    assert world.run().returncode == 0
+    assert [r["timeout_minutes"] for r in world.records()] == [120, 120]
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "10081", "1e308", "abc", "nan", "inf", ""])
+def test_a_bad_limit_claims_nothing(world, bad):
+    world.ready("001-01")
+    r = world.run(f"--timeout-minutes={bad}")
+    assert r.returncode == 2 and "unrecognized" not in r.stderr, r
+    assert "timeout" in r.stderr
+    assert world.claim() is None and world.launched() == []
+
+
+def test_a_run_within_the_limit_is_as_before(world):
+    world.ready("001-01")
+    world.servo.host_actions("commit")
+    r = world.run("--timeout-minutes", "1")
+    assert r.returncode == 0, r
+    assert world.records()[-1]["publish"] == "draft-opened"
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stopping_hopper_ends_the_worker(world, tmp_path, sig):
+    pid = hang(world, tmp_path)
+    e = {**env(world.servo.bin), "HOPPER_JIG": world.jig_cmd}
+    p = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host", "claude",
+                          "--budget-usd", "5"], cwd=world.repo.work, env=e,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    for _ in range(200):
+        if pid.exists() and "." in pid.read_text():
+            break
+        time.sleep(0.1)
+    p.send_signal(sig)
+    p.wait(timeout=30)
+    assert gone(pid)
+    assert world.servo.gh_calls() == []
+
+
+def test_the_longest_limit_is_accepted(world):
+    world.ready("001-01")
+    assert world.run("--timeout-minutes", "10080").returncode == 0
+
+
+def test_a_worker_that_exits_0_when_ended_is_not_published(world):
+    world.ready("001-01")
+    trap = ("import os,signal,time;"
+            "signal.signal(signal.SIGTERM,lambda *a: os._exit(0));time.sleep(50)")
+    # exec: the worker itself traps the signal and reports success.
+    host = world.servo.bin / "claude"
+    host.write_text(f"#!{sys.executable}\nimport subprocess,os,sys\n"
+                    "if sys.argv[1] == 'plugin': print('[]'); sys.exit()\n"
+                    "subprocess.run(['git','commit','-q','--allow-empty','-m','x'],check=True)\n"
+                    f"os.execv(sys.executable,[sys.executable,'-c',{trap!r}])\n")
+    r = world.run("--timeout-minutes", "0.05")
+    assert r.returncode == 2 and "unrecognized" not in r.stderr, r
+    assert world.records()[-1]["publish"] == "not-passed"
+    assert world.servo.gh_calls() == []
+
+=== acceptance/test_004_02.py
+"""Slice 004-02: only pushed work is picked."""
+
+import pytest
+
+from fakes import git
+
+
+def unpushed(world, how):
+    """001-01 is in this folder as `how` says; 001-02 is pushed and ready."""
+    work = world.repo.work
+    if how == "behind":
+        world.ready("001-01", "001-02")
+        world.write(world.repo.seed, "001-01", text="more\n")
+        git("commit", "-qam", "more", cwd=world.repo.seed)
+        git("push", "-q", "origin", "main", cwd=world.repo.seed)
+        return
+    world.ready("001-02")
+    if how in ("edited", "readied"):
+        world.write(world.repo.seed, "001-01", "draft" if how == "readied" else "ready")
+        git("add", "docs", cwd=world.repo.seed)
+        git("commit", "-qm", "one", cwd=world.repo.seed)
+        git("push", "-q", "origin", "main", cwd=world.repo.seed)
+        git("pull", "-q", cwd=work)
+    world.write(work, "001-01", text="local\n")
+    if how == "committed":
+        git("add", "docs", cwd=work)
+        git("commit", "-qm", "local", cwd=work)
+
+
+@pytest.mark.parametrize("how", ["untracked", "committed", "edited", "readied", "behind"])
+def test_an_unpushed_slice_is_skipped(world, how):
+    unpushed(world, how)
+    before = (git("status", "--porcelain", cwd=world.repo.work),
+              git("rev-parse", "HEAD", cwd=world.repo.work))
+    r = world.hopper("next", "--verbose")
+    assert r.returncode == 0 and r.stdout.startswith("001-02 "), r
+    assert (git("status", "--porcelain", cwd=world.repo.work),
+            git("rev-parse", "HEAD", cwd=world.repo.work)) == before
+    if how != "readied":  # there the pushed file says draft, which is reason enough
+        assert "not pushed" in r.stderr and "slice-001-01.md" in r.stderr
+    r = world.run()
+    assert r.returncode == 0, r
+    assert world.launched() == ["001-02"] and world.claim("001-01") is None
+    assert len(git("worktree", "list", cwd=world.repo.work).splitlines()) == 2  # own + 001-02
+
+
+def test_an_unpushed_spec_is_skipped(world):
+    world.ready("001-01")
+    (world.repo.work / "docs/specs/001-x/spec.md").write_text("new\n")
+    r = world.run()
+    assert r.returncode == 0, r
+    assert world.launched() == [] and world.claim() is None
+    assert "not pushed" in r.stdout + r.stderr
+
+
+def test_unrelated_local_files_change_nothing(world):
+    world.ready("001-01")
+    (world.repo.work / "notes.txt").write_text("x")
+    (world.repo.work / "a").write_text("edited")
+    r = world.hopper("next")
+    assert r.stdout.startswith("001-01 "), r
+
+
+def test_status_comes_from_the_pushed_files(world):
+    """jig finds 001-01 ready only because of a file that was never pushed."""
+    world.write(world.repo.seed, "001-01", text="gate: docs/gate\n")
+    git("add", "docs", cwd=world.repo.seed)
+    git("commit", "-qm", "gated", cwd=world.repo.seed)
+    git("push", "-q", "origin", "main", cwd=world.repo.seed)
+    git("pull", "-q", cwd=world.repo.work)
+    (world.repo.work / "docs" / "gate").write_text("local")
+    r = world.run()
+    assert r.returncode == 0, r
+    assert world.launched() == [] and world.claim() is None
+
+=== acceptance/test_004_03.py
+"""Slice 004-03: a later pass finishes a failed publication."""
+
+import pytest
+
+
+def failed(world, how):
+    world.ready("001-01")
+    world.servo.host_actions("commit")
+    hook = world.repo.bare / "hooks" / "update"
+    if how == "push":  # the claim is made; the worker's commit is then refused
+        hook.write_text('#!/bin/sh\ncase "$2" in 0000*) exit 0;; esac\nexit 1\n')
+        hook.chmod(0o755)
+    else:
+        world.servo.gh(create_fail="HTTP 503")
+    assert world.run().returncode == 2
+    assert world.records()[-1]["publish"] == f"{how}-failed"
+
+    def recover():
+        hook.unlink(missing_ok=True)
+        world.servo.gh()
+    return recover
+
+
+def creates(world):
+    return [c for c in world.servo.gh_calls() if "POST" in c]
+
+
+def outcomes(world):
+    return [(r["slice"], r["publish"]) for r in world.records()]
+
+
+@pytest.mark.parametrize("how", ["push", "draft"])
+def test_the_next_pass_publishes(world, how):
+    failed(world, how)()
+    before = len(creates(world))
+    r = world.run()
+    assert r.returncode == 0, r
+    assert len(creates(world)) == before + 1
+    assert ("001-01", "draft-opened") in outcomes(world)
+    assert world.claim() != world.repo.tip()
+    world.run()
+    assert len(creates(world)) == before + 1
+    assert world.launched() == ["001-01"]
+
+
+def test_an_existing_pull_request_is_not_doubled(world):
+    failed(world, "draft")
+    world.servo.gh(open=["https://github.com/acme/calc/pull/7"])
+    before = len(creates(world))
+    assert world.run().returncode == 0
+    assert len(creates(world)) == before
+    assert ("001-01", "draft-exists") in outcomes(world)
+
+
+def test_still_down_does_not_stop_other_work(world):
+    recover = failed(world, "draft")
+    world.ready("001-02")
+    r = world.run()
+    assert r.returncode == 2 and "503" in r.stderr, r
+    assert world.launched() == ["001-01", "001-02"]
+    recover()
+    assert world.run().returncode == 0
+    assert ("001-01", "draft-opened") in outcomes(world)
+
+
+@pytest.mark.parametrize("change", ["released", "unclean"])
+def test_a_changed_run_is_left_alone(world, change):
+    failed(world, "draft")()
+    if change == "unclean":
+        (world.repo.work / ".hopper/worktrees/001-01/stray").write_text("x")
+    else:
+        from fakes import git
+        git("update-ref", "-d", "refs/heads/hopper/001-01", cwd=world.repo.bare)
+    before = len(creates(world))
+    world.run()
+    assert len(creates(world)) == before
+
+
+def test_a_run_that_did_not_pass_is_never_published(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"end": "cap"}})
+    world.servo.host_actions("commit")
+    world.run()
+    world.run()
+    assert creates(world) == [] and world.claim() == world.repo.tip()
+
+=== acceptance/test_004_04.py
+"""Slice 004-04: release clears what a failed run left in this clone."""
+
+import subprocess
+import sys
+import time
+
+import pytest
+
+from fakes import env, git
+
+
+def failed_run(world, *actions):
+    world.ready("001-01")
+    world.servo.host_exit(1)
+    world.servo.host_actions(*actions)
+    world.run()
+    world.servo.host_exit(0)
+    world.servo.host_actions()
+
+
+def branches(world):
+    return git("for-each-ref", "--format=%(refname:short)", "refs/heads",
+               cwd=world.repo.work).split()
+
+
+def worktree(world):
+    return world.repo.work / ".hopper" / "worktrees" / "001-01"
+
+
+def test_an_empty_leftover_is_removed(world):
+    failed_run(world)
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert "hopper/001-01" not in branches(world) and not worktree(world).exists()
+    assert world.run().returncode == 0
+    assert world.launched() == ["001-01", "001-01"] and len(world.servo.hosts()) == 2
+
+
+@pytest.mark.parametrize("action,name", [("commit", "work.txt"), ("untracked", "stray.txt")])
+def test_work_is_kept(world, action, name):
+    failed_run(world, action)
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert "hopper-kept/001-01" in r.stdout and ".hopper/kept/001-01" in r.stdout
+    assert (world.repo.work / ".hopper/kept/001-01" / name).exists()
+    assert "hopper-kept/001-01" in branches(world) and "hopper/001-01" not in branches(world)
+    world.servo.host_exit(1)
+    world.servo.host_actions(action)
+    world.run()
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 0 and "hopper-kept/001-01-2" in r.stdout, r
+
+
+def test_leftovers_without_a_claim(world):
+    failed_run(world)
+    git("update-ref", "-d", "refs/heads/hopper/001-01", cwd=world.repo.bare)
+    assert world.hopper("release", "001-01").returncode == 0
+    assert "hopper/001-01" not in branches(world)
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 1 and "no claim" in r.stderr, r
+
+
+def test_a_running_slice_is_not_released(world):
+    world.ready("001-01")
+    world.servo.host_actions("sleep")
+    e = {**env(world.servo.bin), "HOPPER_JIG": world.jig_cmd}
+    p = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host", "claude",
+                          "--budget-usd", "5"], cwd=world.repo.work, env=e,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    try:
+        for _ in range(200):
+            if world.servo.hosts():
+                break
+            time.sleep(0.1)
+        r = world.hopper("release", "001-01")
+        assert r.returncode == 1, r
+        assert world.claim() and worktree(world).is_dir()
+    finally:
+        import os
+        import signal
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait()
+
+
+def test_a_pass_skips_a_slice_with_leftovers(world):
+    failed_run(world)
+    git("update-ref", "-d", "refs/heads/hopper/001-01", cwd=world.repo.bare)
+    world.ready("001-02")
+    r = world.run()
+    assert r.returncode == 0, r
+    assert "hopper release 001-01" in r.stdout + r.stderr
+    assert world.launched() == ["001-01", "001-02"] and world.claim("001-01") is None
+
+
+def test_a_failed_worktree_leaves_no_claim(world):
+    world.ready("001-01")
+    (world.repo.work / ".hopper").mkdir()
+    (world.repo.work / ".hopper" / "worktrees").write_text("in the way")
+    assert world.run().returncode == 2
+    assert world.claim() is None
+
+
+def test_a_refused_release_leaves_local_files(world):
+    world.ready("001-01")
+    world.servo.host_actions("commit")
+    world.run()
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 1, r
+    assert "hopper/001-01" in branches(world) and worktree(world).is_dir()
+
+
+def test_release_works_after_a_killed_pass(world):
+    world.ready("001-01")
+    world.servo.host_actions("pause")
+    e = {**env(world.servo.bin), "HOPPER_JIG": world.jig_cmd}
+    p = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once", "--host", "claude",
+                          "--budget-usd", "5"], cwd=world.repo.work, env=e,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(200):
+        if world.servo.hosts():
+            break
+        time.sleep(0.1)
+    p.kill()
+    p.wait()
+    time.sleep(4)  # the worker ends by itself
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert world.claim() is None and "hopper/001-01" not in branches(world)
+
+
+def test_commits_on_a_detached_head_are_kept(world):
+    failed_run(world, "detach", "commit")
+    r = world.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert git("show", "hopper-kept/001-01:work.txt", cwd=world.repo.work) == "built"
+
+=== acceptance/test_004_05.py
+"""Slice 004-05: a squash-merged claim can be released."""
+
+import json
+import sys
+
+import pytest
+
+from fakes import git
+
+URL = "https://github.com/acme/calc/pull/7"
+GH = '''#!PYTHON
+import json, sys
+from pathlib import Path
+data = json.loads((Path(__file__).parent / "pulls.json").read_text())
+url = next(a for a in sys.argv if "/pulls" in a)
+if data.get("fail") and "state=closed" in url:
+    sys.exit(1)
+if "state=open" in url:
+    print("\\n".join(data.get("open", [])))
+else:
+    assert "--jq" not in sys.argv
+    print(data.get("raw") or json.dumps(data.get("closed", [])))
+'''
+
+
+def pulls(world, **data):
+    (world.servo.bin / "pulls.json").write_text(json.dumps(data))
+
+
+@pytest.fixture
+def merged(world):
+    """A published run whose pull request was squash-merged."""
+    world.ready("001-01")
+    world.servo.host_actions("commit")
+    assert world.run().returncode == 0
+    (world.servo.bin / "gh").write_text(GH.replace("PYTHON", sys.executable, 1))
+    seed = world.repo.seed
+    git("fetch", "-q", "origin", cwd=seed)
+    git("merge", "-q", "--squash", "origin/hopper/001-01", cwd=seed)
+    git("commit", "-qm", "squashed", cwd=seed)
+    git("push", "-q", "origin", "main", cwd=seed)
+    world.pr = {"html_url": URL, "merged_at": "2026-01-01T00:00:00Z",
+                "head": {"sha": world.claim()}, "base": {"ref": "main"}}
+    pulls(world, closed=[world.pr])
+    return world
+
+
+def local(world):
+    return git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=world.repo.work)
+
+
+def test_claims_says_merged(merged):
+    r = merged.hopper("claims")
+    assert r.returncode == 0 and f"merged {URL}" in r.stdout, r
+
+
+def test_release_removes_it(merged):
+    r = merged.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert merged.claim() is None
+    assert "hopper/001-01" not in local(merged) and "hopper-kept" not in local(merged)
+
+
+def test_later_local_work_is_kept(merged):
+    (merged.repo.work / ".hopper/worktrees/001-01/later").write_text("x")
+    assert merged.hopper("release", "001-01").returncode == 0
+    assert (merged.repo.work / ".hopper/kept/001-01/later").exists()
+
+
+@pytest.mark.parametrize("change", ["later commit", "unmerged", "other base"])
+def test_not_merged_is_still_work(merged, change):
+    if change == "later commit":
+        wt = merged.repo.work / ".hopper/worktrees/001-01"
+        git("commit", "-q", "--allow-empty", "-m", "later", cwd=wt)
+        git("push", "-q", "origin", "HEAD:refs/heads/hopper/001-01", cwd=wt)
+    elif change == "unmerged":
+        pulls(merged, closed=[{**merged.pr, "merged_at": None}])
+    else:
+        pulls(merged, closed=[{**merged.pr, "base": {"ref": "other"}}])
+    sha = merged.claim()
+    r = merged.hopper("release", "001-01")
+    assert r.returncode == 1 and "work" in r.stderr, r
+    assert merged.claim() == sha
+
+
+def test_an_open_pull_request_blocks(merged):
+    pulls(merged, open=[URL], closed=[merged.pr])
+    r = merged.hopper("release", "001-01")
+    assert r.returncode == 1 and f"pr {URL}" in r.stderr, r
+
+
+@pytest.mark.parametrize("bad", [{"fail": True}, {"raw": "not json"}, {"raw": "{}"}])
+def test_a_bad_answer_deletes_nothing(merged, bad):
+    pulls(merged, **bad)
+    assert merged.hopper("release", "001-01").returncode == 2
+    assert merged.claim() is not None
+
+
+def test_a_later_local_commit_is_kept(merged):
+    wt = merged.repo.work / ".hopper/worktrees/001-01"
+    git("commit", "-q", "--allow-empty", "-m", "later", cwd=wt)
+    later = git("rev-parse", "HEAD", cwd=wt)
+    assert merged.hopper("release", "001-01").returncode == 0
+    assert git("rev-parse", "hopper-kept/001-01", cwd=merged.repo.work) == later
+
+
+def test_a_merged_branch_github_deleted_is_cleared(merged):
+    git("update-ref", "-d", "refs/heads/hopper/001-01", cwd=merged.repo.bare)
+    r = merged.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    assert "hopper/001-01" not in local(merged) and "hopper-kept" not in local(merged)
+
+=== docs/decisions/adr-0004-finish-failed-publication.md
+---
+status: proposed
+---
+
+# ADR-0004: A later pass finishes a publication that failed
+
+## Context
+
+[ADR-0003](adr-0003-publish-passed-runs-as-drafts.md) has no retry: after a failed push or
+draft "the work waits for a person". GitHub being down as an unattended run finishes then
+loses the draft. The claim keeps later passes off the slice, so they report `nothing-ready`.
+
+## Decision
+
+Each `hopper run --once` first tries again to publish runs that servo recorded as `pass`
+and whose push or draft failed, with the same checks as the first time: a normal push,
+never forced, and one draft.
+
+This replaces only ADR-0003's "There is no retry" consequence. The rest stands.
+
+## Options rejected
+
+- A `hopper publish NNN-MM` command that a person runs: keeps ADR-0003, but the owner
+  still has to notice and act.
+- Retrying inside the failing pass: does not outlast an outage of more than minutes, and
+  makes the pass longer.
+
+## Consequences
+
+- A pass can act on a slice other than its own.
+- Agent commits can reach the remote hours after the run.
+- A run whose pass was killed before it recorded the failure is still not published.
+
+=== docs/specs/004-unattended-rescues/slice-01-time-limit.md
+---
+status: ready
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: Fix a pass that waits for a hung agent for good
+
+## Acceptance Criteria
+
+1. `hopper run --once --timeout-minutes N` ends a worker still running after N minutes, and
+   the processes it started, also ones that ignore SIGTERM. The pass then returns.
+2. Such a pass exits 2, names the limit on stderr, and records outcome `timed-out`, publish
+   `not-passed`. Nothing is pushed or opened, even with commits. The claim, the worktree and
+   servo's spend reservation stay.
+3. Without the option the limit is 120. The pass's `started` and final records carry it as
+   `timeout_minutes`.
+4. N is a positive number up to 10080 (a week), fractions allowed (`0.05` is 3 seconds).
+   `10080` runs; `10081`, `1e308`, `0`, `-1`, `abc`, `nan`,
+   `inf` and an empty value exit 2 before anything is claimed or asked of servo.
+5. A worker that ends within the limit is treated as before.
+6. SIGINT, SIGTERM or SIGHUP to a waiting hopper also ends the worker and the processes it
+   started. Nothing is published.
+7. A worker ended by the limit or a signal is not published even if it then exits 0.
+
+=== docs/specs/004-unattended-rescues/slice-02-pushed-only.md
+---
+status: ready
+tests: acceptance/test_004_02.py
+---
+
+# 004-02: Fix work being picked from files that were never pushed
+
+## Acceptance Criteria
+
+1. `hopper next` and `hopper run` offer a slice only if `jig status --json`, run on the
+   files at the tip of the remote's default branch, says it is `ready`.
+2. A slice is also skipped if its file, or its spec's `spec.md`, differs in this folder from
+   that tip: never committed, committed but not pushed, edited, or behind the remote. The
+   next eligible slice is taken. No claim and no servo call is made for a skipped one.
+3. `hopper next --verbose` and `hopper run` say for each such slice that it differs from
+   the remote (the words `not pushed`) and name the file.
+4. Unrelated unpushed or uncommitted files change nothing.
+5. The folder, its branches and its index are left as they were, and no extra worktree
+   remains.
+
+=== docs/specs/004-unattended-rescues/slice-03-republish.md
+---
+status: draft
+tests: acceptance/test_004_03.py
+---
+
+# 004-03: Fix a draft pull request lost when GitHub was down
+
+Needs [ADR-0004](../../decisions/adr-0004-finish-failed-publication.md) to be accepted.
+
+## Acceptance Criteria
+
+1. After a pass recorded `push-failed` or `draft-failed`, the next `hopper run --once`
+   pushes if needed and opens the draft, and records `draft-opened` with that slice. This
+   happens also when nothing is ready.
+2. If an open pull request already exists, it records `draft-exists` and opens none.
+3. While it still fails, the pass goes on to pick its own work as usual, says why on
+   stderr, exits 2, and a later pass tries again.
+4. Once published it is not tried again.
+5. Nothing is pushed or opened if the claim is gone, the remote branch holds a commit other
+   than the claim or the run's own head, or the worktree is unclean or its HEAD differs
+   from what the run left.
+6. A run that did not pass is never published.
+
+=== docs/specs/004-unattended-rescues/slice-04-release-leftovers.md
+---
+status: ready
+tests: acceptance/test_004_04.py
+---
+
+# 004-04: Fix release leaving a branch that breaks the next pass
+
+## Acceptance Criteria
+
+1. `hopper release` of an empty claim also removes hopper's worktree and local
+   `hopper/NNN-MM` branch when they hold no commit beyond the default branch and no
+   uncommitted or untracked file. The next pass can launch the slice.
+2. If they hold either, nothing is lost: the branch is renamed `hopper-kept/NNN-MM` and the
+   worktree moved to `.hopper/kept/NNN-MM` (then `NNN-MM-2`, and so on). Release prints
+   both names and exits 0.
+3. With no claim on the remote but such leftovers, release does the same and exits 0. With
+   neither, it says `no claim` and exits 1.
+4. While a pass is still running that slice, release exits 1 and changes nothing. A pass that
+   was killed no longer counts once it and its worker have ended.
+5. A pass that finds a local branch or worktree for a ready slice skips it before asking
+   servo or claiming, says to run `hopper release NNN-MM`, and takes the next one.
+6. If the worktree cannot be made after the claim, the pass removes the claim it just made.
+7. Commits on a detached HEAD or another branch in hopper's worktree count as work: they
+   stay reachable from `hopper-kept/NNN-MM`.
+8. A refused release (work or an open pull request on the remote) leaves local files alone.
+
+=== docs/specs/004-unattended-rescues/slice-05-merged-claims.md
+---
+status: ready
+tests: acceptance/test_004_05.py
+needs: 004-04
+---
+
+# 004-05: Fix a squash-merged claim that cannot be released
+
+## Acceptance Criteria
+
+1. `hopper claims` prints `merged <url>` for a claim whose commit is the head of a pull
+   request merged into the default branch by squash or rebase. (After a merge commit it is
+   `empty`, as today.)
+2. `hopper release` deletes such a claim, exits 0, and clears the local worktree and branch
+   when their head is that same commit and they are clean.
+3. Local commits or files beyond the merged commit are kept, as in 004-04 criterion 2.
+4. A claim with a commit after the merged one, a pull request closed unmerged, or one
+   merged into another branch is still `work`: release exits 1 and deletes nothing.
+5. An open pull request from the branch still shows `pr <url>` and blocks release.
+6. If `gh` fails or answers with something that is not the expected JSON, release exits 2
+   and deletes nothing.
+7. With the claim already gone from the remote (GitHub deleted the branch), release still
+   clears the local worktree and branch whose head is that of a merged pull request.
+8. Merged pull requests are read with `gh api
+   repos/<owner>/<repo>/pulls?head=<owner>:<branch>&state=closed`, without `--jq`, from
+   the fields `html_url`, `merged_at`, `head.sha` and `base.ref`.
+
+=== docs/specs/004-unattended-rescues/spec.md
+---
+status: ready
+---
+
+# 004: An overnight schedule that needs no rescue
+
+## Why
+
+`hopper run --once` runs unattended, and five things still need a person in the morning.
+
+## Slices, in order
+
+1. [004-01](slice-01-time-limit.md): a hung agent is ended after a time limit.
+2. [004-02](slice-02-pushed-only.md): only pushed work is picked.
+3. [004-03](slice-03-republish.md): a lost draft pull request is opened later. **Draft:** it
+   needs [ADR-0004](../../decisions/adr-0004-finish-failed-publication.md).
+4. [004-04](slice-04-release-leftovers.md): release clears what a failed run left in the clone.
+5. [004-05](slice-05-merged-claims.md): a squash-merged claim can be released. Needs 004-04.
+
+## Open question (004-03)
+
+Should a later pass publish by itself a run that passed but could not be published
+(proposed ADR-0004), or should ADR-0003 stay, with a command a person runs instead?
+
+## Readings chosen
+
+- A time limit ends a run; it does not watch, steer or resume it, so ADR-0003 is kept.
+- The default limit is 120 minutes.
+- hopper never pulls or otherwise updates the owner's folder. A slice that differs from the
+  pushed one is skipped with the reason.
+- Release never throws away commits or uncommitted files. It moves them aside.
+
+## Where it ends
+
+Not covered; each stays as it is today:
+
+- A hung `jig`, `ready.py`, `git`, `gh` or plugin listing: the pass can still wait on it.
+- A process the worker started in a session of its own (`setsid`): may live on.
+- hopper killed with SIGKILL, or the machine stopping: the worker may live on, and nothing
+  is published.
+- A slice's linked files other than its own file and its spec's `spec.md` (say, a design
+  note) that are not pushed: not detected.
+- A `hopper/NNN-MM` branch checked out by hand somewhere other than hopper's worktree:
+  release refuses to move it, and says where it is.
+- Ignored files in a worktree that otherwise holds nothing: removed with the worktree.
+- A remote that is not on GitHub: a squash-merged claim still shows as `work`.
+- Work merged by hand without a pull request, or a pull request whose branch got more
+  commits after the merge: `work`, not released.
+
+## Older tests that will change
+
+Built on `tests/`, not `acceptance/`: `test_the_local_worktree_stays` (slice 003-02 AC 9) is
+replaced by 004-04; the fake jig's slice files must be pushed for 004-02; the fake `gh` must
+answer closed pull requests with `[]` for 004-05.
+

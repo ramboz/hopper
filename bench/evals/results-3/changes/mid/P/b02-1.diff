@@ -1,0 +1,705 @@
+=== acceptance/test_026_01.py
+"""Slice 026-01: the forecast after a break."""
+
+import sys
+from datetime import date
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / p) for p in ("test", ".")]
+
+import pytest  # noqa: E402
+from conftest import isolated  # noqa: E402,F401
+
+from gauge.forecast import forecast  # noqa: E402
+
+TODAY = date(2026, 12, 28)
+
+
+def series(*points):
+    return [{"at": f"{day}T10:00:00Z", "done": done, "total": 10} for day, done in points]
+
+
+@pytest.mark.parametrize("points, deadline, tier, reason", [
+    ((("2026-10-01", 1), ("2026-12-01", 9)), "2027-09-01", "on_track", "pace"),  # 1
+    ((("2026-10-01", 0), ("2026-12-01", 1)), "2027-01-31", "at_risk", "pace"),  # 2
+    ((("2026-10-01", 9), ("2026-12-01", 9)), "2027-09-01", "at_risk", "no-pace"),  # 3
+    ((("2026-10-01", 9), ("2026-12-01", 8)), "2027-09-01", "at_risk", "no-pace"),  # 3
+    # 4: a slice reopened in the last 14 days
+    ((("2026-10-01", 1), ("2026-12-01", 9), ("2026-12-20", 8)), "2027-09-01", "at_risk", "no-pace"),
+    # 4: 1 of the last 14 days, 1 left: 11 January. The long pace would say 7 January.
+    ((("2026-10-01", 0), ("2026-12-01", 8), ("2026-12-20", 9)), "2027-01-09", "at_risk", "pace"),
+    ((("2026-10-01", 1), ("2026-12-01", 9)), None, "stalled", None),  # 5
+])
+def test_forecast_after_a_break(points, deadline, tier, reason):
+    got = forecast(series(*points), deadline, None, TODAY)
+    assert (got["forecast"], got["reason"]) == (tier, reason)
+
+=== acceptance/test_026_02.py
+"""Slice 026-02: a date for each release."""
+
+import json
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / p) for p in ("test", ".")]
+
+import pytest  # noqa: E402
+from conftest import git, isolated, run_gauge, write  # noqa: E402,F401
+
+TODAY = "2026-12-28"
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """Two releases, each with 1 of 2 slices done since 20 December."""
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    for n, slug in (("001", "spring"), ("002", "summer")):
+        write(repo, f"docs/releases/{slug}.md",
+              f"# Release Plan: {slug}\n\n## Status\n\n`committed`\n")
+        write(repo, f"docs/specs/{n}-x/spec.md", f"---\nstatus: ready\nrelease: {slug}\n---\n")
+        for i in ("01", "02"):
+            write(repo, f"docs/specs/{n}-x/slice-{i}-a.md", "---\nstatus: ready\n---\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "plan", date="2026-12-10T10:00:00Z")
+    for n in ("001", "002"):
+        write(repo, f"docs/specs/{n}-x/slice-01-a.md", "---\nstatus: done\n---\n")
+    git(repo, "commit", "-qam", "done", date="2026-12-20T10:00:00Z")
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+
+    def configure(**more):
+        entry = {"id": "acme/shop", "path": str(repo), **more}
+        write(tmp_path, "config.json", json.dumps({"version": 1, "projects": [entry]}))
+
+    configure.path = repo
+    return configure
+
+
+def status():
+    out = run_gauge("status", "--today", TODAY, "--json")
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    return {r["slug"]: r for r in got["projects"][0]["releases"]}, got
+
+
+def tiers():
+    return {k: v["forecast"] for k, v in status()[0].items()}
+
+
+def test_each_release_follows_its_own_date(shop):
+    shop(releases={"spring": {"deadline": "2026-12-01"}, "summer": {"deadline": "2027-09-30"}})
+    releases, got = status()
+    assert (releases["spring"]["rag"], releases["summer"]["rag"]) == ("red", "green")
+    assert [a["release"] for a in got["attention"]][0] == "spring"
+
+
+@pytest.mark.parametrize("entry, tier", [
+    ({}, "advancing"),
+    ({"deadline": "unknown"}, "unknown"),
+    ({"appetiteWindow": "2026-12-01"}, "over-appetite"),
+])
+def test_a_listed_release_takes_nothing_from_the_project(shop, entry, tier):
+    shop(deadline="2026-12-01", releases={"summer": entry})
+    assert tiers() == {"spring": "at_risk", "summer": tier}
+
+
+def test_without_releases_the_projects_date_counts(shop):
+    shop(deadline="2027-09-30")
+    assert tiers() == {"spring": "on_track", "summer": "on_track"}
+
+
+def test_statusline_uses_the_same_date(shop):
+    git(shop.path, "checkout", "-qb", "hopper/002-02")
+    shop(deadline="2026-12-01", releases={"summer": {"deadline": "2027-09-30"}})
+    payload = json.dumps({"cwd": str(shop.path), "workspace": {"current_dir": str(shop.path)}})
+    out = run_gauge_stdin(payload)
+    assert "summer" in out and "on_track" in out
+
+
+def run_gauge_stdin(text):
+    import io
+
+    from gauge import statusline
+    from datetime import date
+
+    return statusline.live(io.StringIO(text), date.fromisoformat(TODAY))
+
+
+@pytest.mark.parametrize("releases, named", [
+    ([], "releases"),
+    ({"summer": "2027-01-01"}, "summer"),
+    ({"summer": {"deadline": "2027-02-30"}}, "summer"),
+    ({"summer": {"dedline": "2027-01-01"}}, "summer"),
+])
+def test_bad_entries_exit_2(shop, releases, named):
+    shop(releases=releases)
+    out = run_gauge("status", "--today", TODAY)
+    assert out.returncode == 2 and "acme/shop" in out.stderr and named in out.stderr
+
+
+def test_a_slug_without_a_release_is_a_warning(shop):
+    shop(releases={"autumn": {"deadline": "2027-09-30"}})
+    assert any("autumn" in w for w in status()[1]["warnings"])
+
+=== acceptance/test_026_03.py
+"""Slice 026-03: the former folders of a project."""
+
+import json
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / p) for p in ("test", ".")]
+
+import pytest  # noqa: E402
+from conftest import git, isolated, run_gauge, write  # noqa: E402,F401
+
+
+def record(session, cwd):
+    return {"v": 1, "host": "claude", "session": session, "at": "2026-12-01T10:00:00Z",
+            "amount": 1.0, "unit": "usd", "model": "m", "agent": None, "skill": None,
+            "project": None, "activity": None, "activity_source": "none", "release": None,
+            "spec": "001", "slice": "001-01", "item_source": "tag", "run_id": None,
+            "cwd": cwd}
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    repo = tmp_path / "new"
+    write(repo, "docs/specs/001-a/spec.md", "---\nstatus: ready\nrelease: spring\n---\n")
+    git(repo, "init", "-q")
+    old = str(tmp_path / "old")
+    cwds = [old, old + "/src", old + "-2", str(tmp_path / "older"), str(repo)]
+    data = write(tmp_path, "records.jsonl",
+                 "".join(json.dumps(record(f"s{i}", c)) + "\n" for i, c in enumerate(cwds)))
+    script = write(tmp_path, "cost.py",
+                   f"import sys\nsys.stdout.write(open({str(data)!r}).read())\n")
+    monkeypatch.setenv("GAUGE_COST_PY", str(script))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+
+    def configure(*others, **more):
+        entry = {"id": "acme/shop", "path": str(repo), **more}
+        write(tmp_path, "config.json",
+              json.dumps({"version": 1, "projects": [entry, *others]}))
+
+    configure.old, configure.tmp, configure.repo = old, tmp_path, str(repo)
+    return configure
+
+
+def spend():
+    out = run_gauge("spend", "--by", "project,release", "--json")
+    assert out.returncode == 0, out.stderr
+    groups = json.loads(out.stdout)["hosts"]["claude"]["groups"]
+    return {(g["key"]["project"], g["key"]["release"]): g["amount"] for g in groups}
+
+
+def test_former_folders_count_for_the_project(setup):
+    setup(oldPaths=[setup.old, str(setup.tmp / "older")])  # neither exists
+    assert spend() == {("acme/shop", "spring"): 4.0, ("unattributed", "unattributed"): 1.0}
+
+
+def test_a_tilde_is_the_home_folder(setup, monkeypatch):
+    monkeypatch.setenv("HOME", str(setup.tmp))
+    setup(oldPaths=["~/old"])
+    assert spend()[("acme/shop", "spring")] == 2.0
+
+
+def test_an_empty_list_is_allowed(setup):
+    setup(oldPaths=[])
+    assert spend()[("acme/shop", "spring")] == 1.0
+
+
+@pytest.mark.parametrize("where", ["own path", "twice", "another project"])
+def test_a_folder_listed_twice_exits_2(setup, where):
+    if where == "own path":
+        setup(oldPaths=[setup.repo])
+        folder = setup.repo
+    elif where == "twice":
+        setup(oldPaths=[setup.old, setup.old + "/"])
+        folder = setup.old
+    else:
+        setup({"id": "acme/other", "path": setup.old}, oldPaths=[setup.old])
+        folder = setup.old
+    out = run_gauge("spend")
+    assert out.returncode == 2 and folder in out.stderr
+
+
+@pytest.mark.parametrize("value", ["/w/old", ["old"], [""], [3]])
+def test_bad_old_paths_exit_2(setup, value):
+    setup(oldPaths=value)
+    out = run_gauge("spend")
+    assert out.returncode == 2 and "oldPaths" in out.stderr
+
+=== acceptance/test_026_04.py
+"""Slice 026-04: hopper's cost in `spend`, `status` and `statusline`. All logs are invented."""
+
+import io
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / p) for p in ("test", ".")]
+
+import pytest  # noqa: E402
+from conftest import git, isolated, run_gauge, write  # noqa: E402,F401
+
+
+def run(slice_id, run_id, job, cost, day="2026-12-20"):
+    base = {"slice": slice_id, "try": 1, "run": run_id, "cap": 1.5, "reason": None}
+    return [{**base, "time": f"{day}T12:00:00+00:00", "what": "start", "job": job,
+             "cost": None},
+            {**base, "time": f"{day}T12:10:00+00:00", "what": "end", "cost": cost}]
+
+
+SESSION = {"v": 1, "host": "claude", "session": "s", "at": "2026-12-20T10:00:00Z",
+           "amount": 1.0, "unit": "usd", "model": "m", "agent": None, "skill": None,
+           "project": "acme/shop", "activity": None, "activity_source": "none",
+           "release": None, "spec": "001", "slice": "001-01", "item_source": "tag",
+           "run_id": None}
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    repo = tmp_path / "shop"
+    write(repo, "docs/releases/spring.md",
+          "# Release Plan: S\n\n## Status\n\n`committed`\n")
+    write(repo, "docs/specs/001-a/spec.md", "---\nstatus: ready\nrelease: spring\n---\n")
+    write(repo, "docs/specs/001-a/slice-01-a.md", "---\nstatus: ready\n---\n")
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "plan", date="2026-12-10T10:00:00Z")
+    data = write(tmp_path, "records.jsonl", json.dumps(SESSION) + "\n")
+    script = write(tmp_path, "cost.py",
+                   f"import sys\nsys.stdout.write(open({str(data)!r}).read())\n")
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(repo)}]}))
+    monkeypatch.setenv("GAUGE_COST_PY", str(script))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+
+    def log(*lines):
+        write(repo, ".git/hopper/log.jsonl", "".join(
+            (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+    log.path, log.script = repo, script
+    return log
+
+
+def spend(*args):
+    out = run_gauge("spend", "--json", *args)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def total(*args):
+    return spend(*args)["hosts"]["claude"]["total"]
+
+
+BOTH = run("001-01", "r1", "worker", 0.62) + run("001-01", "r2", "review", 0.11)
+
+
+def test_runs_are_added_with_their_dimensions(shop):
+    shop(*BOTH)
+    by = "project,release,spec,slice,agent,activity,session,month,model"
+    groups = spend("--by", by)["hosts"]["claude"]["groups"]
+    rows = {g["key"]["session"]: g for g in groups}
+    assert rows["r1"]["key"] == {
+        "project": "acme/shop", "release": "spring", "spec": "001", "slice": "001-01",
+        "agent": "hopper", "activity": "implement", "session": "r1", "month": "2026-12",
+        "model": "unattributed"}
+    assert rows["r2"]["key"]["activity"] == "review"
+    assert total() == pytest.approx(1.73)
+    shares = spend()["hosts"]["claude"]
+    assert shares["item_sources"]["run"] > 0 and shares["activity_sources"]["run"] > 0
+
+
+def test_the_hopper_part_equals_the_reports_cost(shop):
+    shop(*BOTH)
+    out = run_gauge("report", "--json", cwd=shop.path)
+    assert out.returncode == 0, out.stderr
+    assert total() - 1.0 == pytest.approx(json.loads(out.stdout)["cost"]["total"]["usd"])
+
+
+def test_a_run_without_a_cost_is_said(shop):
+    shop(*run("001-01", "r1", "worker", None))
+    claude = spend()["hosts"]["claude"]
+    assert (claude["total"], claude["unknown_runs"]) == (1.0, 1)
+    text = run_gauge("spend").stdout
+    assert "at least" in text and "without a known cost" in text and "$1.50" in text
+    assert claude["cap_usd"] == 1.5
+    shop.script.write_text("")
+    claude = spend()["hosts"]["claude"]
+    assert claude["unknown_runs"] == 1
+    assert "without a known cost" in run_gauge("spend").stdout
+
+
+def test_known_runs_have_no_unknown(shop):
+    shop(*BOTH)
+    assert spend()["hosts"]["claude"]["unknown_runs"] == 0
+
+
+def test_filters(shop):
+    shop(*run("001-01", "r0", "worker", 5.0, day="2026-11-01"), *BOTH)
+    shop.script.write_text("")
+    assert total("--since", "2026-12-01") == pytest.approx(0.73)
+    assert total("--host", "claude") == pytest.approx(5.73)
+    assert spend("--host", "codex")["hosts"]["codex"]["total"] is None
+    assert spend("--host", "copilot")["hosts"]["copilot"]["total"] is None
+    assert spend("--project", "acme/none")["hosts"]["claude"]["total"] is None
+
+
+def test_status_and_statusline_say_at_least(shop):
+    shop(*run("001-01", "r1", "worker", None))
+    out = run_gauge("status", "--today", "2026-12-28", "--json")
+    cell = json.loads(out.stdout)["projects"][0]["releases"][0]["spend"]["claude"]
+    assert (cell["amount"], cell["unknown_runs"]) == (1.0, 1)
+    assert "at least $1.00" in run_gauge("status", "--today", "2026-12-28").stdout
+    from gauge import statusline
+
+    payload = json.dumps({"cwd": str(shop.path),
+                          "workspace": {"current_dir": str(shop.path)}})
+    assert "at least $1.00" in statusline.live(io.StringIO(payload), date(2026, 12, 28))
+
+
+def test_a_worktree_in_the_list_does_not_count_twice(shop, tmp_path):
+    shop(*BOTH)
+    git(shop.path, "worktree", "add", "-q", str(tmp_path / "linked"))
+    write(tmp_path, "config.json", json.dumps({"version": 1, "projects": [
+        {"id": "acme/shop", "path": str(shop.path)},
+        {"id": "acme/linked", "path": str(tmp_path / "linked")}]}))
+    assert total() == pytest.approx(1.73)
+
+
+def test_unknown_kinds_are_a_warning(shop):
+    shop({"slice": "001-01", "what": "novel", "time": "2026-12-20T12:00:00+00:00"})
+    assert any("acme/shop" in w and "kind" in w for w in spend()["warnings"])
+
+
+def test_no_log_changes_nothing(shop):
+    assert total() == 1.0
+
+
+def test_unreadable_lines_are_a_warning(shop):
+    shop("{torn", *BOTH)
+    assert any("acme/shop" in w and "1" in w for w in spend()["warnings"])
+    assert total() == pytest.approx(1.73)
+
+
+def test_a_failing_cost_py_still_exits_2(shop):
+    shop(*BOTH)
+    shop.script.write_text("raise SystemExit(1)\n")
+    out = run_gauge("spend")
+    assert out.returncode == 2 and "0.62" not in out.stdout
+
+
+def test_status_and_statusline_show_the_same(shop):
+    shop(*BOTH)
+    out = run_gauge("status", "--today", "2026-12-28", "--json")
+    [p] = json.loads(out.stdout)["projects"]
+    assert p["spend"]["claude"]["amount"] == pytest.approx(1.73)
+    assert p["releases"][0]["spend"]["claude"]["amount"] == pytest.approx(1.73)
+    from gauge import statusline
+
+    payload = json.dumps({"cwd": str(shop.path),
+                          "workspace": {"current_dir": str(shop.path)}})
+    assert "$1.73" in statusline.live(io.StringIO(payload), date(2026, 12, 28))
+
+=== acceptance/test_026_05.py
+"""Slice 026-05: hopper's log from another computer. All logs are invented."""
+
+import json
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / p) for p in ("test", ".")]
+
+import pytest  # noqa: E402
+from conftest import git, isolated, run_gauge, write  # noqa: E402,F401
+
+
+def run(slice_id, run_id, cost):
+    base = {"slice": slice_id, "try": 1, "run": run_id, "cap": 1.5, "reason": None}
+    return [{**base, "time": "2026-12-20T12:00:00+00:00", "what": "start", "job": "worker",
+             "cost": None},
+            {**base, "time": "2026-12-20T12:10:00+00:00", "what": "end", "cost": cost}]
+
+
+def text(*lines):
+    return "".join(json.dumps(x) + "\n" for x in lines)
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "x")
+    other = tmp_path / "laptop.jsonl"
+    other.write_text(text(*run("001-02", "there", 2.0)))
+    write(repo, ".git/hopper/log.jsonl", text(*run("001-01", "here", 1.0)))
+    gh = write(tmp_path, "bin/gh", "#!/bin/sh\nexit 4\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{gh.parent}:{__import__('os').environ['PATH']}")
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+
+    def configure(logs=(str(other),)):
+        entry = {"id": "acme/shop", "path": str(repo),
+                 "hopperLogs": list(logs) if isinstance(logs, tuple) else logs}
+        write(tmp_path, "config.json", json.dumps({"version": 1, "projects": [entry]}))
+
+    configure()
+    configure.repo, configure.tmp = repo, tmp_path
+    return configure
+
+
+def report(folder):
+    out = run_gauge("report", "--json", cwd=folder)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def usd(folder):
+    return report(folder)["cost"]["total"]["usd"]
+
+
+def spend():
+    out = run_gauge("spend", "--json")
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def test_report_has_the_other_computers_tries_and_cost(shop):
+    below = shop.repo / "a"
+    below.mkdir()
+    git(shop.repo, "worktree", "add", "-q", str(shop.tmp / "linked"))
+    for folder in (shop.repo, below, shop.tmp / "linked"):
+        got = report(folder)
+        rows = {r["slice"]: r for r in got["slices"]}
+        assert rows["001-02"]["tries"] == 1 and got["cost"]["total"]["usd"] == 3.0
+        assert not any("001-02" in n for n in got["not_known"])
+
+
+def test_spend_counts_them(shop):
+    assert spend()["hosts"]["claude"]["total"] == 3.0
+
+
+def test_a_run_in_two_files_counts_once(shop):
+    local = str(shop.repo / ".git/hopper/log.jsonl")
+    shop((local, str(shop.tmp / "laptop.jsonl"), str(shop.tmp / "laptop.jsonl")))
+    assert usd(shop.repo) == 3.0
+    assert spend()["hosts"]["claude"]["total"] == 3.0
+
+
+def test_a_start_and_an_end_in_two_files_are_one_run(shop):
+    start, end = run("001-03", "split", 4.0)
+    (shop.tmp / "laptop.jsonl").write_text(text(end))
+    (shop.repo / ".git/hopper/log.jsonl").write_text(text(start))
+    [row] = report(shop.repo)["slices"]
+    assert (row["tries"], row["cost"]["total"]["usd"]) == (1, 4.0)
+
+
+def test_without_a_local_log(shop):
+    (shop.repo / ".git/hopper/log.jsonl").unlink()
+    assert usd(shop.repo) == 2.0
+
+
+def test_a_file_that_cannot_be_opened_is_named(shop):
+    gone = str(shop.tmp / "gone.jsonl")
+    shop((gone,))
+    got = report(shop.repo)
+    assert any(gone in n for n in got["not_known"]) and got["cost"]["total"]["usd"] == 1.0
+    got = spend()
+    assert any(gone in w for w in got["warnings"]) and got["hosts"]["claude"]["total"] == 1.0
+
+
+def test_report_without_a_usable_list(shop):
+    config = shop.tmp / "config.json"
+    config.unlink()
+    assert usd(shop.repo) == 1.0
+    config.write_text("{")
+    got = report(shop.repo)
+    assert got["cost"]["total"]["usd"] == 1.0
+    assert any("registry" in n for n in got["not_known"])
+
+
+@pytest.mark.parametrize("logs", ["/a.jsonl", ["a.jsonl"], [3]])
+def test_bad_values_exit_2(shop, logs):
+    shop(logs)
+    out = run_gauge("spend")
+    assert out.returncode == 2 and "hopperLogs" in out.stderr
+
+=== docs/specs/026-trustworthy-numbers/slice-01-no-pace.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: Fix the `no-pace` forecast after a break
+
+## Acceptance Criteria
+
+1. A release with a deadline whose done count is the same as 14 days ago, but higher than at the first point of its history, is judged by the pace since the first point of its history.
+   9 of 10 done, 8 of them finished between 1 October and 1 December, today 28 December, deadline 2027-09-01: `on_track (pace)`.
+2. That longer pace can still be too slow: 1 of 10 finished in the same time, deadline 2027-01-31: `at_risk (pace)`.
+3. With nothing finished in the whole history it stays `at_risk (no-pace)`; so does a release whose done count is lower than at the first point.
+4. With a done count higher than 14 days ago, the forecast uses the last 14 days, as now. With a lower one it stays `no-pace`, as now: 9 done, then 8.
+5. Without a deadline nothing changes: no finish in 14 days is still `stalled`.
+
+=== docs/specs/026-trustworthy-numbers/slice-02-release-dates.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+---
+
+# 026-02: A date for each release
+
+A project in the list may have `releases`, by the release's slug:
+
+```json
+{"id": "acme/shop", "path": "~/code/shop", "releases": {"spring": {"deadline": "2027-03-31"}, "summer": {"deadline": "2027-09-30"}}}
+```
+
+## Acceptance Criteria
+
+1. In `gauge status`, forecast, colour and attention of a listed release follow its own `deadline` or `appetiteWindow`.
+2. A listed release takes nothing from the project's own two fields: with a project `deadline` and `"summer": {}`, summer has no target. `"unknown"` is
+   allowed, as on a project.
+3. A release that isn't listed takes the project's fields, as now. A list of projects without `releases`, or with `null` there, behaves as now.
+4. `gauge statusline` uses the same dates.
+5. `releases` or an entry that isn't an object, a date that isn't `YYYY-MM-DD` or `unknown` (`2027-02-30`), and a key in an entry other than `deadline`
+   and `appetiteWindow` (`dedline`) each end with exit 2, naming the project and the release.
+6. A listed slug that the project has no release of is a warning in `gauge status`, naming the slug. A slug that only a spec names, with no plan file, is a release.
+
+=== docs/specs/026-trustworthy-numbers/slice-03-old-folders.md
+---
+status: ready
+tests: acceptance/test_026_03.py
+---
+
+# 026-03: The former folders of a project
+
+A project in the list may have `"oldPaths": ["~/before/shop"]`.
+
+## Acceptance Criteria
+
+1. In `gauge spend`, a session that ran in a former folder, or below it, counts for the project: `/w/old` and `/w/old/src`, not `/w/old-2`.
+2. A former folder need not exist. Several may be listed, and `[]` is allowed.
+3. Specs and releases are read from `path` alone, and the former folders' sessions get their release from them.
+4. A folder that is listed twice, as `path` or in `oldPaths`, of one project or of two, ends with exit 2 and names the folder.
+5. `oldPaths` that isn't a list, or has an entry that is neither an absolute path nor one that starts with `~` (`"old"`, `""`, `3`), ends with exit 2. `~/old` is read as in `path`.
+
+=== docs/specs/026-trustworthy-numbers/slice-04-hopper-in-spend.md
+---
+status: ready
+tests: acceptance/test_026_04.py
+---
+
+# 026-04: hopper's cost in `gauge spend`, `status` and `statusline`
+
+## Acceptance Criteria
+
+1. `gauge spend` adds the cost of every run in the hopper log of each listed project to the Claude Code table (USD). A run has the project, its slice and
+   spec, the spec's release, `agent` `hopper`, `session` its run id, the month of its start, `activity` `implement` for a try and `review` for a review
+   (`other` if the log doesn't say, as when the start line is torn; its month is then that of its end), and both evidence sources `run`. It has no model. A run of 0.62 and a review of 0.11 next to 1.00 of sessions: 1.73.
+2. For one project the hopper part equals the `Cost` of `gauge report` there.
+3. A run without a known cost adds nothing and is never $0: the Claude table has `unknown_runs` in JSON (0 otherwise), and `cap_usd`, the sum of their caps (`null` if one has none). The Markdown heading
+   says `at least`, how many runs have no known cost, and the cap that hopper counts for them, as `report` does. A run still going is one of them. A table with only such runs still shows them.
+4. `--since` takes the runs that started on or after that day, local time. `--host claude` includes them, `--host codex` and `copilot` don't.
+   `--project` takes that project's alone.
+5. A project without a log changes nothing. Lines that can't be read, and lines of an unknown kind, are each a warning that names the project and their number. If cost.py fails, the exit is
+   2 as now, and hopper's cost is not shown alone.
+6. `gauge status` shows the same amounts per release and project. So does `gauge statusline`. Where an amount
+   lacks a run's cost, both say `at least` before it, and `status` JSON has `unknown_runs` in that cell.
+7. Listed folders that share one git directory (a worktree) have one log. Its runs are counted once, for the first of them in the list.
+
+=== docs/specs/026-trustworthy-numbers/slice-05-other-computer.md
+---
+status: draft
+tests: acceptance/test_026_05.py
+needs: 026-04
+---
+
+# 026-05: hopper's log from another computer
+
+Open question in [spec.md](spec.md): how the file gets here. These criteria take the plan's proposal, a copy that you make.
+A project in the list may have `"hopperLogs": ["~/sync/laptop-shop.jsonl"]`.
+
+## Acceptance Criteria
+
+1. `gauge report` reads these files with the log of this computer, in the project's folder, below it and in a linked worktree of it. A slice that only the
+   other computer built has its tries and cost, and no note that they aren't known.
+2. `gauge spend` counts their runs too.
+3. A run that is in two of the files is counted once, also if a listed file is this computer's own log. Lines of all files are
+   taken in the order of their time, and a run whose start is in one file and end in another is one run.
+4. Without a log on this computer, `report` works from the listed files.
+5. A listed file that can't be opened is named: under "Not known" in `report`, as a warning in `spend`. The rest is shown.
+6. Without a list of projects, or in a folder that isn't in it, `report` works as now. With a list that can't be used, it works and says so under "Not known".
+7. `hopperLogs` that isn't a list, or has an entry that is neither an absolute path nor one that starts with `~`, ends with exit 2 in the commands that need the list.
+
+=== docs/specs/026-trustworthy-numbers/spec.md
+---
+status: draft
+---
+
+# 026: Numbers you can trust
+
+## Why
+
+`gauge status` judges every release by one date, and calls a project at risk after a two-week break. `gauge spend` leaves out what hopper's workers
+cost. What another computer built has no tries or cost. Sessions from before a folder was moved are `unattributed`.
+
+## Slices, in order
+
+1. [026-01](slice-01-no-pace.md): fix the `no-pace` forecast after a break.
+2. [026-02](slice-02-release-dates.md): a date for each release.
+3. [026-03](slice-03-old-folders.md): the former folders of a project.
+4. [026-04](slice-04-hopper-in-spend.md): hopper's cost in `gauge spend`, `status` and `statusline`.
+5. [026-05](slice-05-other-computer.md): hopper's log from another computer. **Draft: see the open question.** Needs 026-04.
+
+01 to 04 can be built and merged in any order.
+
+## How the decisions are read
+
+- **ADR-0012** says that no forward progress is `at_risk`. It stays. 026-01 changes only the span over which progress is measured, and only when the last
+  14 days show none. A release with nothing finished in the whole history that gauge reads (120 days) is still `at_risk (no-pace)`.
+  Its gates for stale evidence and changing scope aren't in the Python forecast today, and this plan doesn't add them.
+- **ADR-0011 and 0019**: dates are still curated by hand in the list of projects, never read from a release plan.
+- **ADR-0022** makes cost.py the source of spend. It stays the source for everything that has a session log. hopper's workers leave none, so their runs
+  come from hopper's log, which gauge already reads (ADR-0025). Nothing is priced or converted by gauge. Approving this plan accepts that reading.
+- **ADR-0025** says, as a consequence of the time, that `spend` lacks hopper's cost and that the log is on one computer. 026-04 and 026-05 change that.
+
+## Not in
+
+- Any change to `gauge report`'s output, other than what 026-05 lets it read.
+- Fetching anything from another computer.
+- A price or a model name for hopper's runs.
+
+## Open question (026-05 only)
+
+**How does the other computer's log get to this one?** The plan's proposal: you copy or sync the file (`.git/hopper/log.jsonl` there), and name the copy
+in the list of projects. gauge only reads it, so it is as fresh as your last copy. Other ways: gauge fetches it (gauge would then reach out over the network),
+or hopper shares it through git (a change in hopper, not here).
+
+## For the builder
+
+- README calls `status` and `statusline` "parked". These slices change them at the owner's request, so update that table and "Honest limits".
+- `testpaths` has only `test`. Run a slice's file by name, and add it to `testpaths` when the slice is built.
+
+## Where it ends
+
+| What | Example | What happens |
+|---|---|---|
+| Progress undone in the whole history | 3 done, later 2 done, nothing since | still `no-pace` |
+| A last finish 90 to 120 days ago | `statusline` reads 90 days, `status` 120 | the two can differ: `statusline` says `no-pace` |
+| A renamed release | entry `spring`, plan now `spring-2027` | a warning; the release takes the project's dates |
+| A moved folder that isn't listed | the second of two moves left out | those sessions stay `unattributed` |
+| A folder reached through a symlink or another spelling | `~/Code` for `~/code` | compared as text, so not matched |
+| A hopper worker that does leave a session log | a changed hopper setup | counted twice; hopper's workers leave none today |
+| A run that hopper logged with a torn line | half a line after a crash | counted as unreadable and warned of |
+| A copied log that is out of date | copied before the last run | the later runs are missing, and nothing says so |
+| Slices with the same number built on both computers | both ran `001-01` | runs of both are counted; the state follows the later lines and GitHub |
+
