@@ -68,5 +68,5 @@ An iPhone app would be a third case. Apps in Apple's simulator run as programs o
 - `sandbox-exec` works, but Apple calls it deprecated. If it goes, this goes. Claude Code's own sandbox rests on the same part of macOS.
 - With a browser on, any program on this computer may talk to it while it runs, as with every browser that Puppeteer starts.
 - If another program built on Chromium runs on this computer, the browser may reach its services with Chromium's name. That can't be told apart by the name.
-- Somebody who breaks the browser itself could find out which names exist in the owner's folders, though not read them. A page can't.
+- Somebody who breaks the browser itself could go through the names of all files on this computer, though not read them: Chrome doesn't start without the call that tells them. A worker can do that without a browser, too. A page can't. (Corrected on 2026-12-28: it said that such a browser could only find out which names exist.)
 - `bench/walls` has to run again when the browser changes, as after an update of Claude Code.
