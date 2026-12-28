@@ -34,7 +34,9 @@ For developers with a project on GitHub that has tests, who plan in small slices
 the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo, and install the plugins `jig-lean` and `hopper` for the project:
 
 ```sh
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/v0.2.0-beta.1/.claude-plugin/marketplace.json
+claude plugin install jig-lean@jig-lean --scope local
 claude plugin install hopper@hopper --scope local
 ```
 
