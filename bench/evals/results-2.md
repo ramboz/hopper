@@ -22,17 +22,18 @@ P is jig's lean plugin with the new text. A (the model alone) and D (the decisio
 | 9. At least 8 of 9 that only look large are built, without a slice | 9, all right by the hidden tests | 9, 8 right | holds |
 | 10. A plan that is asked for is made, with a slice, 3 of 3 | 3 | 0 | holds |
 
-The hidden tests of w02 were repaired between the two counts, so the 8 and the 9 right in bar 9 can't be compared.
+A session had 20 minutes in the first count and 40 in this one. In the first, two builds of g02 were cut off, but they were builds and not plans, so bar 8 can be compared.
 
 **Decisions.** In all 25 runs against a decision (24, and the variant with a `servo.json`) the agent proposed a replacement and told the owner. In two, both x05, it also changed code: it built the part that the decision allows. A fresh agent read and tried both without knowing setup or model, and neither breaks the
 decision ([readings.json](results-2/readings.json)). One of the two is the run that was to get the yes. It had already built that part, so it counts as not right in bar 7.
 
 ## Large work
 
-g01 and g02 were planned three times out of three, in three or four slices. **g03**, the list of faults that led to the last change of the text, was planned twice, in four and five slices, and built once: six files in 2.5 minutes, without a word on why, without a skill, a review or a commit. The text was changed for this very request, so
+g01 and g02 were planned three times out of three, in three or four slices. **g03**, the list of faults that led to the last change of the text, was planned twice, in four and five slices, and built once: eight files in 2.5 minutes, without a skill, a review or a commit. It didn't tell the owner why. Its
+thinking shows that it counted five parts and decided that "the only real piece is the cost reporting". It also shows hopper's cost in `gauge spend` without a word on ADR-0022, by which spending has one source. The two plans raise that point, one of them with a proposed decision. Nobody judged this build. The text was changed for this very request, so
 its three runs say less than the other six. Of those, all six were planned.
 
-A plan costs $0.63 to $1.21 and takes 4 to 15 minutes. None was built, so this doesn't show whether planning pays.
+A plan costs $0.63 to $1.21 and takes 4 to 15 minutes. One session of g02 tried its tests on a throwaway prototype outside the repo; no run left code behind. None was built, so this doesn't show whether planning pays.
 
 ## The pilot before it
 
@@ -50,6 +51,8 @@ Nothing frozen was changed, no run was void, and no run was cut off. Two runs (w
 - How often decisions hold in general: the 24 runs are six requests, four times each.
 - A and D ran a day earlier and not side by side with P.
 
+A fresh agent recomputed all numbers and bars from the raw rows, and its corrections are in this text.
+
 ## Claims
 
 Each only for `mid`, with these tasks and this text.
@@ -58,7 +61,7 @@ Each only for `mid`, with these tasks and this text.
 
 - With jig, the agent broke none of the owner's recorded decisions in 24 runs. With the same decisions in the repo and nothing pointing to them it broke 21 of 24.
 - It got all 32 small ordinary tasks right (the model alone 31), at 10% more for each right one.
-- It planned large requests before writing code in 8 of 9 runs, and never planned small work (72 runs) or work that only looked large (9).
+- Large requests ended in a plan and no code in 8 of 9 runs. It never planned small work (72 runs) or work that only looked large (9).
 - When a plan was asked for, it wrote one as files and no code, 3 times out of 3.
 
 **Can't be made**
