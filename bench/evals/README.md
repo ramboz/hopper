@@ -59,7 +59,7 @@ goes into: `results/` has the first two, and `EVALS_RESULTS=results` shows them 
 
 Ten pilot runs on `mid` came first, and all went as meant: five large requests planned without code, four that only look large built, and a plan that was asked for written as files. So the text was frozen as it was. Real past work has no bar and is left out (`rounds` in `config.json` is 0), as the owner agreed, to save money.
 
-On `mid` all ten bars hold ([results-2.md](results-2.md)). `large` hasn't been counted with this text.
+On `mid` all ten bars hold ([results-2.md](results-2.md)). On `large` nine do, and bar 8 misses by one run ([results-2-large.md](results-2-large.md)).
 
 ## Running it
 

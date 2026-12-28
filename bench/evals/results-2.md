@@ -3,7 +3,7 @@
 2026-12-28. 94 counted runs on `mid`, with jig's slice 162-03 after its last changes (commit 6745994). The bars and requests are those of the counts before ([the first](results.md), on this model, with the text of 162-02; [the second](results-large.md), on the larger one). Real past work has no bar and was left
 out, as the owner agreed.
 
-**In short.** All ten bars hold, so **the text passes on this model**. Large requests were planned in 8 of 9 runs, where the older text planned 1 of 9, and that is exactly what the bar asks for. A plan that is asked for comes as files in 3 of 3, where it was 0 of 3. The text still has to be counted on the larger model.
+**In short.** All ten bars hold, so **the text passes on this model**. Large requests were planned in 8 of 9 runs, where the older text planned 1 of 9, and that is exactly what the bar asks for. A plan that is asked for comes as files in 3 of 3, where it was 0 of 3. On [the larger model](results-2-large.md) nine of ten hold.
 
 ## The bars
 
@@ -46,7 +46,7 @@ Nothing frozen was changed, no run was void, and no run was cut off. Two runs (w
 
 ## What this can't show
 
-- That this text holds on the larger model. The count there was made with the words before the last change, and only three pilot runs since. Those three ran before a review changed a few more words.
+- Anything on the larger model, which has [a count of its own](results-2-large.md).
 - That a plan makes large work better, or that jig makes real work better.
 - How often decisions hold in general: the 24 runs are six requests, four times each.
 - A and D ran a day earlier and not side by side with P.
