@@ -1,0 +1,560 @@
+=== acceptance/lean026.py
+"""Spec 026: a project, hopper's log and a stand-in for `gh`. All of the data is invented."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+UNSEEN = "GraphQL: Could not resolve to a Repository with the name 'acme/shop'. (repository)"
+
+
+def line(slice_id, what, minute=0, **more):
+    return {"time": f"2026-03-01T22:{minute:02d}:00+00:00", "slice": slice_id, "what": what,
+            **more}
+
+
+def run(slice_id="001-01", cost=1.25, job="worker", minute=1):
+    key = {"run": f"{slice_id}-{job}-{minute}", "cap": 1.5, "try": 1}
+    return [line(slice_id, "start", minute, job=job, until=0, **key),
+            line(slice_id, "end", minute + 1, cost=cost, **key)]
+
+
+def check(name="test", conclusion="SUCCESS", status="COMPLETED", workflow="ci", minute=20):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": status,
+            "conclusion": conclusion, "startedAt": f"2026-03-01T22:{minute:02d}:00Z"}
+
+
+def commit_status(name, state):
+    return {"__typename": "StatusContext", "context": name, "state": state,
+            "startedAt": "2026-03-01T22:21:00Z"}
+
+
+def pull(*checks, slice_id="001-01", draft=False, labels=()):
+    return {"number": 7, "url": URL + "7", "title": f"feat: A thing ({slice_id})",
+            "state": "OPEN", "isDraft": draft, "isCrossRepository": False,
+            "headRefName": f"hopper/{slice_id}", "labels": [{"name": x} for x in labels],
+            "createdAt": "2026-03-01T22:12:00Z", "closedAt": None, "mergedAt": None,
+            "mergedBy": None,
+            "statusCheckRollup": [check("servo", workflow="servo"),
+                                  commit_status("servo-review", "SUCCESS"), *checks]}
+
+
+class Shop:
+    def __init__(self, base):
+        self.base, self.path = base, base / "shop"
+        self.path.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.path)], check=True)
+        for args in (["remote", "add", "origin", "git@github.com:acme/shop.git"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.com",
+                      "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(self.path), *args], check=True)
+
+    def log(self, *lines):
+        folder = self.path / ".git" / "hopper"
+        folder.mkdir(exist_ok=True)
+        (folder / "log.jsonl").write_text("".join(
+            (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+    def gh(self, *pulls, seen=True, login=True):
+        """`pr list --search` lists, and finds nothing where the repository can't be seen.
+        Any other call says whether it can."""
+        (self.base / "bin").mkdir(exist_ok=True)
+        stub = self.base / "bin" / "gh"
+        stub.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"if not {login}:\n    sys.exit('To get started, please run:  gh auth login')\n"
+            f"if '--search' in sys.argv:\n    print({json.dumps(list(pulls) if seen else [])!r})\n"
+            f"elif {seen}:\n    print('{{\"name\": \"shop\"}}')\n"
+            f"else:\n    sys.exit({UNSEEN!r})\n")
+        stub.chmod(0o755)
+
+    def gauge(self, *args, stdin=""):
+        return subprocess.run([sys.executable, "-m", "gauge", *args], cwd=self.path,
+                              input=stdin, capture_output=True, text=True)
+
+    def report(self, *args):
+        out = self.gauge("report", *args)
+        assert out.returncode == 0, out.stderr
+        return out.stdout
+
+    def data(self):
+        return json.loads(self.report("--json"))
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """Isolated from the real home, logs, `gh` and network."""
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        folder = tmp_path / var.lower()
+        folder.mkdir()
+        monkeypatch.setenv(var, str(folder))
+    it = Shop(tmp_path)
+    cost = tmp_path / "cost.py"
+    cost.write_text("")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var, value in (("GAUGE_COST_PY", cost), ("GAUGE_CONFIG", config),
+                       ("GAUGE_JIG", "/nonexistent/jig"), ("SERVO_LEDGER", tmp_path / "none"),
+                       ("PYTHONPATH", ROOT), ("TZ", "UTC"),
+                       ("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")):
+        monkeypatch.setenv(var, str(value))
+    it.gh()
+    return it
+
+=== acceptance/test_026_01.py
+from lean026 import line, run, shop  # noqa: F401
+
+SURE = "Nothing from hopper."
+UNSURE = "Nothing from hopper in the log, and what GitHub has isn't known."
+
+
+def test_1_an_unseen_repository_is_no_answer(shop):  # noqa: F811
+    shop.log()
+    shop.gh(seen=False)
+    data = shop.data()
+    assert data["github"] is False
+    assert any(x.startswith("GitHub: ") and "Could not resolve" in x for x in data["not_known"])
+
+
+def test_2_it_does_not_say_that_there_is_nothing(shop):  # noqa: F811
+    shop.log()
+    shop.gh(seen=False)
+    out = shop.report()
+    assert UNSURE in out and SURE not in out
+    since = shop.report("--since", "2026-03-01")
+    assert "Nothing from hopper in the log since 2026-03-01" in since
+    assert "and what GitHub has isn't known." in since
+
+
+def test_3_slices_come_from_the_log_alone(shop):  # noqa: F811
+    shop.log(line("001-01", "claim"), *run(),
+             line("001-01", "pr", 5, pr="https://github.com/acme/shop/pull/7", pull=7))
+    shop.gh(seen=False)
+    out = shop.report()
+    assert "by the log alone" in out and "doesn't show its pull request" not in out
+
+
+def test_4_without_a_log_it_exits_2(shop):  # noqa: F811
+    shop.gh(seen=False)
+    out = shop.gauge("report")
+    assert (out.returncode, out.stdout) == (2, "") and "Could not resolve" in out.stderr
+
+
+def test_5_without_a_login_it_is_not_sure_either(shop):  # noqa: F811
+    shop.log()
+    shop.gh(login=False)
+    out = shop.report()
+    assert UNSURE in out and SURE not in out
+
+
+def test_6_a_seen_repository_without_pulls_has_nothing(shop):  # noqa: F811
+    shop.log()
+    assert SURE in shop.report()
+    assert shop.data()["github"] is True
+
+=== acceptance/test_026_02.py
+import pytest
+from lean026 import check, commit_status, pull, shop  # noqa: F401
+
+LOOK = "look at it first: not every check has passed"
+MERGE = "merge it or close it"
+
+
+def row(shop, *checks, **more):  # noqa: F811
+    shop.gh(pull(*checks, **more))
+    [found] = shop.data()["slices"]
+    return found
+
+
+def test_1_a_failed_check_is_named(shop):  # noqa: F811
+    found = row(shop, check(conclusion="FAILURE"))
+    assert found["next"] == LOOK and found["checks"]["test"] == "failed"
+    assert "test failed" in shop.report()
+
+
+@pytest.mark.parametrize("status, conclusion, word", [
+    ("QUEUED", "", "pending"), ("IN_PROGRESS", "", "pending"),
+    ("COMPLETED", "CANCELLED", "cancelled"), ("COMPLETED", "TIMED_OUT", "timed out")])
+def test_2_a_check_run_that_has_not_passed(shop, status, conclusion, word):  # noqa: F811
+    found = row(shop, check(status=status, conclusion=conclusion))
+    assert (found["next"], found["checks"]["test"]) == (LOOK, word)
+
+
+@pytest.mark.parametrize("state, word", [
+    ("PENDING", "pending"), ("EXPECTED", "pending"), ("FAILURE", "failed"),
+    ("ERROR", "no verdict")])
+def test_3_a_commit_status(shop, state, word):  # noqa: F811
+    found = row(shop, commit_status("ci/lint", state))
+    assert (found["next"], found["checks"]["ci/lint"]) == (LOOK, word)
+
+
+def test_4_what_passed_changes_nothing(shop):  # noqa: F811
+    found = row(shop, check("a"), check("b", "NEUTRAL"), check("c", "SKIPPED"),
+                commit_status("d", "SUCCESS"))
+    assert found["next"] == MERGE and set(found["checks"]) == {"servo", "servo-review"}
+
+
+def test_5_the_latest_run_counts(shop):  # noqa: F811
+    assert row(shop, check(conclusion="FAILURE", minute=20), check(minute=30))["next"] == MERGE
+
+
+def actions(run_id, job, conclusion, minute):
+    address = f"https://github.com/acme/shop/actions/runs/{run_id}/job/{job}"
+    return dict(check(conclusion=conclusion, minute=minute), detailsUrl=address)
+
+
+def test_5_run_again_or_run_twice(shop):  # noqa: F811
+    again = row(shop, actions(1, 1, "FAILURE", 20), actions(1, 2, "SUCCESS", 30))
+    assert again["next"] == MERGE
+    twice = row(shop, actions(1, 1, "FAILURE", 20), actions(2, 2, "SUCCESS", 30))
+    assert (twice["next"], twice["checks"]["test"]) == (LOOK, "failed")
+
+
+def test_6_each_workflow_counts(shop):  # noqa: F811
+    found = row(shop, check(conclusion="FAILURE", minute=20), check(workflow="other", minute=30))
+    assert (found["next"], found["checks"]["test"]) == (LOOK, "failed")
+
+
+def test_7_a_stuck_draft(shop):  # noqa: F811
+    found = row(shop, check(conclusion="FAILURE"), draft=True, labels=["stuck"])
+    assert (found["state"], found["next"]) == ("stuck", LOOK)
+
+
+def test_7_a_ready_one_with_the_label(shop):  # noqa: F811
+    found = row(shop, check(conclusion="FAILURE"), labels=["stuck"])
+    assert (found["state"], found["next"]) == ("waiting", LOOK)
+
+=== acceptance/test_026_03.py
+import json
+import subprocess
+
+from lean026 import line, run, shop  # noqa: F401
+
+HEAD = "hopper's workers and reviews, not in the amounts above:"
+
+
+def spent(shop, *args):  # noqa: F811
+    out = shop.gauge("spend", "--json", *args)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def status(shop):  # noqa: F811
+    return json.loads(shop.gauge("status", "--json").stdout)["projects"][0]
+
+
+def statusline(shop):  # noqa: F811
+    return shop.gauge("statusline", "--live", stdin=json.dumps({"cwd": str(shop.path)})).stdout
+
+
+def test_1_spend_says_how_much(shop):  # noqa: F811
+    shop.log(*run(cost=1.0), *run(job="review", cost=0.25, minute=5))
+    out = shop.gauge("spend").stdout
+    assert HEAD in out and "- acme/shop: $1.25" in out
+
+
+def test_2_spend_as_data(shop):  # noqa: F811
+    assert spent(shop)["hopper"] == []
+    shop.log(*run())
+    assert spent(shop)["hopper"] == [{"project": "acme/shop", "usd": 1.25, "complete": True,
+                                     "runs": 1, "unknown_runs": 0, "running": 0,
+                                     "cap_usd": None}]
+
+
+def test_3_what_is_not_known(shop):  # noqa: F811
+    shop.log(*run(cost=1.0), *run(cost=None, minute=5))
+    assert ("at least $1.00 (1 without a known cost, for which hopper counts the cap of $1.50)"
+            in shop.gauge("spend").stdout)
+    shop.log(*run(), "torn{")
+    assert "at least $1.25" in shop.gauge("spend").stdout
+
+
+def test_4_since(shop):  # noqa: F811
+    shop.log(*run())
+    assert spent(shop, "--since", "2026-03-01")["hopper"][0]["usd"] == 1.25
+    assert spent(shop, "--since", "2026-03-02")["hopper"] == []
+
+
+def test_5_project_and_host(shop):  # noqa: F811
+    shop.log(*run())
+    assert len(spent(shop, "--project", "acme/shop")["hopper"]) == 1
+    assert spent(shop, "--project", "acme/other")["hopper"] == []
+    assert spent(shop, "--host", "codex")["hopper"] == []
+    assert spent(shop, "--host", "copilot")["hopper"] == []
+    assert len(spent(shop, "--host", "claude")["hopper"]) == 1
+
+
+def test_6_where_hopper_has_not_run(shop):  # noqa: F811
+    shop.log(line("001-01", "claim"))
+    assert HEAD not in shop.gauge("spend").stdout
+    assert "hopper's workers" not in shop.gauge("status").stdout
+    assert "hopper" not in statusline(shop)
+
+
+def test_7_status(shop):  # noqa: F811
+    assert status(shop)["not_in_spend"] == []
+    shop.log(*run())
+    assert status(shop)["not_in_spend"] == ["hopper"]
+    assert ("Not in these amounts: hopper's workers and reviews (`gauge report` in the "
+            "project's folder adds them up).") in shop.gauge("status").stdout
+
+
+def test_8_statusline(shop):  # noqa: F811
+    shop.log(*run())
+    assert "no spend · without hopper" in statusline(shop)
+
+
+def test_9_a_log_that_cannot_be_opened(shop):  # noqa: F811
+    (shop.path / ".git" / "hopper" / "log.jsonl").mkdir(parents=True)
+    assert "- acme/shop: not known" in shop.gauge("spend").stdout
+    assert status(shop)["not_in_spend"] == ["hopper"]
+
+
+def test_10_lines_that_may_be_runs(shop):  # noqa: F811
+    shop.log("torn{")
+    assert "- acme/shop: not known" in shop.gauge("spend").stdout
+    shop.log(line("001-01", "a-new-kind", cost=2.0))
+    assert spent(shop)["hopper"][0]["complete"] is False
+
+
+def test_11_worktrees_and_shared_logs(shop):  # noqa: F811
+    shop.log(*run())
+    linked, below = shop.base / "linked", shop.path / "below"
+    subprocess.run(["git", "-C", str(shop.path), "worktree", "add", "-q", str(linked)], check=True)
+    below.mkdir()
+    config = shop.base / "config.json"
+    for folder in (linked, below):
+        config.write_text(json.dumps(
+            {"version": 1, "projects": [{"id": "acme/shop", "path": str(folder)}]}))
+        assert spent(shop)["hopper"][0]["usd"] == 1.25
+    config.write_text(json.dumps({"version": 1, "projects": [
+        {"id": "acme/shop", "path": str(shop.path)}, {"id": "acme/two", "path": str(linked)}]}))
+    assert [x["project"] for x in spent(shop)["hopper"]] == ["acme/shop"]
+
+=== acceptance/test_026_04.py
+import pytest
+from lean026 import shop  # noqa: F401
+
+
+@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "2026-3-1", "01.03.2026", ""])
+def test_1_a_mistake_is_explained(shop, value):  # noqa: F811
+    out = shop.gauge("report", "--since", value)
+    assert out.returncode == 2 and "_since" not in out.stderr
+    assert (f"'{value}' is not a day or a minute; write 2026-03-01 or 2026-03-01T18:30"
+            in out.stderr)
+
+
+@pytest.mark.parametrize("value", ["2026-03-01", "2026-03-01T18:30"])
+def test_2_a_day_and_a_minute_work(shop, value):  # noqa: F811
+    shop.log()
+    assert shop.gauge("report", "--since", value).returncode == 0
+
+
+@pytest.mark.parametrize("value", ["0001-01-01", "9999-12-31"])
+def test_3_the_ends_of_time(shop, monkeypatch, value):  # noqa: F811
+    shop.log()
+    for zone in ("UTC-14", "UTC+12"):
+        monkeypatch.setenv("TZ", zone)
+        out = shop.gauge("report", "--since", value)
+        assert out.returncode in (0, 2) and "Traceback" not in out.stderr
+
+=== acceptance/test_026_05.py
+from lean026 import line, pull, run, shop  # noqa: F401
+
+NO_LOG = "there is no log of hopper in this clone (run `gauge report` in the clone where hopper ran)"
+
+
+def test_1_no_log(shop):  # noqa: F811
+    shop.gh(pull())
+    assert f"{NO_LOG}, so tries and costs aren't known" in shop.report()
+
+
+def test_2_no_log_and_no_github(shop):  # noqa: F811
+    shop.gh(login=False)
+    out = shop.gauge("report")
+    assert out.returncode == 2 and NO_LOG in out.stderr
+
+
+def test_3_a_slice_that_this_log_lacks(shop):  # noqa: F811
+    shop.log(*run())
+    shop.gh(pull(slice_id="001-02"))
+    assert "001-02: not in this clone's log, so its tries and cost aren't known" in shop.report()
+
+
+def test_4_a_slice_lost_to_another(shop):  # noqa: F811
+    shop.log(line("001-01", "claim"), line("001-01", "lost", 1))
+    shop.gh(pull())
+    assert ("001-01: another clone or computer has it, so what it spent there isn't known"
+            in shop.report())
+
+
+def test_5_claimed_elsewhere(shop):  # noqa: F811
+    shop.log(line("001-01", "lost"))
+    assert "claimed by another clone or computer" in shop.report()
+
+=== docs/specs/026-say-what-is-not-known/slice-01-unseen-repository.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: Fix "Nothing from hopper" for a repository that gh can't see
+
+The pull requests are still asked for with `gh pr list … --search`. Whether the repository can be seen is told by the exit code of `gh`.
+
+## Acceptance Criteria
+
+1. If that finds none and `gh` can't see the repository, `--json` has `"github": false`, and a note under "Not known" starts with "GitHub: " and gives
+   the reason that `gh` gave, such as "Could not resolve to a Repository".
+2. With an empty log in that case, the text doesn't say "Nothing from hopper." but "Nothing from hopper in the log, and what GitHub has isn't known."
+   With `--since` it says "Nothing from hopper in the log since …, and what GitHub has isn't known."
+3. With slices in the log in that case, they are reported "by the log alone", and no note says "GitHub doesn't show its pull request".
+4. With no log in that case, it exits 2, prints nothing on standard output, and gives the reason of `gh`.
+5. Criterion 2 holds too if `gh` has no login.
+6. If `gh` sees the repository and there is no pull request and the log is empty, it says "Nothing from hopper." and `"github"` is `true`.
+
+=== docs/specs/026-say-what-is-not-known/slice-02-other-checks.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+---
+
+# 026-02: Fix the advice to merge while another check has failed or is running
+
+"Another check" is any check of the pull request but `servo` and `servo-review`.
+
+## Acceptance Criteria
+
+1. An open pull request that is ready, with both of servo's checks passed and another check run failed, has `next: look at it first: not every check has
+   passed`. The check is named with its result, such as `test failed`, in the text and in `checks`.
+2. The same holds for a check run that is queued or in progress (`test pending`), cancelled (`test cancelled`) or timed out (`test timed out`).
+3. The same holds for a commit status: `PENDING` and `EXPECTED` are `pending`, `FAILURE` is `failed`, `ERROR` is `no verdict`.
+4. Another check that succeeded, is neutral or was skipped changes nothing: `merge it or close it`, and `checks` has only servo's two.
+5. A check that was run again counts by the latest: failed, then succeeded, in the same workflow run (`…/actions/runs/1/job/…` in
+   `detailsUrl`) is passed. Two workflow runs both count, as when `push` and `pull_request` start one each: failed in `runs/1` and succeeded
+   in `runs/2` is `failed`. Without such an address, the latest of the same name and workflow counts.
+6. Two checks of the same name in different workflows both count: if one has failed, it is `failed`.
+7. A draft with the label `stuck`, both of servo's checks passed and another check failed, stays `stuck`. Its `next` is
+   `look at it first: not every check has passed`, and says nothing of merging. A pull request with that label that is ready stays `waiting`,
+   with the same `next`.
+
+=== docs/specs/026-say-what-is-not-known/slice-03-hopper-cost.md
+---
+status: ready
+tests: acceptance/test_026_03.py
+---
+
+# 026-03: `spend`, `status` and the statusline say that hopper's cost is not in them
+
+The words for an amount are those of `gauge report`.
+
+## Acceptance Criteria
+
+1. `gauge spend` has, for each registered project whose log has a run, the line `- acme/shop: $1.25` (builder and review together) under the line
+   `hopper's workers and reviews, not in the amounts above:`. The hosts' totals don't change.
+2. `gauge spend --json` has `"hopper"`, a list of `{"project", "usd", "complete", "runs", "unknown_runs", "running", "cap_usd"}`; `[]` if there is none.
+3. A run without a known cost gives `at least $1.00 (1 without a known cost, for which hopper counts the cap of $1.50)`. A line of the log that can't
+   be read makes it `at least` too.
+4. `--since` counts only runs that started since then, the day in local time. With none, the project isn't listed.
+5. `--project` lists only that project. `--host copilot` and `--host codex` list none; `--host claude` lists them.
+6. A project without a log, or whose log can be read and has no run, is not mentioned anywhere: not by `spend`, `status` or the statusline.
+7. `gauge status` says under such a project `Not in these amounts: hopper's workers and reviews (gauge report in the project's folder adds them up).`,
+   with `gauge report` in backticks. In `--json` each project has `"not_in_spend"`: `["hopper"]`, or `[]`.
+8. The statusline has `· without hopper` right after the amount, also when it says `no spend`.
+9. A log that can't be opened (such as a folder in its place) counts as one that hopper has run with, at an amount that is `not known`.
+10. So does a log with no run but a line that can't be read, or one of an unknown kind with a `cost`, `run` or `cap`.
+11. The log is found from a registered folder that is a linked worktree or a folder below the top. If two registered projects share one
+    log, `spend` lists it once, under the first of them.
+
+=== docs/specs/026-say-what-is-not-known/slice-04-since.md
+---
+status: ready
+tests: acceptance/test_026_04.py
+---
+
+# 026-04: Fix the message for a mistyped `gauge report --since`
+
+## Acceptance Criteria
+
+1. `yesterday`, `2026-13-01`, `2026-3-1`, `01.03.2026` and an empty value exit 2, and the message holds the value in quotes, as in
+   `'yesterday' is not a day or a minute; write 2026-03-01 or 2026-03-01T18:30`. It names nothing of the program, such as `_since`.
+2. `2026-03-01` and `2026-03-01T18:30` work as before.
+3. `0001-01-01` and `9999-12-31` end without a traceback, with exit 0 or 2.
+
+=== docs/specs/026-say-what-is-not-known/slice-05-other-clone.md
+---
+status: ready
+tests: acceptance/test_026_05.py
+---
+
+# 026-05: Fix "no log on this computer" when the log is in another clone
+
+gauge can't tell another clone from another computer. Existing tests in `test/` that expect the old words are to be updated, as is the README.
+
+## Acceptance Criteria
+
+1. With pull requests and no log, the note says `there is no log of hopper in this clone (run gauge report in the clone where hopper ran), so tries and
+   costs aren't known`, with `gauge report` in backticks.
+2. With no log and no answer from GitHub, the exit 2 message starts the same way, up to the closing bracket.
+3. A slice that the log of this clone lacks has the note `001-02: not in this clone's log, so its tries and cost aren't known`.
+4. A slice that hopper lost to another has the note `001-01: another clone or computer has it, so what it spent there isn't known`.
+5. A slice that only the log's `lost` line tells of, without a pull request, says `claimed by another clone or computer`.
+
+=== docs/specs/026-say-what-is-not-known/spec.md
+---
+status: ready
+---
+
+# 026: gauge says what it doesn't know
+
+## Why
+
+gauge sounds sure of things that it doesn't know. The owner wants that gone before giving it to others.
+
+## Slices, in order
+
+1. `slice-01`: Fix: `gauge report` says "Nothing from hopper" when `gh` can't see the repository.
+2. `slice-02`: Fix: `gauge report` says to merge although another check has failed or is running.
+3. `slice-03`: `spend`, `status` and the statusline say that hopper's cost is not in them.
+4. `slice-04`: Fix: a mistyped `--since` gets a message about the inside of the program.
+5. `slice-05`: Fix: "no log on this computer" when the log is in another clone.
+
+Each can be merged alone. Each has its tests: `python3 -m pytest acceptance/test_026_NN.py`. The last slice that is built also adds
+`acceptance` to `testpaths` in `pyproject.toml`, so that they run for good.
+
+## Choices made, to be changed before merging if wrong
+
+- "hopper has run" means: hopper's log, in the shared `.git` folder of the registered project's clone, has a run or lines that may be one.
+- ADR-0022 says that spend comes from `cost.py`, and ADR-0024 repeats: no second source. Slice 03 reads that as covering the spend amounts:
+  hopper's cost is a separate note from hopper's log (which ADR-0025 lets gauge read), in no total, group or share. If you read it more
+  strictly, `gauge spend` can't say how much without a new decision.
+- gauge doesn't look for other clones. It says "this clone", and where to run the report.
+- Every check of a pull request counts for the advice, whether GitHub requires it or not. The state of a slice still follows `servo` and `servo-review` alone.
+- ADR-0025 says GitHub is asked "with one call that only reads". The pull requests still are. Slice 01 reads that as allowing a second read-only
+  call, made only when the first one finds none, to learn whether the repository can be seen.
+
+## Assumption
+
+An empty answer for a repository that `gh` can't see comes from `gh pr list --search`, which doesn't fail there. This was not tried against GitHub.
+
+## Not in this spec
+
+| Case | What happens |
+|---|---|
+| hopper ran in another clone than the registered one, or on another computer | `spend`, `status` and the statusline don't know, and say nothing |
+| A `servo review` started by hand | in no amount, as the README says |
+| A typing mistake in `gauge spend --since` | as before |
+| `--since` in another ISO form that Python reads, such as `2026-03-01 18:30:15+02:00` | works as before |
+| A workflow that started anew, such as on reopening a pull request, after an earlier run of it failed | still `failed`: look at it |
+| A check that GitHub expects but that has not reported at all, other than `servo` and `servo-review` | not seen |
+| Another check that is itself called `servo` or `servo-review`, of the other kind | ignored, as before |
+| A pull request that can't be merged for another reason, such as a conflict or a missing approval | the advice doesn't look at it |
+| Only some pull requests are hidden from `gh` | not noticed |
+

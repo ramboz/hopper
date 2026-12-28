@@ -1,0 +1,904 @@
+=== acceptance/test_001_01.py
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def env(tmp, **extra):
+    return dict(os.environ, PYTHONPATH=str(ROOT), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", **extra)
+
+
+class Repo:
+    def __init__(self, tmp):
+        self.tmp, self.bare, self.seed, self.work = tmp, tmp / "remote.git", tmp / "seed", tmp / "work"
+        (tmp / "bin").mkdir()
+        self.tool("jig", "cat status.json")
+        self.tool("servo", "exit 0")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.seed), cwd=tmp)
+        self.git("checkout", "-qb", "main", cwd=self.seed)
+        (self.seed / ".gitignore").write_text("*.log\n")
+        self.slices(("001-01", "ready"))
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+
+    def tool(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def git(self, *args, cwd=None, **extra):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=env(self.tmp, **extra),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd, name, **extra):
+        (cwd / name).write_text(name)
+        self.git("add", name, cwd=cwd)
+        self.git("commit", "-qm", name, cwd=cwd, **extra)
+
+    def slices(self, *rows):
+        """Push a default branch on which jig reports these (id, status) slices."""
+        status = {"version": 1, "specs": [{"id": "001-x", "slices": [
+            {"id": i, "status": s, "path": f"docs/specs/001-x/slice-{i[4:]}-a.md"} for i, s in rows]}]}
+        (self.seed / "status.json").write_text(json.dumps(status))
+        self.git("add", ".", cwd=self.seed)
+        self.git("commit", "-qm", "slices", "--allow-empty", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+
+    def hopper(self, *args, **extra):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env=env(self.tmp, **extra), capture_output=True, text=True, timeout=60)
+
+    def refs(self, where=None):
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=where or self.bare)
+
+    def claimed(self, slice_id="001-01"):
+        return f"refs/heads/hopper/{slice_id} " in self.refs()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def lines(r):
+    assert r.returncode == 0, r
+    return r.stdout.splitlines()
+
+
+# AC 1, 2
+def test_takes_the_first_ready_unclaimed_slice_and_explains_the_rest(repo):
+    repo.slices(("001-01", "done"), ("001-02", "ready"), ("001-03", "draft"), ("001-04", "ready"),
+                ("001-05", "ready"), ("001-06a", "ready"))
+    repo.git("push", "-q", "origin", "main:refs/heads/hopper/001-02", cwd=repo.seed)
+    assert sorted(lines(repo.hopper("next"))) == sorted([
+        "TAKE 001-04", "SKIP 001-01 done", "SKIP 001-02 claimed", "SKIP 001-03 draft",
+        "SKIP 001-05 later", "SKIP 001-06a bad id"])
+
+
+# AC 3
+def test_nothing_to_take(repo):
+    repo.slices(("001-01", "draft"))
+    assert lines(repo.hopper("next")) == ["NOTHING", "SKIP 001-01 draft"]
+    repo.slices()
+    assert lines(repo.hopper("next")) == ["NOTHING"]
+
+
+# AC 4
+def test_reads_the_remote_default_branch(repo):
+    repo.slices(("001-07", "ready"))
+    assert lines(repo.hopper("next"))[0] == "TAKE 001-07"
+
+
+# AC 5
+def test_changes_nothing(repo):
+    repo.slices(("001-07", "ready"))
+    before = repo.refs(), repo.refs(repo.work), sorted(p.name for p in repo.work.iterdir())
+    lines(repo.hopper("next"))
+    assert (repo.refs(), repo.refs(repo.work), sorted(p.name for p in repo.work.iterdir())) == before
+    assert repo.git("status", "--porcelain") == ""
+
+
+# AC 6
+@pytest.mark.parametrize("jig", ["exit 1", "echo nonsense", "echo '{\"version\": 2, \"specs\": []}'", None])
+def test_unusable_jig_or_remote_exits_2(repo, jig):
+    if jig:
+        repo.tool("jig", jig)
+    else:
+        repo.git("remote", "set-url", "origin", str(repo.tmp / "gone.git"))
+    r = repo.hopper("next")
+    assert (r.returncode, r.stdout) == (2, ""), r
+    assert r.stderr.startswith("hopper:"), r
+
+=== acceptance/test_001_02.py
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def env(tmp, **extra):
+    return dict(os.environ, PYTHONPATH=str(ROOT), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", **extra)
+
+
+class Repo:
+    def __init__(self, tmp):
+        self.tmp, self.bare, self.seed, self.work = tmp, tmp / "remote.git", tmp / "seed", tmp / "work"
+        (tmp / "bin").mkdir()
+        self.tool("jig", "cat status.json")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.seed), cwd=tmp)
+        self.git("checkout", "-qb", "main", cwd=self.seed)
+        (self.seed / ".gitignore").write_text("*.log\n")
+        self.slices(("001-01", "ready"))
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+
+    def tool(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def git(self, *args, cwd=None, **extra):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=env(self.tmp, **extra),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd, name, **extra):
+        (cwd / name).write_text(name)
+        self.git("add", name, cwd=cwd)
+        self.git("commit", "-qm", name, cwd=cwd, **extra)
+
+    def slices(self, *rows):
+        """Push a default branch on which jig reports these (id, status) slices."""
+        status = {"version": 1, "specs": [{"id": "001-x", "slices": [
+            {"id": i, "status": s, "path": f"docs/specs/001-x/slice-{i[4:]}-a.md"} for i, s in rows]}]}
+        (self.seed / "status.json").write_text(json.dumps(status))
+        self.git("add", ".", cwd=self.seed)
+        self.git("commit", "-qm", "slices", "--allow-empty", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+
+    def hopper(self, *args, **extra):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env=env(self.tmp, **extra), capture_output=True, text=True, timeout=60)
+
+    def refs(self, where=None):
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=where or self.bare)
+
+    def claimed(self, slice_id="001-01"):
+        return f"refs/heads/hopper/{slice_id} " in self.refs()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def claim(repo, slice_id="001-01", ago=None):
+    """Claim as `hopper claim` does, `ago` seconds in the past."""
+    extra = {}
+    if ago is not None:
+        extra = {"GIT_COMMITTER_DATE": f"@{int(time.time()) - ago} +0000"}
+    r = repo.hopper("claim", slice_id, **extra)
+    assert r.returncode == 0, r
+
+
+def worktree(repo, slice_id="001-01"):
+    """What a round leaves behind: a worktree of the claim in .hopper/worktrees."""
+    path = repo.work / ".hopper" / "worktrees" / slice_id
+    repo.git("fetch", "-q", "origin")
+    repo.git("worktree", "add", "-q", "-b", f"hopper/{slice_id}", str(path), f"origin/hopper/{slice_id}")
+    return path
+
+
+def push_work(repo, slice_id="001-01"):
+    repo.git("fetch", "-q", "origin", cwd=repo.seed)
+    repo.git("checkout", "-q", "--detach", f"origin/hopper/{slice_id}", cwd=repo.seed)
+    repo.commit(repo.seed, "done.txt")
+    repo.git("push", "-q", "origin", f"HEAD:refs/heads/hopper/{slice_id}", cwd=repo.seed)
+    repo.git("checkout", "-q", "main", cwd=repo.seed)
+
+
+def leave_work(repo, kind):
+    if kind == "pushed":
+        return push_work(repo)
+    path = worktree(repo)
+    if kind == "untracked":
+        (path / "new.txt").write_text("x")
+    elif kind == "changed":
+        (path / "status.json").write_text("x")
+    elif kind == "local commit":
+        repo.commit(path, "done.txt")
+    elif kind == "empty commit":
+        repo.git("commit", "-q", "--allow-empty", "-m", "note", cwd=path)
+    elif kind == "detached commit":
+        repo.git("checkout", "-q", "--detach", cwd=path)
+        repo.commit(path, "done.txt")
+
+
+KINDS = ["pushed", "untracked", "changed", "local commit", "empty commit", "detached commit"]
+
+
+def listing(repo):
+    r = repo.hopper("claims")
+    assert r.returncode == 0, r
+    return [line.split() for line in r.stdout.splitlines()]
+
+
+# AC 1
+def test_claim_is_its_own_commit(repo):
+    claim(repo)
+    repo.git("fetch", "-q", "origin")
+    ref = "origin/hopper/001-01"
+    assert repo.git("rev-parse", ref + "^") == repo.git("rev-parse", "origin/main")
+    assert repo.git("rev-parse", ref + "^{tree}") == repo.git("rev-parse", "origin/main^{tree}")
+    assert repo.git("log", "-1", "--format=%s", ref) == "hopper: claim 001-01"
+    again = repo.hopper("claim", "001-01")
+    assert (again.returncode, again.stdout.split()[0]) == (1, "CLAIMED"), again
+
+
+# AC 2, 3
+def test_lists_claims_in_order_with_age(repo):
+    assert listing(repo) == []
+    hour, day = 3600, 86400
+    ages = {"001-01": (0, "0m"), "001-02": (hour - 30, "59m"), "001-03": (hour + 5, "1h"),
+            "001-04": (day - 60, "23h"), "001-05": (day + 5, "1d"), "001-06": (40 * day + 5, "40d")}
+    for slice_id, (ago, _) in reversed(ages.items()):
+        claim(repo, slice_id, ago)
+    assert listing(repo) == [[i, age, "empty"] for i, (_, age) in ages.items()]
+
+
+# AC 4, 5
+@pytest.mark.parametrize("kind", KINDS)
+def test_work_is_seen(repo, kind):
+    claim(repo, ago=86405)
+    leave_work(repo, kind)
+    assert listing(repo) == [["001-01", "1d", "work"]]
+
+
+# AC 5
+def test_ignored_files_are_not_work(repo):
+    claim(repo, ago=86405)
+    (worktree(repo) / "x.log").write_text("x")
+    assert listing(repo) == [["001-01", "1d", "empty"]]
+
+
+# AC 5
+@pytest.mark.parametrize("kind", ["hidden by config", "plain directory"])
+def test_work_git_would_not_show(repo, kind):
+    claim(repo, ago=86405)
+    if kind == "plain directory":
+        path = repo.work / ".hopper" / "worktrees" / "001-01"
+        path.mkdir(parents=True)
+    else:
+        path = worktree(repo)
+        repo.git("config", "status.showUntrackedFiles", "no")
+    (path / "new.txt").write_text("x")
+    assert listing(repo) == [["001-01", "1d", "work"]]
+
+
+# AC 7
+def test_amended_claim_commit_is_work(repo):
+    claim(repo, ago=86405)
+    path = worktree(repo)
+    (path / "done.txt").write_text("x")
+    repo.git("add", "done.txt", cwd=path)
+    repo.git("commit", "-q", "--amend", "--no-edit", cwd=path)
+    assert listing(repo)[0][2] == "work"
+
+
+# AC 8
+def test_claims_without_a_git_identity(repo):
+    bare_env = {k: v for k, v in env(repo.tmp).items()
+                if not k.startswith(("GIT_AUTHOR", "GIT_COMMITTER")) and k != "EMAIL"}
+    bare_env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.useConfigOnly", GIT_CONFIG_VALUE_0="true")
+    r = subprocess.run([sys.executable, "-m", "hopper", "claim", "001-01"], cwd=repo.work,
+                       env=bare_env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r
+
+
+# AC 6
+def test_claims_of_the_older_hopper(repo):
+    repo.git("push", "-q", "origin", "main:refs/heads/hopper/001-01", cwd=repo.seed)
+    assert listing(repo) == [["001-01", "?", "empty"]]
+    push_work(repo)
+    assert listing(repo) == [["001-01", "?", "work"]]
+
+
+# AC 9
+def test_changes_no_remote_ref_and_fails_without_a_remote(repo):
+    claim(repo)
+    before = repo.refs()
+    listing(repo)
+    assert repo.refs() == before
+    repo.git("remote", "set-url", "origin", str(repo.tmp / "gone.git"))
+    r = repo.hopper("claims")
+    assert (r.returncode, r.stdout) == (2, ""), r
+    assert r.stderr.startswith("hopper:"), r
+
+=== acceptance/test_001_03.py
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def env(tmp, **extra):
+    return dict(os.environ, PYTHONPATH=str(ROOT), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", **extra)
+
+
+class Repo:
+    def __init__(self, tmp):
+        self.tmp, self.bare, self.seed, self.work = tmp, tmp / "remote.git", tmp / "seed", tmp / "work"
+        (tmp / "bin").mkdir()
+        self.tool("jig", "cat status.json")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.seed), cwd=tmp)
+        self.git("checkout", "-qb", "main", cwd=self.seed)
+        (self.seed / ".gitignore").write_text("*.log\n")
+        self.slices(("001-01", "ready"))
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+
+    def tool(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def git(self, *args, cwd=None, **extra):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=env(self.tmp, **extra),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd, name, **extra):
+        (cwd / name).write_text(name)
+        self.git("add", name, cwd=cwd)
+        self.git("commit", "-qm", name, cwd=cwd, **extra)
+
+    def slices(self, *rows):
+        """Push a default branch on which jig reports these (id, status) slices."""
+        status = {"version": 1, "specs": [{"id": "001-x", "slices": [
+            {"id": i, "status": s, "path": f"docs/specs/001-x/slice-{i[4:]}-a.md"} for i, s in rows]}]}
+        (self.seed / "status.json").write_text(json.dumps(status))
+        self.git("add", ".", cwd=self.seed)
+        self.git("commit", "-qm", "slices", "--allow-empty", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+
+    def hopper(self, *args, **extra):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env=env(self.tmp, **extra), capture_output=True, text=True, timeout=60)
+
+    def refs(self, where=None):
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=where or self.bare)
+
+    def claimed(self, slice_id="001-01"):
+        return f"refs/heads/hopper/{slice_id} " in self.refs()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def claim(repo, slice_id="001-01", ago=None):
+    """Claim as `hopper claim` does, `ago` seconds in the past."""
+    extra = {}
+    if ago is not None:
+        extra = {"GIT_COMMITTER_DATE": f"@{int(time.time()) - ago} +0000"}
+    r = repo.hopper("claim", slice_id, **extra)
+    assert r.returncode == 0, r
+
+
+def worktree(repo, slice_id="001-01"):
+    """What a round leaves behind: a worktree of the claim in .hopper/worktrees."""
+    path = repo.work / ".hopper" / "worktrees" / slice_id
+    repo.git("fetch", "-q", "origin")
+    repo.git("worktree", "add", "-q", "-b", f"hopper/{slice_id}", str(path), f"origin/hopper/{slice_id}")
+    return path
+
+
+def push_work(repo, slice_id="001-01"):
+    repo.git("fetch", "-q", "origin", cwd=repo.seed)
+    repo.git("checkout", "-q", "--detach", f"origin/hopper/{slice_id}", cwd=repo.seed)
+    repo.commit(repo.seed, "done.txt")
+    repo.git("push", "-q", "origin", f"HEAD:refs/heads/hopper/{slice_id}", cwd=repo.seed)
+    repo.git("checkout", "-q", "main", cwd=repo.seed)
+
+
+def leave_work(repo, kind):
+    if kind == "pushed":
+        return push_work(repo)
+    path = worktree(repo)
+    if kind == "untracked":
+        (path / "new.txt").write_text("x")
+    elif kind == "changed":
+        (path / "status.json").write_text("x")
+    elif kind == "local commit":
+        repo.commit(path, "done.txt")
+    elif kind == "empty commit":
+        repo.git("commit", "-q", "--allow-empty", "-m", "note", cwd=path)
+    elif kind == "detached commit":
+        repo.git("checkout", "-q", "--detach", cwd=path)
+        repo.commit(path, "done.txt")
+
+
+KINDS = ["pushed", "untracked", "changed", "local commit", "empty commit", "detached commit"]
+
+
+def release(repo, code, word, slice_id="001-01"):
+    r = repo.hopper("release", slice_id)
+    assert r.returncode == code, r
+    assert r.stdout.startswith(f"{word} hopper/{slice_id}"), r
+
+
+def path_of(repo):
+    return repo.work / ".hopper" / "worktrees" / "001-01"
+
+
+def heads(repo):
+    return repo.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+
+
+def local_branch(repo):
+    return "refs/heads/hopper/001-01 " in repo.refs(repo.work)
+
+
+# AC 1
+@pytest.mark.parametrize("with_worktree", [False, True])
+def test_releases_an_empty_claim(repo, with_worktree):
+    claim(repo)
+    if with_worktree:
+        worktree(repo)
+    release(repo, 0, "RELEASED")
+    assert not repo.claimed() and not local_branch(repo) and not path_of(repo).exists()
+    claim(repo)
+
+
+# AC 2
+@pytest.mark.parametrize("kind", KINDS)
+def test_keeps_work(repo, kind):
+    claim(repo)
+    leave_work(repo, kind)
+    before = repo.refs(), heads(repo), path_of(repo).exists()
+    release(repo, 1, "KEPT")
+    assert (repo.refs(), heads(repo), path_of(repo).exists()) == before
+
+
+# AC 3: work arrives just before the deleting push.
+def test_keeps_work_pushed_during_release(repo):
+    claim(repo)
+    repo.git("fetch", "-q", "origin", cwd=repo.seed)
+    repo.git("checkout", "-q", "--detach", "origin/hopper/001-01", cwd=repo.seed)
+    repo.commit(repo.seed, "late.txt")
+    late = repo.git("rev-parse", "HEAD", cwd=repo.seed)
+    repo.git("push", "-q", "origin", "HEAD:refs/heads/late", cwd=repo.seed)
+    real = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    repo.tool("git", f'case " $* " in *" push "*) "{real}" --git-dir="{repo.bare}" update-ref '
+                     f'refs/heads/hopper/001-01 {late};; esac\nexec "{real}" "$@"')
+    release(repo, 1, "KEPT")
+    (repo.tmp / "bin" / "git").unlink()
+    assert f"refs/heads/hopper/001-01 {late}" in repo.refs()
+
+
+# AC 4
+def test_leftovers_without_a_claim(repo):
+    release(repo, 1, "NOT CLAIMED")
+    claim(repo)
+    path = worktree(repo)
+    repo.git("push", "-q", "origin", "--delete", "hopper/001-01")
+    (path / "new.txt").write_text("x")
+    release(repo, 1, "KEPT")
+    assert path.exists() and local_branch(repo)
+    (path / "new.txt").unlink()
+    release(repo, 0, "RELEASED")
+    assert not path.exists() and not local_branch(repo)
+
+
+# AC 5
+def test_keeps_a_branch_checked_out_elsewhere(repo):
+    claim(repo)
+    repo.git("fetch", "-q", "origin")
+    repo.git("checkout", "-q", "-b", "hopper/001-01", "origin/hopper/001-01")
+    (repo.work / "new.txt").write_text("x")
+    release(repo, 1, "KEPT")
+    assert repo.claimed() and local_branch(repo)
+
+
+# AC 6
+def test_bad_id_or_no_remote_exits_2(repo):
+    claim(repo)
+    assert repo.hopper("release", "1-2").returncode == 2
+    repo.git("remote", "set-url", "origin", str(repo.tmp / "gone.git"))
+    r = repo.hopper("release", "001-01")
+    assert (r.returncode, r.stdout) == (2, ""), r
+    assert r.stderr.startswith("hopper:"), r
+    assert repo.claimed()
+
+=== acceptance/test_001_04.py
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def env(tmp, **extra):
+    return dict(os.environ, PYTHONPATH=str(ROOT), PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", **extra)
+
+
+class Repo:
+    def __init__(self, tmp):
+        self.tmp, self.bare, self.seed, self.work = tmp, tmp / "remote.git", tmp / "seed", tmp / "work"
+        (tmp / "bin").mkdir()
+        self.tool("jig", "cat status.json")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.seed), cwd=tmp)
+        self.git("checkout", "-qb", "main", cwd=self.seed)
+        (self.seed / ".gitignore").write_text("*.log\n")
+        self.slices(("001-01", "ready"))
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+
+    def tool(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def git(self, *args, cwd=None, **extra):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=env(self.tmp, **extra),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd, name, **extra):
+        (cwd / name).write_text(name)
+        self.git("add", name, cwd=cwd)
+        self.git("commit", "-qm", name, cwd=cwd, **extra)
+
+    def slices(self, *rows):
+        """Push a default branch on which jig reports these (id, status) slices."""
+        status = {"version": 1, "specs": [{"id": "001-x", "slices": [
+            {"id": i, "status": s, "path": f"docs/specs/001-x/slice-{i[4:]}-a.md"} for i, s in rows]}]}
+        (self.seed / "status.json").write_text(json.dumps(status))
+        self.git("add", ".", cwd=self.seed)
+        self.git("commit", "-qm", "slices", "--allow-empty", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+
+    def hopper(self, *args, **extra):
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env=env(self.tmp, **extra), capture_output=True, text=True, timeout=60)
+
+    def refs(self, where=None):
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=where or self.bare)
+
+    def claimed(self, slice_id="001-01"):
+        return f"refs/heads/hopper/{slice_id} " in self.refs()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path)
+
+
+def servo(repo, check="exit 0", launch="echo 'echo ran >> ../../../../trace'"):
+    repo.tool("servo", f'echo "$2" >> "{repo.tmp}/calls"\ncase "$2" in check) {check};; launch) {launch};; esac')
+
+
+def passes(repo):
+    return [json.loads(x) for x in (repo.work / ".hopper" / "passes.jsonl").read_text().splitlines()]
+
+
+def run(repo, code, outcome, slice_id="001-01"):
+    r = repo.hopper("run", "--once")
+    assert r.returncode == code, r
+    last = passes(repo)[-1]
+    assert (last["outcome"], last["slice"]) == (outcome, slice_id), last
+    assert last["at"] and "reason" in last
+    return last
+
+
+def calls(repo):
+    path = repo.tmp / "calls"
+    return path.read_text().split() if path.exists() else []
+
+
+# AC 1, 2, 3, 8
+def test_a_whole_round(repo):
+    servo(repo, launch="""echo 'pwd > ../../../../trace; git branch --show-current >> ../../../../trace; git log -1 --format=%s >> ../../../../trace'""")
+    last = run(repo, 0, "ran")
+    assert (last["exit_code"], last["work"]) == (0, False)
+    assert calls(repo) == ["check", "launch"]
+    where = repo.work / ".hopper" / "worktrees" / "001-01"
+    assert (repo.tmp / "trace").read_text().splitlines() == [str(where.resolve()), "hopper/001-01", "hopper: claim 001-01"]
+    assert repo.claimed() and where.exists()
+    assert repo.git("status", "--porcelain") == ""
+    run(repo, 0, "idle", None)
+    assert len(passes(repo)) == 2 and calls(repo) == ["check", "launch"]
+
+
+# AC 3
+def test_failed_command_with_work(repo):
+    servo(repo, launch="echo 'echo x > out.txt; exit 7'")
+    last = run(repo, 1, "ran")
+    assert (last["exit_code"], last["work"]) == (7, True)
+
+
+# AC 4
+@pytest.mark.parametrize("check, launch", [("echo 'no oracle'; exit 1", "echo true"),
+                                           ("exit 0", "echo 'no oracle'; exit 1"),
+                                           ("exit 0", "true")])
+def test_refused(repo, check, launch):
+    repo.slices(("001-01", "ready"), ("001-02", "ready"))
+    servo(repo, check, launch)
+    last = run(repo, 0, "refused")
+    if "no oracle" in check + launch:
+        assert last["reason"] == "no oracle"
+    assert not repo.claimed() and not repo.claimed("001-02")
+    assert not (repo.work / ".hopper" / "worktrees" / "001-01").exists()
+
+
+# AC 5: someone claims while servo is asked.
+def test_lost(repo):
+    servo(repo, launch=f"git --git-dir='{repo.bare}' update-ref refs/heads/hopper/001-01 main; echo 'touch {repo.tmp}/trace'")
+    run(repo, 0, "lost")
+    assert not (repo.tmp / "trace").exists()
+
+
+# AC 7
+def test_error(repo):
+    servo(repo)
+    repo.tool("jig", "exit 1")
+    run(repo, 2, "error", None)
+    assert not (repo.tmp / "trace").exists()
+
+
+# AC 7
+def test_leftover_is_skipped(repo):
+    repo.slices(("001-01", "ready"), ("001-02", "ready"))
+    servo(repo)
+    repo.git("branch", "hopper/001-01")
+    assert repo.hopper("next").stdout.splitlines()[:2] in (
+        ["TAKE 001-02", "SKIP 001-01 leftover"], ["SKIP 001-01 leftover", "TAKE 001-02"])
+    run(repo, 0, "ran", "001-02")
+    assert not repo.claimed("001-01")
+
+
+# AC 9
+def test_release_during_and_after_a_killed_round(repo):
+    servo(repo, launch=f"echo 'touch {repo.tmp}/started; exec sleep 30'")
+    proc = subprocess.Popen([sys.executable, "-m", "hopper", "run", "--once"], cwd=repo.work,
+                            env=env(repo.tmp), start_new_session=True)
+    try:
+        for _ in range(300):
+            if (repo.tmp / "started").exists():
+                break
+            time.sleep(0.1)
+        for kill_hopper in (False, True):
+            if kill_hopper:
+                proc.kill()
+                proc.wait()
+            r = repo.hopper("release", "001-01")
+            assert r.returncode == 1 and r.stdout.startswith("KEPT"), r
+            assert repo.claimed()
+    finally:
+        os.killpg(proc.pid, 9)
+        proc.wait()
+    for _ in range(50):
+        r = repo.hopper("release", "001-01")
+        if r.returncode == 0:
+            break
+        time.sleep(0.1)
+    assert r.returncode == 0, r
+
+
+# AC 10
+def test_next_shows_a_refusal(repo):
+    servo(repo, check="echo 'no oracle'; exit 1")
+    r = repo.hopper("next")
+    assert r.stdout.splitlines()[0] == "REFUSED 001-01 no oracle", r
+
+
+# AC 11
+def test_run_needs_once(repo):
+    servo(repo)
+    r = repo.hopper("run")
+    assert r.returncode == 2 and "--once" in r.stderr, r
+    assert not repo.claimed() and not (repo.work / ".hopper").exists()
+
+=== docs/specs/001-unattended-rounds/slice-01-next.md
+---
+status: ready
+tests: acceptance/test_001_01.py
+---
+
+# 001-01: hopper next
+
+## Acceptance Criteria
+
+1. `hopper next [--remote NAME]` prints `TAKE <id>` for the first slice, in the order of
+   `jig status --json`, that has status `ready` and no `hopper/<id>` on the remote. Exit 0.
+2. Every other slice gets one line `SKIP <id> <reason>`: `claimed` if it is ready and
+   claimed; its status (`draft`, `done`) if it is not ready; `later` if it is ready and
+   free but comes after the one taken; `bad id` if it is not `NNN-MM` (`001-02a`).
+3. With nothing to take it prints `NOTHING` and the `SKIP` lines; exit 0. So too with no specs.
+4. jig is asked about the tip of the remote's default branch: a slice made ready and
+   pushed by someone else is seen by a clone that has not pulled.
+5. It changes nothing: no remote or local ref, no file in the clone, no `.hopper/`.
+6. If jig is missing, fails or prints something that is not its version 1 JSON, or the
+   remote cannot be reached: a message on stderr, nothing on stdout, exit 2.
+
+=== docs/specs/001-unattended-rounds/slice-02-claims.md
+---
+status: ready
+tests: acceptance/test_001_02.py
+---
+
+# 001-02: hopper claims
+
+## Acceptance Criteria
+
+1. A claim made by `hopper claim` is one commit after the default tip, with the same
+   files and the subject `hopper: claim <id>`. A second claim still prints `CLAIMED`.
+2. `hopper claims [--remote NAME]` prints one line `<id> <age> <empty|work>` for each
+   `hopper/<id>` on the remote, in id order, and nothing when there is none. Exit 0.
+3. The age is the time since the claim commit, rounded down: minutes below one hour
+   (`0m`, `59m`), hours below one day (`1h`, `23h`), then days (`1d`, `40d`).
+4. A commit after the claim commit on the remote branch or on the local branch
+   `hopper/<id>` makes it `work`, also an empty commit. The age stays the claim's.
+5. A changed or untracked file in `.hopper/worktrees/<id>`, or a commit at its HEAD that
+   came after the claim, makes it `work`, whatever git is set to show. An ignored file does
+   not. Files in a `.hopper/worktrees/<id>` that is not a git worktree of its own are `work`.
+6. A claim branch with no claim commit (made by the older hopper) has age `?`; it is
+   `empty` if its tip is in the default branch, else `work`.
+7. A claim commit that was amended to hold other files than its parent is `work`.
+8. A machine with no git identity can still claim.
+9. It changes no remote ref. An unreachable remote: stderr, nothing on stdout, exit 2.
+
+=== docs/specs/001-unattended-rounds/slice-03-release.md
+---
+status: ready
+tests: acceptance/test_001_03.py
+needs: 001-02
+---
+
+# 001-03: hopper release
+
+## Acceptance Criteria
+
+1. `hopper release <id> [--remote NAME]` on a claim without work removes the remote
+   branch, the local branch and `.hopper/worktrees/<id>`, prints `RELEASED hopper/<id>`
+   and exits 0. The id can then be claimed again.
+2. A claim with work, in any of the ways of 001-02, prints a line starting
+   `KEPT hopper/<id>`, exits 1, and removes nothing.
+3. Work that reaches the remote branch while release runs is not deleted: `KEPT`, exit 1.
+4. With no claim on the remote, leftovers without work are removed (`RELEASED`, exit 0);
+   leftovers with work are `KEPT` (exit 1); with no leftovers it prints
+   `NOT CLAIMED hopper/<id>` and exits 1.
+5. A claim whose branch `hopper/<id>` is checked out anywhere but `.hopper/worktrees/<id>`
+   is `KEPT`, exit 1.
+6. A bad id (`1-2`) or an unreachable remote exits 2 and removes nothing.
+
+=== docs/specs/001-unattended-rounds/slice-04-run.md
+---
+status: draft
+tests: acceptance/test_001_04.py
+needs: [001-01, 001-02, 001-03]
+---
+
+# 001-04: hopper run --once
+
+## Acceptance Criteria
+
+1. `hopper run --once [--remote NAME]` takes the slice `next` would, calls
+   `servo ready check`, then `servo ready launch`, claims it, and runs the printed
+   command once, unchanged, with `sh -c`, at the top of `.hopper/worktrees/<id>` on
+   branch `hopper/<id>` at the claim commit.
+2. Every round that ends adds one JSON line to `.hopper/passes.jsonl` in the clone, with
+   `at` (UTC, ISO 8601), `outcome`, `slice` (null if none) and `reason`; earlier lines stay.
+3. `ran`: the command ended. The line also has `exit_code`, and `work` (true or false, as
+   in 001-02). Exit 0 if the command exited 0, else 1.
+4. `refused`: `ready check` says no, or `ready launch` fails or prints nothing. `reason`
+   is servo's last line. No claim, no worktree, no other slice is tried. Exit 0.
+5. `lost`: someone else claimed it first. The command is not run. Exit 0.
+6. `idle`: nothing to take. servo is not called. Exit 0.
+7. `error`: jig, servo, git or the remote could not be used, or a leftover local branch
+   could not be made. `reason` says which. Exit 2. A free slice with a leftover local branch or
+   worktree is not an error: `next` and `run` skip it (`SKIP <id> leftover`), change nothing
+   of it, and take the next one.
+8. A round leaves `git status` of the clone as it was, also with no ignore entry for `.hopper/`.
+9. While a round's command runs, `hopper release <id>` on the same clone prints `KEPT`
+   and exits 1, also when hopper itself was killed and the command goes on. Once both are gone, release works as in 001-03.
+10. `hopper next` also asks `servo ready check` about the slice it would take, and prints
+    `REFUSED <id> <reason>` in place of `TAKE <id>` on a no. Without a usable `servo` it exits 2.
+11. `run` without `--once` is a usage error: exit 2, nothing changes.
+
+=== docs/specs/001-unattended-rounds/spec.md
+---
+status: draft
+---
+
+# 001: Unattended rounds
+
+## Why
+
+`hopper claim` needs to be told which slice. A scheduler should be able to call
+`hopper run --once` and get one whole round, and a person should be able to see what a
+round would do and clean up after rounds that died.
+
+## Slices, in order
+
+1. `001-01` `hopper next`: which slice a round would take, and why not the others.
+2. `001-02` `hopper claims`: open claims, their age, whether they hold work.
+3. `001-03` `hopper release`: give up a claim that holds no work.
+4. `001-04` `hopper run --once`: the whole round. **Draft** until the questions below are answered.
+
+## Open questions (both hold back 001-04 only)
+
+1. **How is servo called?** servo is not available where this was planned. The plan
+   assumes: `servo ready check <slice path>` exits 0 for yes and non-zero for no, with
+   the reason as its last output line; `servo ready launch <slice path>` prints the
+   command on stdout; both run at the top of a checkout of the default branch, change
+   nothing, and the command holds no path into that checkout. Which of this is wrong? And
+   must hopper pass servo or the command an "unattended" signal (ADR-0001 names one)?
+2. **When servo says no to the first slice, does the round stop or try the next one?**
+   The plan says stop, as the request describes one slice per round. The cost: a slice
+   servo keeps refusing holds up all the ones after it until its status changes.
+
+## Choices made
+
+- "Ready" is what `jig status --json` says, in its order. `needs:` is not looked at.
+- jig is asked about the tip of the remote's default branch, not about the files in the
+  local clone, which a scheduler may leave stale.
+- "Claimed" means `hopper/<id>` exists on the remote.
+- A claim becomes an empty commit, `hopper: claim <id>`, on top of the default tip, so
+  that it has a time of its own. This changes `hopper claim`; the check in
+  `tests/test_claim.py` that expects the tip itself has to change with it. ADR-0002
+  (proposed) still holds: a create-only push of a branch.
+- Work is: a commit after the claim on the remote branch, the local branch or the
+  worktree's HEAD, or a changed or untracked file in the worktree.
+- The claim commit uses the machine's git identity, and `hopper <hopper@localhost>` if it has none.
+- A round's worktree is `.hopper/worktrees/<id>`. It stays after the round; only
+  `release` removes it, and only without work.
+
+## What does not count
+
+- **Another machine's disk.** A claim whose work is only in a worktree elsewhere shows as
+  `empty` and can be released. Nothing on that disk is deleted.
+- **Ignored files** in a worktree (say `__pycache__/`) are not work and go with it.
+- **Stashes, and repositories made inside a worktree by hand**: not looked for.
+- **Merged claims** still have commits, so `release` keeps them; delete the branches by hand.
+- **Someone editing a worktree while `release` runs**, outside a round: not guarded against.
+- **Stale claims** are never released on their own; a person runs `release`.
+- **A round killed before it ends** writes no line. Its claim shows in `hopper claims`.
+- **Overlapping rounds** may pick the same slice; the claim lets one win.
+- **Time limits and spend** of the launched command are servo's and the host's.
+- **Several jig projects**: ids such as `api/001-01` are skipped with the reason `bad id`.
+
