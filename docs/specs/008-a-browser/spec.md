@@ -20,8 +20,10 @@ same files.
 
 ## Who builds it
 
-**Not a worker of hopper.** macOS doesn't let one sandbox start inside another. So a worker could neither start the browser's walls nor run `bench/walls`. A session on a Mac builds it, when the owner says so. That is why the slice
-names no `tests:`: hopper leaves such a slice alone, as it did with spec 006.
+**Not a worker of hopper.** macOS doesn't let one sandbox start inside another. So a worker could neither start the browser's walls nor run `bench/walls`. A session on a Mac builds it, when the owner says so.
+
+At first the slice named no `tests:`, so that hopper would leave it alone. But servo lets a slice become `done` only with acceptance tests that are on main already. So the owner's tests came in with a pull request of their own, after the
+slice was built and before it was merged. **Between those two merges, nobody should start `hopper run` here:** it would take the slice for one that is ready, and pay for a worker that can't build it.
 
 ## Size
 
