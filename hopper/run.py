@@ -13,8 +13,10 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from time import sleep
+from urllib.parse import quote
 
 from hopper import walls, worker
+from hopper.description import beginning, harmless, hidden, readable
 from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
 from hopper.project import CLAIMS, GitHub, Project, check_limit, gh_command, last_line, run, tries
 
@@ -29,6 +31,23 @@ AGAIN = "start it again on GitHub, then `hopper run`"
 NO_VERDICT = ("cancelled", "timed_out", "startup_failure", "stale")  # GitHub ended the job, not servo
 PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
 OLDEST = (2, 1, 326)  # of Claude Code: older ones had holes in the walls
+
+
+# What each worker is asked for at the end. This wording was tried.
+DESCRIPTION = """Your last message becomes the text of the pull request, word for word. Write it once all is committed, for an owner who has \
+opened neither the slice nor the diff: in plain words, in Markdown, at most 400 words, and only what you have seen yourself. Begin with the first \
+heading, with nothing before it:
+## What changes
+What is different for somebody who uses the project, before and after. Show it with a command and its output, or another example, if there is one.
+## How
+The approach in a few lines, and the places in the code that matter most.
+## What to look at
+Choices you made where the slice was silent, what you wrote in its `## Notes`, risks, and what is left open. If there is nothing, say so.
+## Tests
+What you ran and what it showed, and what you didn't try.
+If you stopped at a decision, say under the first heading which one you propose, why the slice can't be built without it, and what the owner \
+can choose from.
+"""
 
 
 class Failed(Exception):
@@ -62,13 +81,8 @@ def servo(*args):
 
 
 def public(text):
-    """Reasons as others may see them: no path of this computer, nobody called, and no way out of the code block."""
-    url = r"""(https?://(?:(?!/(?:Users|private/(?:tmp|var))/)[^\s'"`)?#])*)"""  # it stays, up to where a path is hidden even in a URL
-    before = r"(?:((?:(?<![\w./-])|(?<=\\[nt]))--?[a-zA-Z][a-zA-Z\d-]*)|(?<=\\[nt])|(?<![\w.])|(?=/(?:Users|private/(?:tmp|var))/))"
-    top = r"(?:/(?:Users|home|root|srv|mnt|tmp|var|opt|private|Volumes|usr/local)|(?<!/)~(?:[a-zA-Z][\w.-]*)?)(?=/)"
-    part = r"""(?:/(?:\\ |[^\s/.:,;'"`)])+ (?=[^\W_][\w.-]*/)|\\ |[^\s'"`)])"""  # a folder with a space in its name, or one more sign
-    path = rf"""{before}(?:(?<=(?P<quote>['"`]))|){top}(?:(?:(?!(?P=quote)).)*(?=(?P=quote))|{part}*)"""
-    return re.sub(f"{url}|{path}", lambda m: m[1] or f"{m[2] or ''}(a path)", text).replace("@", "(at)").replace("`", "'")
+    """Reasons as others may see them: `hidden`, and no way out of the code block."""
+    return hidden(text).replace("`", "'")
 
 
 def judge(project, head, *more):
@@ -79,7 +93,7 @@ def judge(project, head, *more):
         answer = json.loads(done.stdout)
         wrong = [x.strip() for x in answer["reasons"]]
         if (done.returncode, answer["verdict"], answer["static"], bool(wrong)) in ((3, "pass", True, False), (1, "fail", True, True)):
-            return answer["claims"]["slices"], bool(answer["stopped"]), wrong
+            return answer["claims"]["slices"], answer["stopped"], wrong
         why = "; ".join(wrong) or why
     raise Stop(f"`servo check` gave no clear answer (exit {done.returncode}): {why}")
 
@@ -115,7 +129,9 @@ class Hopper:
         self.plugin = worker.find_plugin()
         if wrong := judge(project, project.main)[2]:
             raise Stop(f"servo check doesn't work on {project.branch}: {'; '.join(wrong)}")
-        if not (self.github.api("GET").get("permissions") or {}).get("push"):
+        repository = self.github.api("GET")
+        self.url = repository.get("html_url")  # not from the remote's address, which may be an ssh alias
+        if not (repository.get("permissions") or {}).get("push"):
             raise Stop("the login of `gh` may not push to this repository")
         if project.review_cap and (me := json.loads(self.github.gh("api", "user"))["login"]).lower() not in project.owners:
             raise Stop(f"{me} is not one of the `owners` in servo.json on {project.branch}, so `servo review` would refuse to work")
@@ -313,6 +329,7 @@ class Hopper:
             try:
                 done = worker.supervise(argv, clone, env, minutes, self.prompt(piece, state, clone, start), clone)
                 cost, why = worker.outcome(*done, cap)
+                text = worker.last_message(done[1])
             except NotStarted:
                 cost, void = 0, True
                 raise
@@ -331,7 +348,7 @@ class Hopper:
             raise NotStarted(e) from None
         finally:
             worker.remove(place)
-        self.log.add("taken", piece.id, number, cost, head=head)
+        self.log.add("taken", piece.id, number, cost, head=head, text=text)
 
     def done(self, what, piece, number, words, **more):
         self.log.add(what, piece.id, number, **more)
@@ -354,7 +371,8 @@ class Hopper:
                     "it. If a reason is wrong, say why in the slice's `## Notes`.") + f" The reasons:\n{state.reason}\n"
         # Claude Code itself reads a file that a prompt names with an at sign, so only hopper's own two have one, and no link does.
         paths = [clone / name for name in ("CLAUDE.md", "AGENTS.md")]
-        return "".join(f"@{path.name}\n" for path in paths if path.is_file() and not path.is_symlink()) + text.replace("@", "(at)")
+        named = "".join(f"@{path.name}\n" for path in paths if path.is_file() and not path.is_symlink())
+        return named + (text + DESCRIPTION).replace("@", "(at)")
 
     def look(self, piece, base, head):
         """What must not leave this computer, and whether the worker stopped at a decision."""
@@ -382,17 +400,36 @@ class Hopper:
             subject = (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
         return begin + subject + end
 
+    def body(self, piece, state, decision):
+        """hopper's own part comes first, so that nothing in the worker's text can swallow it."""
+        head, cost = state.heads[-1], state.taken["cost"]
+        page = lambda path: f"{self.url}/blob/{head}/{quote(path)}"  # noqa: E731
+        model = f" with {state.models[-1]}" if state.models[-1] else ""
+        parts = [f"[Slice {piece.id}]({page(piece.path)}), built by hopper with nobody present: try {state.tries}{model}, "
+                 f"{'cost not known' if cost is None else f'${cost:.2f}'}."]
+        source, kind = f"{self.project.main}:{piece.path}", "slice"
+        if decision:
+            changed = self.project.git("diff-tree", "-r", "-z", "--name-only", "--no-renames", state.base, head).split("\0")
+            path = next(x for x in changed if f"/decisions/adr-{decision}-" in x)
+            parts.append(f"The worker changed no code. It proposes [decision {decision}]({page(path)}), which only the owner can accept.")
+            source, kind = f"{head}:{path}", "decision"
+        text = state.taken["text"]
+        text = readable(text) if isinstance(text, str) else ""
+        if len(text) >= 100:
+            parts.append("The worker wrote the text below, and hopper hasn't checked it.")
+        else:
+            parts.append(f"The worker left no description. This is how the {kind} begins:")
+            text = readable(beginning(self.project.git("cat-file", "blob", source, errors="replace")))
+        return "\n\n".join([*parts, cut(harmless(text))])
+
     def publish(self, piece, state):
-        branch, cost, update = f"hopper/{piece.id}", state.taken["cost"], state.taken["base"]
+        branch, update = f"hopper/{piece.id}", state.taken["base"]
         # Both sides of a merge are on GitHub already. servo judges the two together there, and the next worker starts from it.
-        wrong, stopped = ("", False) if update else self.look(piece, state.base, state.heads[-1])
+        wrong, stopped = ("", None) if update else self.look(piece, state.base, state.heads[-1])
         if wrong:
             return self.failed(piece, state.tries, wrong)
         title = self.title(piece, stopped)
-        model = f" with {state.models[-1]}" if state.models[-1] else ""
-        body = (f"Slice {piece.id}, `{piece.path}`: try {state.tries}{model}, {'cost not known' if cost is None else f'${cost:.2f}'}.\n\n"
-                + "The worker changed no code. It proposes a decision, which only the owner can accept.\n\n" * stopped
-                + "Built by hopper with nobody present. No person has looked at it yet.")
+        body = None if update else self.body(piece, state, stopped)
         pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
         if update and not pull:
             raise Stop("its pull request isn't open any more")

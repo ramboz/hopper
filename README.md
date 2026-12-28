@@ -18,6 +18,10 @@ The last release, [0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2), works d
 5. You come back to pull requests that are ready to merge, labelled `stuck` with the reasons, or stopped with a proposed decision, because the
    slice went against an earlier one.
 
+Each pull request tells you the slice, the try, the model and the cost, and then, in the worker's own words, what changes, how it was done, what to look at
+and how it was tested. hopper hasn't checked those words, and says so. It adds a space where GitHub would take them for more than text, as in `fixes # 12`,
+so nothing in them is hidden or closes an issue. If the worker left no description, you see how the slice or the proposed decision begins.
+
 You merge. hopper does so only if you say so in `hopper.json`.
 
 ## Who it is for

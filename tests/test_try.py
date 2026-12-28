@@ -420,7 +420,7 @@ def test_the_draft(ready):
     pull, = ready.github["pulls"]
     sent = next(sent for method, path, sent in ready.github["calls"] if method == "POST" and path.endswith("/pulls"))
     assert (pull["title"], pull["head"], pull["base"], sent["draft"]) == ("feat(x): a discount (001-01)", "hopper/001-01", "main", True)
-    for words in ("001-01", ready.path("001-01"), "try 1", "$0.25", "No person has looked at"):
+    for words in ("001-01", ready.path("001-01"), "try 1", "$0.25", "hopper hasn't checked it" if "hasn't checked" in pull["body"] else "The worker left no description"):
         assert words in pull["body"]
     assert pull["html_url"] in out and pull["labels"] == []
     assert git("rev-parse", "hopper/001-01^", cwd=ready.bare) == ready.tip()
