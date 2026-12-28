@@ -70,7 +70,7 @@ At most 1050 lines of Python in `hopper/`, without empty lines, held by a test. 
 were not foreseen at that size, and nothing in them is unasked for. The coordinator raised it to 900 on 2026-12-25, and to 950 after the
 last review: asking for the check again before the merge, naming what a run kept back, and pull requests that were closed or get no job. It reports both. 1050 is
 from the same day: with 950 and no line to spare, a worker joined unrelated lines to make room for its change.
-Spec 006 raised it to 1200, spec 007 to 1300, and spec 008 to 1550. The modules that served
+Spec 006 raised it to 1200, spec 007 to 1300, and spec 008 to 1650. The modules that served
 servo v1 (`run`, `publish`, `versions`, `claims`, `release`, `next`, `claim`) are gone, with their tests and commands.
 
 ## Not in scope
