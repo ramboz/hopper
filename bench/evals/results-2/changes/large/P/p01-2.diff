@@ -1,0 +1,383 @@
+=== acceptance/test_004_01.py
+"""Slice 004-01: `hopper claims` shows each claim's age.
+
+Stands alone: a bare remote on disk, a fake `jig` and `gh`, and a fixed clock.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+NOW = datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc)
+PR = "https://github.com/acme/calc/pull/12"
+NOTE = "hopper: cannot read claim ages: "
+
+# Loaded by Python at start-up: stops the clock for hopper, however it reads it.
+CLOCK = f"""
+import datetime as d, time
+NOW = {NOW.timestamp()!r}
+class Fixed(d.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(NOW, tz)
+    @classmethod
+    def today(cls):
+        return cls.fromtimestamp(NOW)
+    @classmethod
+    def utcnow(cls):
+        return cls.fromtimestamp(NOW, d.timezone.utc).replace(tzinfo=None)
+d.datetime = Fixed
+time.time = lambda: NOW
+time.time_ns = lambda: int(NOW * 10**9)
+"""
+
+GH = r'''
+import json, sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+home = Path(__file__).resolve().parent
+config = json.loads((home / "gh.json").read_text())
+args = sys.argv[1:]
+with open(home / "gh.log", "a") as log:
+    log.write(json.dumps(args) + "\n")
+url = next((a for a in args if a.lstrip("/").startswith("repos/")), "")
+path, query = urlsplit(url).path, parse_qs(urlsplit(url).query)
+if args[:1] != ["api"]:
+    sys.exit("unexpected gh call")
+if path.endswith("/pulls"):
+    if config.get("pulls_fail"):
+        sys.exit("gh: not logged in")
+    head = query["head"][0].split(":", 1)[1]
+    print("\n".join(config["prs"].get(head, [])))
+elif path.endswith("/activity"):
+    if "--jq" in args or "-q" in args:
+        sys.exit("this fake has no jq: read the plain JSON")
+    ref = query["ref"][0]
+    ref = ref if ref.startswith("refs/") else "refs/heads/" + ref
+    answer = config["activity"].get(ref[len("refs/heads/hopper/"):], [])
+    if answer == "FAIL":
+        sys.exit("HTTP 403: Resource not accessible")
+    if isinstance(answer, str):
+        print(answer)
+    else:
+        kinds = query.get("activity_type")
+        print(json.dumps([{"id": 1, "ref": ref, **a} for a in answer
+                          if not kinds or a.get("activity_type") in kinds]))
+else:
+    sys.exit("unexpected gh call")
+'''
+
+
+def ago(**kw):
+    return (NOW - timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def created(**kw):
+    return {"activity_type": "branch_creation", "timestamp": ago(**kw)}
+
+
+class World:
+    def __init__(self, tmp):
+        # A folder whose path ends like a GitHub URL, so that hopper reads acme/calc from it.
+        self.tmp, self.bare, self.work = tmp, tmp / "github.com/acme/calc.git", tmp / "work"
+        self.config = {"prs": {}, "activity": {}}
+        clock = tmp / "clock"
+        clock.mkdir()
+        (clock / "sitecustomize.py").write_text(CLOCK)
+        (tmp / "gh.py").write_text(GH)
+        (tmp / "jig.py").write_text(f"print(open({str(tmp / 'jig.json')!r}).read())\n")
+        self.jig(("001-01", "ready"), ("001-02", "draft"))
+        self.env = {
+            **os.environ, "PYTHONPATH": f"{clock}{os.pathsep}{ROOT}",
+            "HOPPER_JIG": f"{sys.executable} {tmp / 'jig.py'}",
+            "HOPPER_GH": f"{sys.executable} {tmp / 'gh.py'}",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+            # Commits are 50 days old: an age taken from one is wrong in every test.
+            "GIT_AUTHOR_DATE": ago(days=50), "GIT_COMMITTER_DATE": ago(days=50),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0"}
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+        self.git("checkout", "-q", "-B", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "a")
+        self.git("push", "-q", "origin", "main")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.work, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def jig(self, *slices):
+        (self.tmp / "jig.json").write_text(json.dumps({"version": 1, "specs": [{"slices": [
+            {"id": i, "path": f"docs/{i}.md", "status": s} for i, s in slices]}]}))
+
+    def claim(self, sid, activity, commits=0, pr=None):
+        """A claim branch with this many commits of its own, and what GitHub says of it."""
+        self.git("checkout", "-q", "--detach", "main")
+        for i in range(commits):
+            self.git("commit", "-q", "--allow-empty", "-m", f"{sid} {i}")
+        self.git("push", "-q", "origin", f"HEAD:refs/heads/hopper/{sid}")
+        self.config["activity"][sid] = activity
+        if pr:
+            self.config["prs"][f"hopper/{sid}"] = [pr]
+        return self.git("rev-parse", "HEAD")[:12]
+
+    def hopper(self, *args, **env):
+        (self.tmp / "gh.json").write_text(json.dumps(self.config))
+        return subprocess.run([sys.executable, "-m", "hopper", *args], cwd=self.work,
+                              env={**self.env, **env}, capture_output=True, text=True,
+                              timeout=60)
+
+    def ages(self, **env):
+        """({slice id: its age field}, stderr) of a `hopper claims` that exits 0."""
+        r = self.hopper("claims", **env)
+        assert r.returncode == 0, r
+        return {x.split("  ")[0]: x.split("  ")[3] for x in r.stdout.splitlines()}, r.stderr
+
+    def gh_calls(self):
+        log = self.tmp / "gh.log"
+        return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+def test_ac1_the_age_stands_between_state_and_status(world):
+    c = world.claim("001-03", [created(hours=5)], commits=1, pr=PR)
+    a = world.claim("001-01", [created(days=3)])
+    b = world.claim("001-02", [created(minutes=7)], commits=2)
+    r = world.hopper("claims")
+    assert r.returncode == 0 and r.stderr == "", r
+    assert r.stdout.splitlines() == [
+        f"001-01  {a}  empty  age 3d  slice ready",
+        f"001-02  {b}  work (2 commits)  age 7m  slice draft",
+        f"001-03  {c}  pr {PR}  age 5h  unknown slice"]
+
+
+def test_ac2_a_later_push_does_not_make_a_claim_younger(world):
+    world.claim("001-01", [{"activity_type": "push", "timestamp": ago(hours=1)},
+                           created(days=9)], commits=1)
+    assert world.ages()[0] == {"001-01": "age 9d"}
+
+
+def test_ac2_the_newest_creation_counts(world):
+    world.claim("001-01", [created(days=2),
+                           {"activity_type": "branch_deletion", "timestamp": ago(days=4)},
+                           created(days=30)])
+    assert world.ages()[0] == {"001-01": "age 2d"}
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/New_York"])
+def test_ac3_units_and_limits(world, zone):
+    cases = [
+        (dict(seconds=0), "0m"), (dict(seconds=59), "0m"), (dict(seconds=60), "1m"),
+        (dict(minutes=59, seconds=59), "59m"), (dict(minutes=60), "1h"),
+        (dict(hours=23, minutes=59, seconds=59), "23h"), (dict(hours=24), "1d"),
+        (dict(hours=47, minutes=59, seconds=59), "1d"), (dict(days=400), "400d"),
+        (dict(minutes=-5), "0m")]
+    want = {}
+    for i, (since, shown) in enumerate(cases, 1):
+        world.claim(f"002-{i:02}", [created(**since)])
+        want[f"002-{i:02}"] = f"age {shown}"
+    assert world.ages(TZ=zone)[0] == want
+
+
+def test_ac4_asks_the_activity_list_of_the_same_repository(world):
+    world.claim("001-01", [created(days=3)])
+    assert world.ages()[0] == {"001-01": "age 3d"}
+    urls = [next(a for a in c if a.lstrip("/").startswith("repos/")).lstrip("/")
+            for c in world.gh_calls()]
+    activity = [u for u in urls if "/activity?" in u]
+    assert activity and {u.split("/activity")[0] for u in activity} == {"repos/acme/calc"}
+    assert all("activity_type=branch_creation" in u for u in activity)
+
+
+def test_ac5_no_creation_record(world):
+    world.claim("001-01", [])
+    world.claim("001-02", [created(days=3)])
+    assert world.ages() == ({"001-01": "age unknown", "001-02": "age 3d"}, "")
+
+
+@pytest.mark.parametrize("answer", [
+    "FAIL", "", "<html>", '{"message": "Not Found"}', "[1]",
+    [{"activity_type": "branch_creation"}],
+    [{"activity_type": "branch_creation", "timestamp": None}],
+    [{"activity_type": "branch_creation", "timestamp": "yesterday"}],
+    [{"activity_type": "branch_creation", "timestamp": "2026-03-07T14:00:00+02:00"}]])
+def test_ac6_an_unreadable_answer_costs_only_that_age(world, answer):
+    world.claim("001-01", answer)
+    world.claim("001-02", [created(days=3)])
+    world.claim("001-03", answer)
+    ages, err = world.ages()
+    assert ages == {"001-01": "age unknown", "001-02": "age 3d", "001-03": "age unknown"}
+    assert err.startswith(NOTE) and len(err.splitlines()) == 1, err
+
+
+# AC 7 pins what must not change: these pass before the slice is built.
+def test_ac7_no_claims(world):
+    r = world.hopper("claims")
+    assert (r.returncode, r.stdout, r.stderr) == (0, "hopper: no claims\n", "")
+    assert not [c for c in world.gh_calls() if any("/activity" in a for a in c)]
+
+
+def test_ac7_a_failed_pull_request_lookup_still_fails(world):
+    world.claim("001-01", [created(days=3)])
+    world.config["pulls_fail"] = True
+    r = world.hopper("claims")
+    assert r.returncode == 2 and r.stdout == "" and "gh" in r.stderr, r
+
+
+def test_ac7_only_get_requests(world):
+    world.claim("001-01", [created(days=3)])
+    assert world.hopper("claims").returncode == 0
+    for call in world.gh_calls():
+        joined = " ".join(call)
+        assert not any(m in joined for m in ("POST", "PATCH", "PUT", "DELETE")), call
+        # gh turns a request with fields into a POST unless told otherwise.
+        fields = {"-f", "-F", "--field", "--raw-field", "--input"} & set(call)
+        assert not fields or "GET" in joined, call
+
+
+def test_ac7_release_prints_no_age(world):
+    world.claim("001-01", [created(days=3)])
+    world.claim("001-02", [created(days=3)], commits=2)
+    r = world.hopper("release", "001-02")
+    assert (r.returncode, r.stdout) == (1, "")
+    assert r.stderr == "hopper: not releasing hopper/001-02: work (2 commits)\n"
+    r = world.hopper("release", "001-01")
+    assert (r.returncode, r.stdout) == (0, "released hopper/001-01\n")
+
+
+def test_ac8_readme_and_testpaths():
+    stale = (ROOT / "README.md").read_text().split("### Stale claims")[1].split("\n###")[0]
+    assert "age unknown" in stale
+    line = next(x for x in (ROOT / "pyproject.toml").read_text().splitlines()
+                if x.startswith("testpaths"))
+    assert '"tests"' in line and '"acceptance"' in line
+
+=== docs/specs/004-claim-age/slice-01-show-claim-age.md
+---
+status: draft
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: `hopper claims` shows each claim's age
+
+Draft until Q1 in [spec.md](spec.md) is answered.
+
+## Acceptance Criteria
+
+1. Every claim's line has its age between the state and the slice's status, whatever the
+   state: `001-01  1a2b3c4d5e6f  empty  age 3d  slice ready`. The other fields, the two
+   spaces between fields and the order by slice id stay as they are.
+2. The age is the time since the branch was created, not the date of any commit and not the
+   time of a later push. If the branch was created more than once (released, then claimed
+   again), the newest creation counts.
+3. The age is rounded down to one unit, the same in every time zone:
+
+   | Time since the claim | Shown |
+   |---|---|
+   | 0 s, 59 s | `age 0m` |
+   | 60 s | `age 1m` |
+   | 59 min 59 s | `age 59m` |
+   | 60 min | `age 1h` |
+   | 23 h 59 min 59 s | `age 23h` |
+   | 24 h | `age 1d` |
+   | 47 h 59 min 59 s | `age 1d` |
+   | 400 days | `age 400d` |
+   | created 5 min in the future | `age 0m` |
+
+4. The creation time comes from `gh api` (the command in `$HOPPER_GH`, as today), with a GET
+   of `repos/<owner>/<repo>/activity`, where `<owner>/<repo>` is what the pull request lookup
+   uses. `ref` and `activity_type=branch_creation` are in the URL's query. The answer is
+   GitHub's plain JSON, a list with the newest first, read without `--jq`.
+5. If GitHub has no creation record for a claim (`[]`), its line says `age unknown`, the
+   others keep their age, the exit code is 0 and stderr is empty.
+6. If the activity request fails, or its answer can't be read (not JSON, not a list, no
+   `timestamp`, or one not written like `2026-03-10T12:00:00Z`), that claim's line says `age unknown`, the others
+   keep their age and the exit code is 0. Stderr has one line for the whole run, however many
+   claims it hit, starting with `hopper: cannot read claim ages: `.
+7. Unchanged: with no claims it prints `hopper: no claims` and asks for no activity. A failed
+   pull request lookup still exits 2 with no list. Only GET requests are made. `hopper
+   release` prints what it does today, without an age.
+8. The README's "Stale claims" part says what the age is and when it is `age unknown`, and
+   `testpaths` in `pyproject.toml` has `acceptance` beside `tests`.
+
+=== docs/specs/004-claim-age/spec.md
+---
+status: draft
+---
+
+# 004: How old each claim is
+
+## Why
+
+A claim left behind by a crashed or abandoned run blocks its slice until someone releases
+it (ADR-0002). `hopper claims` lists claims but not since when, so a forgotten one looks
+like one taken a minute ago.
+
+## Where the age comes from
+
+`hopper claim` pushes the default branch's tip as it is, so nothing in git says when a claim
+was made. The commit's date is the date of the last merge: a claim made a minute ago on a
+quiet repo would look weeks old. GitHub does record when a branch was created, in its
+activity list (`GET /repos/{owner}/{repo}/activity`). The plan reads that through `gh`,
+which `hopper claims` already needs to look for pull requests.
+
+## Open question
+
+**Q1. May the age come from GitHub's activity list?** It keeps slice 004-01 `draft`.
+
+- **A, planned here: yes.** Claiming stays as it is, and claims that exist today get an age
+  too. It works only on GitHub, and one extra request is made per claim. To see if your
+  login may read the list, run this in a clone:
+  `gh api "repos/{owner}/{repo}/activity?activity_type=branch_creation&per_page=5"`.
+  This has not been tried against GitHub yet.
+- **B: `hopper claim` pushes a commit of its own that carries the time.** It works on any git
+  host. But it changes what a claim is (ADR-0002, proposed), what counts as `empty` in
+  `claims` and `release`, and puts an extra commit in every pull request. Claims that exist
+  today get no age. This would need a new plan.
+
+Not usable: the commit's date (above), and `.hopper/passes.jsonl`, which knows only the
+passes run on one machine and no claim made by hand.
+
+## In
+
+- An age on every line of `hopper claims`, and the README's text on it.
+- `acceptance` added to `testpaths` in `pyproject.toml`, so that these tests keep running.
+
+## Choices made, change any of them
+
+- The age counts from the claim, not from the last push to it.
+- It is one rounded-down number: minutes, then hours, then days.
+- No mark or limit for "forgotten", and the order stays by slice id: you judge by the age.
+- If the age can't be read, the list still comes, with `age unknown`.
+
+## Not in
+
+- Releasing old claims by itself, or a filter or option such as `--older-than`.
+- Any change to `claim`, `next`, `run` or `release`.
+
+## What doesn't count
+
+- A branch GitHub has no creation record for, such as one renamed to `hopper/001-01`:
+  `age unknown`.
+- A time not written like `2026-03-10T12:00:00Z`, such as `yesterday`: `age unknown`.
+- A claim released and taken again while `hopper claims` runs: either age may show.
+- A wrong clock on this machine gives a wrong age; only a claim "from the future" is
+  handled, as `age 0m`.
+- Weeks, months and years: 400 days is `age 400d`.
+
+## Slices
+
+1. [004-01](slice-01-show-claim-age.md): `hopper claims` shows each claim's age
+

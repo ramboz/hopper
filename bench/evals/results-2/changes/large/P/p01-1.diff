@@ -1,0 +1,291 @@
+=== acceptance/test_004_01.py
+"""Slice 004-01: the age in hopper claims."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+
+from conftest import PR, claimed, git, hopper, jig, repo, servo  # noqa: E402,F401
+
+# A stopped clock for the hopper process, loaded by Python at startup.
+CLOCK = '''
+import datetime, time
+NOW = 1798459200  # 2026-12-28T12:00:00Z
+time.time = lambda: float(NOW)
+time.time_ns = lambda: NOW * 10**9
+class Stopped(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(NOW, tz)
+    @classmethod
+    def utcnow(cls):
+        return cls.fromtimestamp(NOW, datetime.timezone.utc).replace(tzinfo=None)
+datetime.datetime = Stopped
+'''
+
+# Answers the activity request from ages.json and hands everything else to the shared fake.
+GH = '''
+import json, runpy, sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+HOME = Path(__file__).resolve().parent
+url = next((a for a in sys.argv if "/activity" in a), None)
+if url is None:
+    sys.argv[0] = SHARED
+    runpy.run_path(SHARED, run_name="__main__")
+    sys.exit(0)
+with open(HOME / "activity.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+query = parse_qs(urlsplit(url).query)
+if query.get("activity_type") != ["branch_creation"]:
+    print("activity_type is not branch_creation", file=sys.stderr); sys.exit(9)
+ages = json.loads((HOME / "ages.json").read_text())
+answer = ages.get(query["ref"][0].replace("refs/heads/hopper/", ""), [])
+if isinstance(answer, str):  # an error message
+    print(answer, file=sys.stderr); sys.exit(1)
+print("\\n".join(answer))
+'''
+
+DAY = 86400
+
+
+def ago(seconds):
+    """The time `seconds` before the stopped clock, as GitHub writes it."""
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(1798459200 - seconds, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.fixture
+def aged(claimed, jig, servo, tmp_path):  # noqa: F811
+    home = tmp_path / "aged"
+    home.mkdir()
+    (home / "sitecustomize.py").write_text(CLOCK)
+    (home / "gh.py").write_text(f"SHARED = {str(servo.bin / 'gh')!r}\n" + GH)
+
+    class Aged:
+        clone = claimed
+
+        def run(self, command="claims", *args, **ages):
+            (home / "ages.json").write_text(
+                json.dumps({k[1:].replace("_", "-"): v for k, v in ages.items()}))
+            return hopper(command, *args, cwd=claimed.work, path_prefix=servo.bin, env_extra={
+                "HOPPER_JIG": jig.cmd,
+                "HOPPER_GH": f"{sys.executable} {home / 'gh.py'}",
+                "PYTHONPATH": os.pathsep.join([str(home), str(ROOT)])})
+
+        def requests(self):
+            log = home / "activity.jsonl"
+            return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+    return Aged()
+
+
+def lines(r):
+    assert r.returncode == 0, r
+    return {line.split()[0]: line for line in r.stdout.splitlines()}
+
+
+# AC 1
+def test_age_stands_between_state_and_slice_status(aged):
+    r = aged.run(_001_01=[ago(9 * DAY)], _001_02=[ago(3 * 3600)], _001_03=[ago(120)])
+    got = lines(r)
+    assert list(got) == ["001-01", "001-02", "001-03"]
+    assert got["001-01"].endswith("  empty  claimed 9d ago  slice ready")
+    assert got["001-02"].endswith("  work (2 commits)  claimed 3h ago  slice ready")
+    assert got["001-03"].endswith(f"  pr {PR}  claimed 2m ago  slice done")
+    assert r.stderr == ""
+
+
+# AC 2: three ages per run, one for each claim.
+@pytest.mark.parametrize("cases", [
+    [(0, "0m"), (59, "0m"), (60, "1m")],
+    [(3599, "59m"), (3600, "1h"), (DAY - 1, "23h")],
+    [(DAY, "1d"), (2 * DAY - 1, "1d"), (2 * DAY, "2d")],
+    [(400 * DAY, "400d"), (-1, "0m"), (-2 * DAY, "0m")],
+])
+def test_age_is_rounded_down(aged, cases):
+    r = aged.run(**{f"_001_0{i}": [ago(s)] for i, (s, _) in enumerate(cases, 1)})
+    got = lines(r)
+    for i, (_, age) in enumerate(cases, 1):
+        assert f"  claimed {age} ago  " in got[f"001-0{i}"]
+
+
+# AC 3: the fixture's commits carry the real date, never 5 or 6 days before the clock.
+def test_the_latest_creation_counts_in_any_order(aged):
+    got = lines(aged.run(_001_01=[ago(5 * DAY), ago(90 * DAY)],
+                         _001_02=[ago(90 * DAY), ago(6 * DAY)]))
+    assert "  claimed 5d ago  " in got["001-01"]
+    assert "  claimed 6d ago  " in got["001-02"]
+
+
+# AC 4
+def test_no_usable_time_is_age_unknown(aged):
+    got = lines(aged.run(_001_01=[], _001_02=["yesterday"], _001_03=[ago(DAY)]))
+    assert got["001-01"].endswith("  empty  age unknown  slice ready")
+    assert got["001-02"].endswith("  work (2 commits)  age unknown  slice ready")
+    assert got["001-03"].endswith("  claimed 1d ago  slice done")
+
+
+@pytest.mark.parametrize("bad", ["2026-12-25", "2026-12-25T12:00:00+02:00"])
+def test_one_time_in_another_form_is_age_unknown(aged, bad):
+    got = lines(aged.run(_001_01=[ago(DAY), bad], _001_02=[bad], _001_03=[ago(DAY)]))
+    assert "  age unknown  " in got["001-01"] and "  age unknown  " in got["001-02"]
+    assert "  claimed 1d ago  " in got["001-03"]
+
+
+# AC 5
+def test_a_failed_request_keeps_the_list(aged):
+    r = aged.run(_001_01="HTTP 403: no activity for you", _001_02="HTTP 500: broken", _001_03=[ago(DAY)])
+    got = lines(r)
+    assert "  age unknown  " in got["001-01"] and "  age unknown  " in got["001-02"]
+    assert "  claimed 1d ago  " in got["001-03"]
+    assert len(r.stderr.splitlines()) == 1 and r.stderr.startswith("hopper: ")
+    assert "age" in r.stderr and "HTTP 403: no activity for you" in r.stderr
+
+
+# AC 6
+def test_no_claims_asks_for_no_ages(aged):
+    for sid in ("001-01", "001-02", "001-03"):
+        git("push", "-q", "origin", f":refs/heads/hopper/{sid}", cwd=aged.clone.seed)
+    r = aged.run()
+    assert (r.returncode, r.stdout) == (0, "hopper: no claims\n")
+    assert aged.requests() == []
+
+
+# AC 7
+def test_ages_are_only_read(aged):
+    lines(aged.run(_001_01=[ago(DAY)], _001_02=[ago(DAY)], _001_03=[ago(DAY)]))
+    assert aged.requests()
+    for args in aged.requests():
+        words = " ".join(args)
+        assert not any(w in words for w in ("POST", "PUT", "PATCH", "DELETE")), args
+        # gh turns a request with fields or a body into a POST
+        assert not any(a.startswith(("-f", "-F", "--field", "--raw-field", "--input"))
+                       for a in args), args
+
+
+def test_release_is_unchanged(aged):
+    r = aged.run("release", "001-01", _001_01=[ago(DAY)])
+    assert (r.returncode, r.stdout) == (0, "released hopper/001-01\n")
+    r = aged.run("release", "001-02", _001_02=[ago(DAY)])
+    assert r.returncode == 1
+    assert r.stderr == "hopper: not releasing hopper/001-02: work (2 commits)\n"
+    assert aged.requests() == []
+
+=== docs/specs/004-claim-age/slice-01-age-in-claims.md
+---
+status: draft
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: The age in `hopper claims`
+
+Draft until the open questions in [spec.md](spec.md) are answered.
+
+    001-01  8f3c2a91d0be  empty  claimed 9d ago  slice ready
+    001-02  51be07c4aa12  work (2 commits)  claimed 3h ago  slice ready
+    001-03  c09d11f7e358  pr https://github.com/acme/calc/pull/12  age unknown  slice done
+
+## Acceptance Criteria
+
+1. Each line has `claimed <age> ago` between the claim's state and its slice status, for
+   `empty`, `work` and `pr` claims alike. The rest of the line and the order by slice id
+   stay as they are.
+2. The age is one whole number and a unit, rounded down: minutes below 1 hour, hours below
+   24 hours, days from there. 0 s and 59 s give `0m`, 60 s `1m`, 59 min 59 s `59m`,
+   1 h `1h`, 23 h 59 min 59 s `23h`, 24 h `1d`, 47 h 59 min 59 s `1d`, 400 days `400d`.
+   A time in the future gives `0m`.
+3. The age counts from the creation of the claim branch, not from the date of its commit.
+   With several creations of the same branch, the latest counts, in whatever order they
+   are listed.
+4. A claim with no recorded creation, or with any time that is not in the form
+   `2026-12-25T12:00:00Z` (`yesterday`, `2026-12-25`), even beside a readable one, shows `age unknown` in place of `claimed <age> ago`. Other claims keep their age, and
+   the exit code is 0.
+5. If the request for the creation time fails, the claims it was for show `age unknown`,
+   the exit code is 0, and stderr has exactly one line, starting with `hopper: ` and
+   containing `age` and gh's last error line, however many claims are affected. If they
+   fail for different reasons, it gives the one of the first claim in the list.
+6. With no claims it prints `hopper: no claims`, as before, and does not ask for ages.
+7. The command still only reads: every request for an age is a GET. `hopper release`
+   prints what it did before and does not ask for ages.
+
+## Notes for the build
+
+- The request, one per claim, is
+  `gh api 'repos/<slug>/activity?ref=refs/heads/hopper/<NNN-MM>&activity_type=branch_creation' --jq '.[].timestamp'`,
+  with the slug and `$HOPPER_GH` as for pull requests. It prints one time per line.
+- Add the age to "Stale claims" in `README.md`.
+- Add `acceptance` to `testpaths` in `pyproject.toml`, so that `python -m pytest` runs it.
+- The tests in `tests/test_claims.py` stay as they are and pass. Their fake `gh` refuses
+  the new request, which is the case in criterion 5.
+
+=== docs/specs/004-claim-age/spec.md
+---
+status: draft
+---
+
+# 004: Show how old each claim is
+
+## Why
+
+A claim left behind by a crashed or abandoned run blocks its slice until someone releases
+it (ADR-0002). `hopper claims` shows what each claim holds, not how long it has been held,
+so a forgotten claim looks the same as one made a minute ago.
+
+## Where the age comes from
+
+Git does not record when a branch was created. An empty claim points at a commit of the
+default branch, so that commit's date can be months older than the claim.
+
+| Source | Right age? | Cost |
+|---|---|---|
+| **GitHub's repository activity (proposed)** | Yes, also for claims made before this change, by hand or on another machine | GitHub only; one more request per claim |
+| Date of the claim's commit | No: a new claim on a quiet repo looks old | None |
+| `.hopper/passes.jsonl` | Yes, but only for `hopper run` on this machine | Most claims elsewhere show nothing |
+| A marker commit written by `hopper claim` | Yes, for new claims only | Changes how claims work, and what `empty` means |
+
+`hopper claims` already needs `gh` and GitHub to find pull requests, so the proposal adds
+no new dependency.
+
+## In
+
+- An age on every line of `hopper claims`, counted from when the claim branch was created.
+- `age unknown` where GitHub gives no usable answer. The list still prints.
+
+## Not in
+
+- Releasing old claims automatically, or any change to `claim`, `next`, `run` or `release`.
+- Time since the last work on a claim. A claim made 9 days ago with a commit from today
+  shows `9d`.
+- Sorting or filtering by age. The order stays by slice id.
+
+## Where it ends
+
+- A creation time in the future (clocks that disagree) shows `0m`.
+- Times are read as GitHub writes them, in UTC to the second: `2026-12-25T12:00:00Z`.
+  Anything else, such as `yesterday` or an empty answer, shows `age unknown`.
+- A branch deleted and claimed again counts from the latest creation.
+- Remotes that are not on GitHub already fail in `hopper claims` today, and still do.
+
+## Slices
+
+1. [004-01](slice-01-age-in-claims.md): the age in `hopper claims`
+
+## Open questions
+
+1. **Is GitHub's activity record the right source?** The endpoint is written down from
+   memory: GitHub's documentation could not be reached while planning. To confirm it, run
+   this in a clone of a repo with claims; it should print a time for each recent claim:
+
+   `gh api 'repos/{owner}/{repo}/activity?activity_type=branch_creation' --jq '.[] | .ref + " " + .timestamp'`
+
+2. **Should claims past some age be marked, and at what age?** The plan shows the age only,
+   with no mark, because nothing in the repo says when a claim counts as forgotten.
+
