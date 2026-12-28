@@ -1,0 +1,709 @@
+=== acceptance/test_004_01.py
+"""Acceptance tests for slice 004-01."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+import pytest
+
+from conftest import hopper, jig, remote_refs, repo, servo, world  # noqa: F401
+
+
+def run(w, *caps):
+    return hopper("run", "--once", "--host", "claude", *caps, cwd=w.repo.work,
+                  path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd})
+
+
+def refused(w, flag, *caps):
+    w.ready("001-01")
+    r = run(w, *caps)
+    assert r.returncode == 2 and flag in r.stderr, r
+    assert w.servo.calls() == [] and w.servo.hosts() == []
+    assert "hopper/" not in remote_refs(w.repo.bare)
+
+
+@pytest.mark.parametrize("caps", [("--budget-usd", ""), ("--budget-usd=",)])
+def test_ac1_an_empty_budget_is_refused(world, caps):
+    refused(world, "--budget-usd", *caps)
+
+
+def test_ac2_empty_credits_are_refused(world):
+    refused(world, "--credits", "--credits", "")
+
+
+@pytest.mark.parametrize("flag", ["--budget-usd", "--credits"])
+def test_ac3_blanks_are_refused(world, flag):
+    refused(world, flag, flag, "  ")
+
+
+@pytest.mark.parametrize("value", ["5", "0"])
+def test_ac4_a_value_reaches_servo_as_written(world, value):
+    world.ready("001-01")
+    run(world, "--budget-usd", value)
+    assert world.servo.calls()[0][-2:] == ["--budget-usd", value]
+
+
+def test_ac4_no_flag_passes_no_cap(world):
+    world.ready("001-01")
+    world.servo.configure(**{"001-01": {"refuse": "unapproved_ready"}})
+    assert run(world).returncode == 0
+    call = world.servo.calls()[0]
+    assert "--budget-usd" not in call and "--credits" not in call
+
+=== acceptance/test_004_02.py
+"""Acceptance tests for slice 004-02."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+import pytest
+
+from conftest import git, hopper, jig, repo, servo, world  # noqa: F401
+
+PATH = "docs/specs/001-x/slice-001-01.md"
+
+
+def title(w, text, *actions):
+    """The title of the draft for slice 001-01, whose file holds `text` (None: no file)."""
+    if text is not None:
+        f = w.repo.seed / PATH
+        f.parent.mkdir(parents=True)
+        f.write_text(text)
+        git("add", PATH, cwd=w.repo.seed)
+        git("commit", "-qm", "slice", cwd=w.repo.seed)
+        git("push", "-q", "origin", "main", cwd=w.repo.seed)
+        git("pull", "-q", cwd=w.repo.work)
+    w.ready("001-01")
+    w.servo.host_actions("commit", *actions)
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=w.repo.work,
+               path_prefix=w.servo.bin, env_extra={"HOPPER_JIG": w.jig.cmd})
+    assert r.returncode == 0, r
+    (create,) = [c for c in w.servo.gh_calls() if "POST" in c]
+    (value,) = [a[len("title="):] for a in create if a.startswith("title=")]
+    return value
+
+
+def doc(heading):
+    return f"---\nstatus: ready\n---\n\n{heading}\n\n## Acceptance Criteria\n\n1. x\n"
+
+
+def test_ac1_the_heading_is_the_title(world):
+    assert title(world, doc("# 001-01: Add totals")) == "001-01: Add totals"
+
+
+def test_ac2_the_id_is_added(world):
+    assert title(world, doc("# Add totals")) == "001-01: Add totals"
+
+
+@pytest.mark.parametrize("text", [None, "---\nstatus: ready\n---\n\nNo heading.\n"])
+def test_ac3_without_a_heading(world, text):
+    assert title(world, text) == "Slice 001-01"
+
+
+def test_ac4_the_workers_edit_does_not_count(world):
+    edit = ["sh", "-c", f"echo '# Changed' > {PATH} && git commit -qam edit"]
+    assert title(world, doc("# Add totals"), edit) == "001-01: Add totals"
+
+
+@pytest.mark.parametrize("length", [256, 257])
+def test_ac5_the_length_limit(world, length):
+    heading = "001-01: " + "x" * (length - len("001-01: "))
+    assert title(world, doc("# " + heading)) == heading[:256]
+
+
+def test_ac2_a_heading_with_the_id_is_kept(world):
+    assert title(world, doc("# 001-01 Add totals")) == "001-01 Add totals"
+
+
+def test_ac2_a_frontmatter_comment_is_no_heading(world):
+    text = "---\n# a note\nstatus: ready\n---\n\n# Add totals\n"
+    assert title(world, text) == "001-01: Add totals"
+
+
+def test_ac3_an_empty_heading(world):
+    assert title(world, doc("# ")) == "Slice 001-01"
+
+
+def test_ac4_an_uncommitted_edit_in_the_clone_does_not_count(world):
+    edit = ["sh", "-c", f"echo '# Changed' > {world.repo.work / PATH}"]
+    assert title(world, doc("# Add totals"), edit) == "001-01: Add totals"
+
+
+def test_ac5_the_limit_counts_the_added_id(world):
+    assert title(world, doc("# " + "x" * 250)) == "001-01: " + "x" * 248
+
+
+def test_ac6_bytes_that_are_not_utf8(world):
+    f = world.repo.seed / PATH
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"# Add totals\n\n\xff\n")
+    git("add", PATH, cwd=world.repo.seed)
+    git("commit", "-qm", "slice", cwd=world.repo.seed)
+    git("push", "-q", "origin", "main", cwd=world.repo.seed)
+    git("pull", "-q", cwd=world.repo.work)
+    assert title(world, None) == "001-01: Add totals"
+
+=== acceptance/test_004_03.py
+"""Acceptance tests for slice 004-03."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+import pytest
+
+from conftest import hopper, jig, jig_status, repo, servo, world  # noqa: F401
+
+
+def slice_file(w, sid, needs_line):
+    f = w.repo.work / "docs" / "specs" / "001-x" / f"slice-{sid}.md"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(f"---\nstatus: ready\n{needs_line}\n---\n\n# {sid}: x\n")
+
+
+def nxt(w, *args):
+    r = hopper("next", *args, cwd=w.repo.work, env_extra={"HOPPER_JIG": w.jig.cmd})
+    assert r.returncode == 0, r
+    return r
+
+
+def chosen(w):
+    return nxt(w).stdout.split()[0]
+
+
+def test_ac1_a_blocked_slice_is_passed_over(world):
+    world.jig.set(jig_status(("001-01", "ready"), ("001-02", "ready"), ("001-03", "ready")))
+    slice_file(world, "001-02", "needs: 001-01")
+    from conftest import git
+    git("push", "-q", "origin", "main:refs/heads/hopper/001-01", cwd=world.repo.seed)
+    assert chosen(world) == "001-03"
+    r = hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=world.repo.work,
+               path_prefix=world.servo.bin, env_extra={"HOPPER_JIG": world.jig.cmd})
+    assert r.returncode == 0, r
+    assert [c[4] for c in world.servo.calls() if c[0] == "launch"] == ["001-03"]
+
+
+def test_ac2_the_reason_is_said(world):
+    world.jig.set(jig_status(("001-01", "draft"), ("001-02", "ready")))
+    slice_file(world, "001-02", "needs: 001-01")
+    assert "skipped 001-02 needs 001-01" in nxt(world, "--verbose").stderr
+
+
+@pytest.mark.parametrize("second,expected", [("ready", "001-02"), ("done", "001-03")])
+def test_ac3_all_must_be_done(world, second, expected):
+    world.jig.set(jig_status(("001-01", "done"), ("001-03", "ready"), ("001-02", second)))
+    slice_file(world, "001-03", "needs: [001-01, 001-02]")
+    assert chosen(world) == expected
+
+
+def test_ac4_an_unknown_id_blocks(world):
+    world.jig.set(jig_status(("001-02", "ready")))
+    slice_file(world, "001-02", "needs: 009-09")
+    assert "skipped 001-02 needs 009-09" in nxt(world, "--verbose").stderr
+
+
+@pytest.mark.parametrize("line", ["needs:\n  - 001-01", "needs:", 'needs: "001-01"',
+                                  "needs: 001-01  # first"])
+def test_ac5_an_unreadable_needs_blocks(world, line):
+    world.jig.set(jig_status(("001-01", "done"), ("001-02", "ready")))
+    slice_file(world, "001-02", line)
+    r = nxt(world, "--verbose")
+    assert "skipped 001-02 cannot read needs" in r.stderr
+    assert "001-02 docs" not in r.stdout
+
+
+@pytest.mark.parametrize("text", ["---\nstatus: ready\n---\n# x\n", "# x\nneeds: 001-01\n"])
+def test_ac6_without_needs_nothing_changes(world, text):
+    world.ready("001-02")
+    slice_file(world, "001-02", "")
+    (world.repo.work / "docs/specs/001-x/slice-001-02.md").write_text(text)
+    assert chosen(world) == "001-02"
+
+
+def test_ac3_the_first_needed_id_counts_too(world):
+    world.jig.set(jig_status(("001-01", "ready"), ("001-02", "done"), ("001-03", "ready")))
+    slice_file(world, "001-03", "needs: [001-01, 001-02]")
+    assert chosen(world) == "001-01"
+    assert "skipped 001-03 needs 001-01" in nxt(world, "--verbose").stderr
+
+
+def test_ac6_an_empty_list_needs_nothing(world):
+    world.ready("001-02")
+    slice_file(world, "001-02", "needs: []")
+    assert chosen(world) == "001-02"
+
+
+def test_ac7_from_a_subdirectory(world):
+    world.jig.set(jig_status(("001-01", "draft"), ("001-02", "ready")))
+    slice_file(world, "001-02", "needs: 001-01")
+    r = hopper("next", "--verbose", cwd=world.repo.work / "docs",
+               env_extra={"HOPPER_JIG": world.jig.cmd})
+    assert r.returncode == 0 and "skipped 001-02 needs 001-01" in r.stderr, r
+
+=== acceptance/test_004_04.py
+"""Acceptance tests for slice 004-04."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+import json
+import os
+import signal
+import subprocess
+import time
+
+import pytest
+
+from conftest import env, git, hopper, jig, remote_refs, repo, servo, world  # noqa: F401
+
+RUN = ("run", "--once", "--host", "claude", "--budget-usd", "5")
+
+
+def run(w, cwd=None):
+    return hopper(*RUN, cwd=cwd or w.repo.work, path_prefix=w.servo.bin,
+                  env_extra={"HOPPER_JIG": w.jig.cmd})
+
+
+@pytest.fixture
+def busy(world):
+    """A first pass whose worker is still running."""
+    world.ready("001-01", "001-02")
+    marker = world.repo.tmp / "worker-up"
+    world.servo.host_actions(["touch", str(marker)], "sleep")
+    proc = subprocess.Popen([sys.executable, "-m", "hopper", *RUN], cwd=world.repo.work,
+                            env={**env(world.servo.bin), "HOPPER_JIG": world.jig.cmd},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+    def kill():
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+
+    world.kill = kill
+    try:
+        for _ in range(400):
+            if marker.exists():
+                break
+            time.sleep(0.05)
+        assert marker.exists(), "the worker never started"
+        world.servo.host_actions()  # a later worker ends at once
+        yield world
+    finally:
+        kill()
+
+
+def nothing_started(w, r):
+    assert r.returncode == 0 and "another pass is running" in r.stdout + r.stderr, r
+    assert len([c for c in w.servo.calls() if c[0] == "launch"]) == 1
+    assert len(w.servo.hosts()) == 1
+    assert "hopper/001-02" not in remote_refs(w.repo.bare)
+
+
+def test_ac1_a_second_pass_starts_nothing(busy):
+    nothing_started(busy, run(busy))
+
+
+def test_ac2_it_is_recorded(busy):
+    run(busy)
+    lines = (busy.repo.work / ".hopper" / "passes.jsonl").read_text().splitlines()
+    assert [json.loads(x)["outcome"] for x in lines] == ["started", "already-running"]
+
+
+def test_ac3_from_a_linked_worktree(busy):
+    other = busy.repo.tmp / "linked"
+    git("worktree", "add", "-q", "--detach", str(other), cwd=busy.repo.work)
+    nothing_started(busy, run(busy, cwd=other))
+
+
+def test_ac4_a_killed_pass_blocks_nothing(busy):
+    busy.kill()
+    assert run(busy).returncode == 0
+    assert len(busy.servo.hosts()) == 2
+
+
+def test_ac4_an_ended_pass_blocks_nothing(world):
+    world.ready("001-01", "001-02")
+    assert run(world).returncode == 0 and run(world).returncode == 0
+    assert len(world.servo.hosts()) == 2
+
+
+def test_ac5_next_still_answers(busy):
+    r = hopper("next", cwd=busy.repo.work, env_extra={"HOPPER_JIG": busy.jig.cmd})
+    assert r.returncode == 0 and r.stdout.startswith("001-02"), r
+
+=== acceptance/test_004_05.py
+"""Acceptance tests for slice 004-05."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+from conftest import claimed, hopper, jig, remote_ref, repo, servo  # noqa: F401
+
+
+def call(repo, jig, servo, *args, gh="none"):
+    return hopper(*args, cwd=repo.work, path_prefix=servo.bin,
+                  env_extra={"HOPPER_JIG": jig.cmd, "HOPPER_GH": gh})
+
+
+def ref(repo, sid):
+    return remote_ref(repo.bare, f"refs/heads/hopper/{sid}")
+
+
+def test_ac1_claims_without_gh(claimed, jig, servo):
+    r = call(claimed, jig, servo, "claims")
+    assert r.returncode == 0, r
+    rows = {x.split()[0]: x for x in r.stdout.splitlines()}
+    assert rows["001-01"].split()[2] == "empty"
+    assert "work (2 commits)" in rows["001-02"] and "work (1 commit)" in rows["001-03"]
+    assert servo.gh_calls() == []
+
+
+def test_ac2_release_an_empty_claim(claimed, jig, servo):
+    r = call(claimed, jig, servo, "release", "001-01")
+    assert r.returncode == 0, r
+    assert ref(claimed, "001-01") is None and servo.gh_calls() == []
+
+
+def test_ac3_work_is_still_refused(claimed, jig, servo):
+    r = call(claimed, jig, servo, "release", "001-02")
+    assert r.returncode == 1, r
+    assert ref(claimed, "001-02") is not None
+
+
+def test_ac4_a_failing_gh_still_stops(claimed, jig, servo):
+    servo.gh(list_fail=True)
+    for args in (("claims",), ("release", "001-01")):
+        assert call(claimed, jig, servo, *args, gh="").returncode == 2
+    assert ref(claimed, "001-01") is not None
+
+
+def test_ac4_a_missing_gh_still_stops(claimed, jig, servo, tmp_path):
+    for args in (("claims",), ("release", "001-01")):
+        assert call(claimed, jig, servo, *args, gh=str(tmp_path / "no-gh")).returncode == 2
+    assert ref(claimed, "001-01") is not None
+
+=== acceptance/test_004_06.py
+"""Acceptance tests for slice 004-06."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+
+import json
+
+import pytest
+
+from conftest import git, hopper, jig, remote_ref, repo, servo, world  # noqa: F401
+
+
+def run(w, gh="none", actions=("commit",), **rule):
+    w.ready("001-01")
+    w.servo.configure(**{"001-01": rule})
+    w.servo.host_actions(*actions)
+    return hopper("run", "--once", "--host", "claude", "--budget-usd", "5", cwd=w.repo.work,
+                  path_prefix=w.servo.bin,
+                  env_extra={"HOPPER_JIG": w.jig.cmd, "HOPPER_GH": gh})
+
+
+def record(w):
+    return json.loads((w.repo.work / ".hopper" / "passes.jsonl").read_text().splitlines()[-1])
+
+
+def pushed(w):
+    head = git("rev-parse", "HEAD", cwd=w.repo.work / ".hopper" / "worktrees" / "001-01")
+    return remote_ref(w.repo.bare, "refs/heads/hopper/001-01") == head
+
+
+def test_ac1_and_ac2_a_passed_run_ends_pushed(world):
+    r = run(world)
+    assert r.returncode == 0, r
+    assert pushed(world) and world.servo.gh_calls() == []
+    assert record(world)["publish"] == "pushed" and record(world)["pr"] is None
+    last = r.stdout.splitlines()[-1]
+    assert "hopper/001-01" in last and last.endswith("pushed"), last
+
+
+def test_ac3_a_failed_push_is_still_an_error(world):
+    hook = world.repo.bare / "hooks" / "update"
+    hook.write_text('#!/bin/sh\n[ "$2" = "0000000000000000000000000000000000000000" ] && '
+                    'exit 0\nexit 1\n')
+    hook.chmod(0o755)
+    assert run(world).returncode == 2
+    assert record(world)["publish"] == "push-failed"
+
+
+def test_ac4_no_pass_pushes_nothing(world):
+    assert run(world, end="plateau").returncode == 0
+    assert not pushed(world) and record(world)["publish"] == "not-passed"
+
+
+def test_ac6_without_the_setting_a_failed_draft_is_an_error(world):
+    world.servo.gh(list_fail=True)
+    assert run(world, gh="").returncode == 2
+    assert record(world)["publish"] == "draft-failed"
+
+
+@pytest.mark.parametrize("actions,expected", [
+    (("commit", "untracked"), "unclean"),
+    (("commit", "detach"), "unclean"),
+    ((), "no-commits"),
+])
+def test_ac5_the_guards_hold(world, actions, expected):
+    assert run(world, actions=actions).returncode == 0
+    assert record(world)["publish"] == expected
+    assert remote_ref(world.repo.bare, "refs/heads/hopper/001-01") == world.repo.tip()
+
+
+def test_ac5_a_moved_claim_is_not_pushed(world):
+    move = ["sh", "-c", f"cd {world.repo.seed} && git commit -q --allow-empty -m other && "
+            "git push -q -f origin HEAD:refs/heads/hopper/001-01"]
+    assert run(world, actions=("commit", move)).returncode == 0
+    assert record(world)["publish"] == "claim-moved" and not pushed(world)
+
+=== docs/decisions/adr-0004-push-only-without-github.md
+---
+status: proposed
+---
+
+# ADR-0004: Without GitHub, a passed run ends with the push
+
+## Context
+
+ADR-0003 has hopper push a passed run's branch and open a draft, and says that on a
+host other than GitHub the draft step fails. For a repository hosted elsewhere, every
+good run is then recorded as `draft-failed` with exit 2, so a real failure cannot be
+told from a normal run.
+
+## Decision
+
+When the owner sets `HOPPER_GH=none`, hopper pushes a passed run's branch as ADR-0003
+says, opens no pull request, records `pushed` and exits 0. Everything else in ADR-0003
+stays.
+
+## Options rejected
+
+- Guess the host from the remote's URL: GitHub Enterprise and SSH aliases would be
+  taken for other hosts, and lose their drafts without a word.
+- Support other forges' merge requests: a new client and login for each.
+- Keep `draft-failed`: the exit code stays useless there.
+
+## Replaces
+
+Only when the setting is given: ADR-0003's "open one draft pull request", and its
+statement that off GitHub the draft step fails. On acceptance, ADR-0003 gets a line
+saying that this decision changes it.
+
+## Consequences
+
+Off GitHub, nothing announces a finished run, and no pull request CI runs. The owner
+looks for the branch.
+
+=== docs/specs/004-scheduled-passes/slice-01-empty-cap.md
+---
+status: ready
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: Fix: an empty cap is refused
+
+## Acceptance Criteria
+
+1. `run --once` with `--budget-usd ""` (or `--budget-usd=`) exits 2, names
+   `--budget-usd` on stderr, asks servo nothing, claims nothing and starts no worker.
+2. The same holds for `--credits`.
+3. A value of blanks only (`"  "`) is refused the same way.
+4. Unchanged: a non-empty value (`5`, `0`) reaches servo as written, and a pass with
+   neither flag passes servo no cap.
+
+=== docs/specs/004-scheduled-passes/slice-02-draft-title.md
+---
+status: ready
+tests: acceptance/test_004_02.py
+---
+
+# 004-02: Fix: the draft is titled after the slice
+
+The slice's heading is the first line starting `# ` after the frontmatter of its
+file (the path `jig status` gives), as committed in the claimed commit.
+
+## Acceptance Criteria
+
+1. Heading `# 001-01: Add totals` gives the title `001-01: Add totals`, whatever the
+   worker's commits are called.
+2. A heading without the id, `# Add totals`, gives `001-01: Add totals`.
+   A heading that already starts with the id (`# 001-01 Add totals`) is kept as written.
+3. With no heading, an empty one (`# `), or no such file in the claimed commit, the title is
+   `Slice 001-01`, and the draft is still opened.
+4. A worker that edits the heading does not change the title.
+5. A title of 256 characters is kept whole; one of 257 is cut to its first 256. The
+   length counts after the id is added.
+6. Bytes that are not UTF-8 in the file do not stop the draft.
+
+=== docs/specs/004-scheduled-passes/slice-03-needs.md
+---
+status: draft
+tests: acceptance/test_004_03.py
+---
+
+# 004-03: A slice waits for the slices it needs
+
+A slice names them in its frontmatter: `needs: 001-01` or `needs: [001-01, 001-02]`.
+The file is read as it is in the clone's working tree, like `jig status`.
+
+## Acceptance Criteria
+
+1. A ready slice that needs a slice not `done` is taken by neither `next` nor `run`;
+   the next eligible slice is taken instead. This holds while the needed slice is
+   ready and claimed, as with an open draft.
+2. `next --verbose` says `skipped 001-02 needs 001-01`, naming what is not done.
+3. With several, one that is not `done` blocks; when all are `done`, the slice is taken.
+4. A needed id that `jig status` does not list blocks, and is named the same way.
+5. A `needs` in any other form (a YAML block list, `needs:` with nothing after it)
+   `needs: "001-01"`, a trailing `# comment`) blocks, and `next --verbose` says `skipped 001-02 cannot read needs`.
+6. Unchanged: a slice without a `needs` line, with `needs: []`, or without
+   frontmatter, is taken as before.
+7. The same slices wait when hopper runs from a subdirectory of the clone.
+
+=== docs/specs/004-scheduled-passes/slice-04-one-pass.md
+---
+status: draft
+tests: acceptance/test_004_04.py
+---
+
+# 004-04: One pass at a time in a clone
+
+## Acceptance Criteria
+
+1. While a `run --once` is going, another in the same clone exits 0, says
+   `another pass is running`, asks servo nothing, claims nothing and starts no worker.
+2. It adds one line to its own folder's `.hopper/passes.jsonl` with outcome `already-running`.
+3. The same holds when the second pass starts in a linked worktree of the clone.
+4. After a pass ends, or is killed with its worker, the next pass runs without any
+   cleanup by hand.
+5. Unchanged: `next` answers while a pass is running.
+
+=== docs/specs/004-scheduled-passes/slice-05-claims-without-github.md
+---
+status: ready
+tests: acceptance/test_004_05.py
+---
+
+# 004-05: Fix: `claims` and `release` work without GitHub
+
+`HOPPER_GH=none` says that the repository has no GitHub to ask. Document it in the
+README and the skill.
+
+## Acceptance Criteria
+
+1. With `HOPPER_GH=none`, `claims` lists each claim as `empty` or `work (N commits)`,
+   exits 0 and calls no `gh`.
+2. With it, `release` deletes an empty claim and exits 0.
+3. With it, `release` still refuses a claim with work: exit 1, the branch stays.
+4. Unchanged: without it, a `gh` that fails still makes `claims` and `release` exit 2,
+   and `release` deletes nothing. The same holds when `gh` is missing.
+
+=== docs/specs/004-scheduled-passes/slice-06-push-only.md
+---
+status: draft
+tests: acceptance/test_004_06.py
+needs: 004-05
+---
+
+# 004-06: A passed run off GitHub ends `pushed`
+
+Needs ADR-0004 to be accepted. Document the outcome in the README and the skill.
+
+## Acceptance Criteria
+
+1. With `HOPPER_GH=none`, a run that would get a draft has its claim branch pushed,
+   records `publish: pushed` with `pr: null`, exits 0 and calls no `gh`.
+2. The pass's last line of output names the branch and `pushed`.
+3. With it, a failed push still records `push-failed` and exits 2.
+4. With it, a run servo did not pass still pushes nothing.
+5. With it, ADR-0003's other guards hold: a worktree with uncommitted files, a
+   worktree off the claim branch, no new commit, or a claim that moved, pushes
+   nothing and records what it records today.
+6. Unchanged: without it, a failed draft records `draft-failed` and exits 2.
+
+=== docs/specs/004-scheduled-passes/spec.md
+---
+status: draft
+---
+
+# 004: Passes that are safe to leave on a schedule
+
+## Why
+
+Run on a schedule, hopper starts a slice whose needed code is still in an open draft,
+starts a second worker beside a running one, reports every good run off GitHub as
+`draft-failed`, drops an empty cap without a word, and titles drafts after the
+worker's first commit.
+
+## Slices, in order
+
+| Slice | What | State |
+|---|---|---|
+| [004-01](slice-01-empty-cap.md) | Fix: an empty cap is refused | ready |
+| [004-02](slice-02-draft-title.md) | Fix: the draft is titled after the slice | ready |
+| [004-03](slice-03-needs.md) | A slice waits for the slices it needs | draft, question 1 |
+| [004-04](slice-04-one-pass.md) | One pass at a time in a clone | draft, question 2 |
+| [004-05](slice-05-claims-without-github.md) | Fix: `claims` and `release` work without GitHub | ready |
+| [004-06](slice-06-push-only.md) | A passed run off GitHub ends `pushed` | draft, question 3 |
+
+The number is 004 because decisions and tests already refer to slices 001 to 003,
+though their spec files are not in this repository.
+
+## Open questions
+
+1. Do your slice files say `needs:`? 004-03 goes only by that line. If they don't,
+   either add it, or say that every slice waits for all earlier ones of its spec,
+   which also holds back slices that are independent.
+2. Where does the schedule run? 004-04 covers `/loop`, `/every`, cron and the like
+   on one clone of one machine. It does nothing for Claude Code Routines or anything
+   else that starts each pass in a fresh clone or on another machine. That needs a
+   lock on the remote, and a different slice.
+3. Do you accept [ADR-0004](../../decisions/adr-0004-push-only-without-github.md)?
+   ADR-0003 says that off GitHub the draft step fails. If you don't, 004-06 is
+   dropped; 004-05 and its setting still stand.
+
+## Choices made
+
+- Off GitHub is something you say (`HOPPER_GH=none`), not something hopper guesses
+  from the remote's URL: GitHub Enterprise hosts and SSH aliases look like other hosts.
+- The draft's title is the slice file's heading.
+- A needed slice counts as finished when `jig status` in the clone says `done`. After
+  a merge, the clone has to be updated before the next slice starts.
+- A pass that finds another one running exits 0, as other normal outcomes do.
+- Leaving out both cap flags stays allowed. Only a flag with an empty value is refused.
+
+## Out of scope, and what happens then
+
+- A `needs:` id from a stacked, unmerged branch: the slice waits for `done`.
+- A slice file that is missing: it counts as needing nothing.
+- Slices that need each other: both wait, and `next --verbose` shows it.
+- A worker that hangs: every later pass says `another pass is running` and exits 0
+  until you end it. Nothing alerts you.
+- A pass killed while its worker lives on (`kill <hopper pid>`): the next pass may
+  start beside that worker.
+- Two different clones of one repo: each may run a pass at once.
+- Windows: 004-04 may rely on POSIX file locks.
+- A heading inside a code block above the real heading: it is taken as the heading.
+- Retrying runs already recorded as `draft-failed`: not done.
+
+## For the builder
+
+The tests in `acceptance/` import the fixtures of `tests/conftest.py`. Run them with
+`python -m pytest tests acceptance`. 004-02 changes what
+`tests/test_publish.py` expects as the title; update that line.
+

@@ -1,0 +1,877 @@
+=== acceptance/test_026_01.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def line(what, slice_id="001-01", time="2026-03-01T22:00:00+00:00", **more):
+    return {"time": time, "slice": slice_id, "what": what, **more}
+
+
+def ran(cost=1.0, slice_id="001-01", time="2026-03-01T22:00:00+00:00", job="worker"):
+    key = {"run": f"{slice_id}-{job}-{time}", "job": job, "cap": 1.5, "try": 1}
+    return [line("start", slice_id, time, **key), line("end", slice_id, time, cost=cost, **key)]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """A registered project, an empty cost.py, and a stand-in for `gh`."""
+
+    class Shop:
+        path = tmp_path / "shop"
+        calls = tmp_path / "gh-calls"
+
+        def log(self, *lines):
+            log = self.path / ".git" / "hopper" / "log.jsonl"
+            log.parent.mkdir(exist_ok=True)
+            log.write_text("".join(
+                (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+        def gh(self, *pulls, unseen=False):
+            (tmp_path / "gh-out").write_text(json.dumps(pulls))
+            fail = ("case \"$*\" in *--search*) echo '[]'; exit 0;; esac\n"
+                    "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1\n")
+            stub = tmp_path / "bin" / "gh"
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\n"
+                            + (fail if unseen else f"cat '{tmp_path}/gh-out'\n"))
+            stub.chmod(0o755)
+
+        def run(self, *args, stdin=""):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "gauge"), *args],
+                                  cwd=self.path, input=stdin, capture_output=True, text=True)
+
+        def out(self, *args, **more):
+            done = self.run(*args, **more)
+            assert done.returncode == 0, done.stderr
+            return done.stdout
+
+    it = Shop()
+    it.path.mkdir()
+    git(it.path, "init", "-q")
+    git(it.path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+    (tmp_path / "cost.py").write_text("")
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / var.lower()))
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "cost.py"))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    it.gh()
+    return it
+
+
+def check(name, conclusion="SUCCESS", status="COMPLETED", workflow="ci", at="22:20"):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": status,
+            "conclusion": conclusion, "startedAt": f"2026-03-01T{at}:00Z"}
+
+
+def commit_status(name, state="SUCCESS"):
+    return {"__typename": "StatusContext", "context": name, "state": state,
+            "startedAt": "2026-03-01T22:21:00Z"}
+
+
+def pr(*more, number=7, slice_id="001-01", state="OPEN", draft=False, labels=(), servo=True):
+    end = "2026-03-02T06:00:00Z"
+    checks = [check("servo")] * servo + [commit_status("servo-review"), *more]
+    return {"number": number, "url": f"{URL}{number}", "title": "A thing", "state": state,
+            "isDraft": draft, "isCrossRepository": False, "headRefName": f"hopper/{slice_id}",
+            "labels": [{"name": x} for x in labels], "createdAt": "2026-03-01T22:12:00Z",
+            "closedAt": None if state == "OPEN" else end,
+            "mergedAt": end if state == "MERGED" else None, "mergedBy": None,
+            "statusCheckRollup": checks}
+
+
+def test_1_the_log_alone_and_the_error(shop):
+    shop.log(*ran())
+    shop.gh(unseen=True)
+    text = shop.out("report")
+    assert "001-01" in text and "by the log alone" in text
+    assert "Could not resolve to a Repository" in text
+    assert json.loads(shop.out("report", "--json"))["github"] is False
+
+
+def test_2_without_a_log_it_exits_2(shop):
+    shop.gh(unseen=True)
+    done = shop.run("report")
+    assert (done.returncode, done.stdout) == (2, "")
+    assert "log" in done.stderr and "Could not resolve" in done.stderr
+
+
+def test_3_an_empty_log_and_no_answer(shop):
+    shop.log()
+    shop.gh(unseen=True)
+    text = shop.out("report")
+    assert "Nothing from hopper in the log, and GitHub didn't answer." in text
+    assert "Nothing from hopper." not in text
+
+
+def test_4_the_limit_was_reached(shop):
+    shop.log()
+    shop.gh(*[dict(pr(number=n), headRefName=f"feature-{n}") for n in range(200)])
+    assert "Nothing from hopper among the latest 200 pull requests." in shop.out("report")
+
+
+@pytest.mark.parametrize("unseen", [True, False])
+def test_6_no_checks_seen(shop, unseen):
+    pr_ = {"pr": f"{URL}7", "pull": 7}
+    shop.log(line("claim"), *ran(), line("pr", **pr_), line("checked"), line("reviewed"),
+             line("ready"))
+    shop.gh(unseen=unseen)
+    want = "look at its checks on GitHub first, then merge it or close it"
+    assert want in shop.out("report")
+
+
+def test_5_a_repository_that_gh_sees(shop):
+    shop.log()
+    assert "Nothing from hopper." in shop.out("report")
+    [call] = shop.calls.read_text().splitlines()
+    assert call.startswith("pr list")
+    assert json.loads(shop.out("report", "--json"))["github"] is True
+
+=== acceptance/test_026_02.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def line(what, slice_id="001-01", time="2026-03-01T22:00:00+00:00", **more):
+    return {"time": time, "slice": slice_id, "what": what, **more}
+
+
+def ran(cost=1.0, slice_id="001-01", time="2026-03-01T22:00:00+00:00", job="worker"):
+    key = {"run": f"{slice_id}-{job}-{time}", "job": job, "cap": 1.5, "try": 1}
+    return [line("start", slice_id, time, **key), line("end", slice_id, time, cost=cost, **key)]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """A registered project, an empty cost.py, and a stand-in for `gh`."""
+
+    class Shop:
+        path = tmp_path / "shop"
+        calls = tmp_path / "gh-calls"
+
+        def log(self, *lines):
+            log = self.path / ".git" / "hopper" / "log.jsonl"
+            log.parent.mkdir(exist_ok=True)
+            log.write_text("".join(
+                (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+        def gh(self, *pulls, unseen=False):
+            (tmp_path / "gh-out").write_text(json.dumps(pulls))
+            fail = ("case \"$*\" in *--search*) echo '[]'; exit 0;; esac\n"
+                    "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1\n")
+            stub = tmp_path / "bin" / "gh"
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\n"
+                            + (fail if unseen else f"cat '{tmp_path}/gh-out'\n"))
+            stub.chmod(0o755)
+
+        def run(self, *args, stdin=""):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "gauge"), *args],
+                                  cwd=self.path, input=stdin, capture_output=True, text=True)
+
+        def out(self, *args, **more):
+            done = self.run(*args, **more)
+            assert done.returncode == 0, done.stderr
+            return done.stdout
+
+    it = Shop()
+    it.path.mkdir()
+    git(it.path, "init", "-q")
+    git(it.path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+    (tmp_path / "cost.py").write_text("")
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / var.lower()))
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "cost.py"))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    it.gh()
+    return it
+
+
+def check(name, conclusion="SUCCESS", status="COMPLETED", workflow="ci", at="22:20"):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": status,
+            "conclusion": conclusion, "startedAt": f"2026-03-01T{at}:00Z"}
+
+
+def commit_status(name, state="SUCCESS"):
+    return {"__typename": "StatusContext", "context": name, "state": state,
+            "startedAt": "2026-03-01T22:21:00Z"}
+
+
+def pr(*more, number=7, slice_id="001-01", state="OPEN", draft=False, labels=(), servo=True):
+    end = "2026-03-02T06:00:00Z"
+    checks = [check("servo")] * servo + [commit_status("servo-review"), *more]
+    return {"number": number, "url": f"{URL}{number}", "title": "A thing", "state": state,
+            "isDraft": draft, "isCrossRepository": False, "headRefName": f"hopper/{slice_id}",
+            "labels": [{"name": x} for x in labels], "createdAt": "2026-03-01T22:12:00Z",
+            "closedAt": None if state == "OPEN" else end,
+            "mergedAt": end if state == "MERGED" else None, "mergedBy": None,
+            "statusCheckRollup": checks}
+
+
+LOOK = "look at it first: not every check has passed"
+
+
+def one(shop, *pulls):
+    shop.log(*ran())
+    shop.gh(*pulls)
+    [row] = json.loads(shop.out("report", "--json"))["slices"]
+    return row
+
+
+@pytest.mark.parametrize("other", [
+    *[check("lint", c) for c in ("FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED")],
+    check("lint", "", "IN_PROGRESS"), check("lint", "", "QUEUED"),
+    commit_status("lint", "ERROR"), commit_status("lint", "PENDING"),
+])
+def test_1_another_check_that_hasnt_passed(shop, other):
+    assert one(shop, pr(other))["next"] == LOOK
+
+
+def test_1_a_decision_keeps_its_step(shop):
+    row = one(shop, pr(check("lint", "FAILURE"), labels=["decision"]))
+    assert row["next"] == "accept the decision that it proposes, or refuse it"
+
+
+def test_2_the_check_is_named(shop):
+    row = one(shop, pr(check("lint", "FAILURE"), check("build", "", "IN_PROGRESS")))
+    assert (row["checks"]["lint"], row["checks"]["build"]) == ("failed", "pending")
+    text = shop.out("report")
+    assert "servo-review passed, " in text and "lint failed" in text and "build pending" in text
+
+
+@pytest.mark.parametrize("conclusion", ["SUCCESS", "NEUTRAL", "SKIPPED"])
+def test_3_what_counts_as_passed(shop, conclusion):
+    row = one(shop, pr(check("lint", conclusion)))
+    assert row["next"] == "merge it or close it" and "lint" not in row["checks"]
+
+
+def test_4_the_latest_run_of_each_workflow(shop):
+    old = check("lint", "FAILURE", at="22:00")
+    assert one(shop, pr(old, check("lint")))["next"] == "merge it or close it"
+    assert one(shop, pr(check("lint", "FAILURE", workflow="a"),
+                        check("lint", workflow="b", at="22:30")))["next"] == LOOK
+    row = one(shop, pr(commit_status("servo", "FAILURE")))
+    assert (row["checks"]["servo"], row["next"]) == ("passed", LOOK)
+
+
+@pytest.mark.parametrize("draft, state", [(True, "stuck"), (False, "waiting")])
+def test_5_a_stuck_one(shop, draft, state):
+    row = one(shop, pr(check("lint", "FAILURE"), draft=draft, labels=["stuck"]))
+    assert row["state"] == state and "look at it first" in row["next"]
+    assert "merge it" not in row["next"] and "delete the branch" not in row["next"]
+
+
+def test_6_what_stays(shop):
+    for state in ("MERGED", "CLOSED"):
+        one(shop, pr(check("lint", "FAILURE"), state=state))
+        assert "checks:" not in shop.out("report")
+    assert one(shop, pr(servo=False))["checks"]["servo"] == "not run"
+
+=== acceptance/test_026_03.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def line(what, slice_id="001-01", time="2026-03-01T22:00:00+00:00", **more):
+    return {"time": time, "slice": slice_id, "what": what, **more}
+
+
+def ran(cost=1.0, slice_id="001-01", time="2026-03-01T22:00:00+00:00", job="worker"):
+    key = {"run": f"{slice_id}-{job}-{time}", "job": job, "cap": 1.5, "try": 1}
+    return [line("start", slice_id, time, **key), line("end", slice_id, time, cost=cost, **key)]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """A registered project, an empty cost.py, and a stand-in for `gh`."""
+
+    class Shop:
+        path = tmp_path / "shop"
+        calls = tmp_path / "gh-calls"
+
+        def log(self, *lines):
+            log = self.path / ".git" / "hopper" / "log.jsonl"
+            log.parent.mkdir(exist_ok=True)
+            log.write_text("".join(
+                (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+        def gh(self, *pulls, unseen=False):
+            (tmp_path / "gh-out").write_text(json.dumps(pulls))
+            fail = ("case \"$*\" in *--search*) echo '[]'; exit 0;; esac\n"
+                    "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1\n")
+            stub = tmp_path / "bin" / "gh"
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\n"
+                            + (fail if unseen else f"cat '{tmp_path}/gh-out'\n"))
+            stub.chmod(0o755)
+
+        def run(self, *args, stdin=""):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "gauge"), *args],
+                                  cwd=self.path, input=stdin, capture_output=True, text=True)
+
+        def out(self, *args, **more):
+            done = self.run(*args, **more)
+            assert done.returncode == 0, done.stderr
+            return done.stdout
+
+    it = Shop()
+    it.path.mkdir()
+    git(it.path, "init", "-q")
+    git(it.path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+    (tmp_path / "cost.py").write_text("")
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / var.lower()))
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "cost.py"))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    it.gh()
+    return it
+
+HEADING = "## Not counted: hopper's workers"
+STATUSLINE = ("statusline", "--live")
+
+
+def payload(shop):
+    return json.dumps({"cwd": str(shop.path)})
+
+
+def test_1_spend_says_how_much(shop):
+    shop.log(*ran(1.0), *ran(0.25, job="review"))
+    text = shop.out("spend")
+    assert HEADING in text and "- acme/shop: $1.25" in text
+
+
+def test_2_a_sum_that_isnt_complete(shop):
+    shop.log(*ran(1.0), *ran(None, time="2026-03-01T23:00:00+00:00"))
+    assert "- acme/shop: at least $1.00 (1 without a known cost" in shop.out("spend")
+    shop.log(*ran(1.0), "{torn")
+    assert "- acme/shop: at least $1.00" in shop.out("spend")
+    shop.log("{torn")
+    assert "- acme/shop: not known" in shop.out("spend")
+    log = shop.path / ".git" / "hopper" / "log.jsonl"
+    log.unlink()
+    log.mkdir()
+    assert "- acme/shop: not known" in shop.out("spend")
+
+
+def test_2_unknown_kinds(shop):
+    shop.log(*ran(1.0), line("begin", cost=1))
+    assert "- acme/shop: at least $1.00" in shop.out("spend")
+    shop.log(line("begin"))
+    assert "- acme/shop: not known" in shop.out("spend")
+
+
+def test_3_a_since_that_isnt_a_date(shop):
+    shop.log(*ran(1.0))
+    done = shop.run("spend", "--since", "yesterday")
+    assert "- acme/shop: not known" in done.stdout and "Traceback" not in done.stderr
+
+
+def test_3_since(shop):
+    shop.log(*ran(1.0), *ran(0.5, time="2026-03-02T00:00:00+00:00"))
+    assert "- acme/shop: $0.50" in shop.out("spend", "--since", "2026-03-02")
+    assert "- acme/shop: $0.00" in shop.out("spend", "--since", "2026-03-03")
+
+
+def test_4_project_by_and_host(shop):
+    shop.log(*ran(1.0))
+    text = shop.out("spend", "--by", "slice", "--host", "claude")
+    assert "- acme/shop: $1.00" in text and "## Claude Code: $" not in text
+    assert "- acme/shop" not in shop.out("spend", "--project", "acme/other")
+    assert "- acme/shop: $1.00" in shop.out("spend", "--project", "acme/shop")
+
+
+def test_5_spend_json(shop):
+    shop.log(*ran(1.25))
+    got = json.loads(shop.out("spend", "--json"))
+    assert got["hopper"] == {"acme/shop": {"usd": 1.25, "complete": True}}
+    shop.log(*ran(None))
+    got = json.loads(shop.out("spend", "--json"))
+    assert got["hopper"] == {"acme/shop": {"usd": None, "complete": False}}
+
+
+def test_6_status(shop):
+    shop.log(*ran())
+    assert "; hopper's workers are not counted." in shop.out("status")
+    [project] = json.loads(shop.out("status", "--json"))["projects"]
+    assert project["hopper_not_counted"] is True
+
+
+def test_6_the_release_table(shop):
+    shop.log(*ran())
+    spec = shop.path / "docs" / "specs" / "001-a" / "spec.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("---\nstatus: ready\nrelease: r1\n---\n\n# 001: A\n")
+    [row] = [x for x in shop.out("status").splitlines() if x.startswith("| r1 ")]
+    assert row.endswith("none recorded without hopper |")
+
+
+def test_7_statusline(shop):
+    shop.log(*ran())
+    assert "no spend without hopper" in shop.out(*STATUSLINE, stdin=payload(shop))
+    spec = shop.path / "docs" / "specs" / "001-a" / "spec.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("---\nstatus: ready\nrelease: r1\n---\n\n# 001: A\n")
+    (spec.parent / "slice-01-a.md").write_text("---\nstatus: ready\n---\n\n# 001-01: A\n")
+    line_ = shop.out(*STATUSLINE, stdin=payload(shop))
+    assert "r1 0/1" in line_ and "no spend without hopper" in line_
+
+
+@pytest.mark.parametrize("lines", [None, [line("claim")]])
+def test_8_where_hopper_hasnt_run(shop, lines):
+    if lines:
+        shop.log(*lines)
+    assert "hopper" not in shop.out("spend")
+    assert "hopper" not in json.loads(shop.out("spend", "--json"))
+    assert "hopper's workers" not in shop.out("status")
+    [project] = json.loads(shop.out("status", "--json"))["projects"]
+    assert "hopper_not_counted" not in project
+    assert "hopper" not in shop.out(*STATUSLINE, stdin=payload(shop))
+
+
+def test_9_a_linked_worktree_and_nothing_written(shop, tmp_path):
+    shop.log(*ran())
+    git(shop.path, "commit", "-q", "--allow-empty", "-m", "x")
+    git(shop.path, "worktree", "add", "-q", str(tmp_path / "linked"))
+    config = tmp_path / "config.json"
+    config.write_text(config.read_text().replace(str(shop.path), str(tmp_path / "linked")))
+    before = sorted(p for p in shop.path.rglob("*"))
+    assert "- acme/shop: $1.00" in shop.out("spend")
+    assert sorted(p for p in shop.path.rglob("*")) == before
+
+=== acceptance/test_026_04.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def line(what, slice_id="001-01", time="2026-03-01T22:00:00+00:00", **more):
+    return {"time": time, "slice": slice_id, "what": what, **more}
+
+
+def ran(cost=1.0, slice_id="001-01", time="2026-03-01T22:00:00+00:00", job="worker"):
+    key = {"run": f"{slice_id}-{job}-{time}", "job": job, "cap": 1.5, "try": 1}
+    return [line("start", slice_id, time, **key), line("end", slice_id, time, cost=cost, **key)]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """A registered project, an empty cost.py, and a stand-in for `gh`."""
+
+    class Shop:
+        path = tmp_path / "shop"
+        calls = tmp_path / "gh-calls"
+
+        def log(self, *lines):
+            log = self.path / ".git" / "hopper" / "log.jsonl"
+            log.parent.mkdir(exist_ok=True)
+            log.write_text("".join(
+                (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+        def gh(self, *pulls, unseen=False):
+            (tmp_path / "gh-out").write_text(json.dumps(pulls))
+            fail = ("case \"$*\" in *--search*) echo '[]'; exit 0;; esac\n"
+                    "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1\n")
+            stub = tmp_path / "bin" / "gh"
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\n"
+                            + (fail if unseen else f"cat '{tmp_path}/gh-out'\n"))
+            stub.chmod(0o755)
+
+        def run(self, *args, stdin=""):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "gauge"), *args],
+                                  cwd=self.path, input=stdin, capture_output=True, text=True)
+
+        def out(self, *args, **more):
+            done = self.run(*args, **more)
+            assert done.returncode == 0, done.stderr
+            return done.stdout
+
+    it = Shop()
+    it.path.mkdir()
+    git(it.path, "init", "-q")
+    git(it.path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+    (tmp_path / "cost.py").write_text("")
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / var.lower()))
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "cost.py"))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    it.gh()
+    return it
+
+
+@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "2026-02-30", "", "0001-01-01"])
+def test_1_a_mistyped_time(shop, value):
+    done = shop.run("report", "--since", value)
+    assert (done.returncode, done.stdout) == (2, "")
+    assert "--since" in done.stderr
+    assert f"takes YYYY-MM-DD or YYYY-MM-DDTHH:MM, not '{value}'" in done.stderr
+    assert "_since" not in done.stderr and "Traceback" not in done.stderr
+
+
+@pytest.mark.parametrize("value", [
+    "2026-03-01", "2026-03-01T22:00", "2026-03-01 22:00", "2026-03-01T22:00+00:00"])
+def test_2_times_that_are_accepted(shop, value):
+    shop.log(*ran())
+    assert "001-01" in shop.out("report", "--since", value)
+
+=== acceptance/test_026_05.py
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def line(what, slice_id="001-01", time="2026-03-01T22:00:00+00:00", **more):
+    return {"time": time, "slice": slice_id, "what": what, **more}
+
+
+def ran(cost=1.0, slice_id="001-01", time="2026-03-01T22:00:00+00:00", job="worker"):
+    key = {"run": f"{slice_id}-{job}-{time}", "job": job, "cap": 1.5, "try": 1}
+    return [line("start", slice_id, time, **key), line("end", slice_id, time, cost=cost, **key)]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """A registered project, an empty cost.py, and a stand-in for `gh`."""
+
+    class Shop:
+        path = tmp_path / "shop"
+        calls = tmp_path / "gh-calls"
+
+        def log(self, *lines):
+            log = self.path / ".git" / "hopper" / "log.jsonl"
+            log.parent.mkdir(exist_ok=True)
+            log.write_text("".join(
+                (x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+
+        def gh(self, *pulls, unseen=False):
+            (tmp_path / "gh-out").write_text(json.dumps(pulls))
+            fail = ("case \"$*\" in *--search*) echo '[]'; exit 0;; esac\n"
+                    "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1\n")
+            stub = tmp_path / "bin" / "gh"
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\n"
+                            + (fail if unseen else f"cat '{tmp_path}/gh-out'\n"))
+            stub.chmod(0o755)
+
+        def run(self, *args, stdin=""):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "gauge"), *args],
+                                  cwd=self.path, input=stdin, capture_output=True, text=True)
+
+        def out(self, *args, **more):
+            done = self.run(*args, **more)
+            assert done.returncode == 0, done.stderr
+            return done.stdout
+
+    it = Shop()
+    it.path.mkdir()
+    git(it.path, "init", "-q")
+    git(it.path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+    (tmp_path / "cost.py").write_text("")
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(it.path)}]}))
+    for var in ("HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "CODEX_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / var.lower()))
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "cost.py"))
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("GAUGE_JIG", "/nonexistent/jig")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    it.gh()
+    return it
+
+
+def check(name, conclusion="SUCCESS", status="COMPLETED", workflow="ci", at="22:20"):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": status,
+            "conclusion": conclusion, "startedAt": f"2026-03-01T{at}:00Z"}
+
+
+def commit_status(name, state="SUCCESS"):
+    return {"__typename": "StatusContext", "context": name, "state": state,
+            "startedAt": "2026-03-01T22:21:00Z"}
+
+
+def pr(*more, number=7, slice_id="001-01", state="OPEN", draft=False, labels=(), servo=True):
+    end = "2026-03-02T06:00:00Z"
+    checks = [check("servo")] * servo + [commit_status("servo-review"), *more]
+    return {"number": number, "url": f"{URL}{number}", "title": "A thing", "state": state,
+            "isDraft": draft, "isCrossRepository": False, "headRefName": f"hopper/{slice_id}",
+            "labels": [{"name": x} for x in labels], "createdAt": "2026-03-01T22:12:00Z",
+            "closedAt": None if state == "OPEN" else end,
+            "mergedAt": end if state == "MERGED" else None, "mergedBy": None,
+            "statusCheckRollup": checks}
+
+
+NONE = "there is no log of hopper in this clone"
+
+
+def test_1_without_a_log(shop, tmp_path):
+    stub = tmp_path / "bin" / "gh"
+    stub.write_text("#!/bin/sh\necho 'no login' >&2\nexit 4\n")
+    done = shop.run("report")
+    assert done.returncode == 2
+    shop.gh(pr())
+    for text in (done.stderr, shop.out("report")):
+        assert NONE in text and "another clone" in text and "on this computer" not in text
+
+
+def test_2_a_pull_request_the_log_doesnt_have(shop):
+    shop.log(*ran())
+    shop.gh(pr(), pr(number=8, slice_id="002-01"))
+    assert "002-01: not in this clone's log" in shop.out("report")
+
+
+def test_3_a_lost_slice(shop):
+    shop.log(line("claim"), line("lost"))
+    text = shop.out("report")
+    assert "001-01: another clone or computer has it" in text
+    assert "claimed by another clone or computer" in text
+
+
+def test_4_what_stays(shop, tmp_path):
+    shop.log(line("claim"), line("waits", reason="claimed by another computer"))
+    git(shop.path, "commit", "-q", "--allow-empty", "-m", "x")
+    git(shop.path, "worktree", "add", "-q", str(tmp_path / "linked"))
+    shop.path = tmp_path / "linked"
+    assert "why: claimed by another computer" in shop.out("report")
+
+=== docs/specs/026-honest-reports/slice-01-unseen-repository.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: Fix "Nothing from hopper" for a repository that gh can't see
+
+## Acceptance Criteria
+
+1. With a log, and a `gh` that can't see the repository (it answers a search with `[]` and exit 0, and fails otherwise): `report` shows the log's
+   slices "by the log alone", names the first line of `gh`'s error under "Not known", and `--json` has `"github": false`.
+2. Without a log, and such a `gh`: exit 2, nothing on stdout, and stderr names the missing log and `gh`'s error.
+3. When GitHub doesn't answer and there is no slice to show, the text has "Nothing from hopper in the log, and GitHub didn't answer." and not "Nothing from hopper.".
+4. When `gh` gave as many pull requests as were asked for (200) and none is hopper's, the text has "Nothing from hopper among the latest 200 pull requests.".
+5. Unchanged: `gh` sees the repository and there is nothing: "Nothing from hopper.", `"github": true`. `gh` is called once per report, with `pr list`.
+6. When the log has a slice ready for review and its pull request isn't in what `gh` gave (no answer, or not shown), the next step is
+   "look at its checks on GitHub first, then merge it or close it".
+
+=== docs/specs/026-honest-reports/slice-02-other-checks.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+---
+
+# 026-02: Fix the advice to merge while another check hasn't passed
+
+## Acceptance Criteria
+
+1. A ready pull request with `servo` and `servo-review` passed and another check (a check run or a commit status) not passed: the next step is
+   "look at it first: not every check has passed", never "merge it". Examples: `FAILURE`, `CANCELLED`, `TIMED_OUT`, `ACTION_REQUIRED`, still
+   `IN_PROGRESS` or `QUEUED`; a status `ERROR` or `PENDING`.
+   A pull request at a decision keeps its own next step, about the decision.
+2. The `checks:` line and `checks` in `--json` name each such check with its word, after the two of servo: `lint failed`, `build pending`.
+3. `SUCCESS`, `NEUTRAL` and `SKIPPED` count as passed: the advice stays "merge it or close it", and the check isn't listed.
+4. Of several runs of one check, the latest counts, as for `servo`. Checks of the same name in two workflows are two checks; they are listed once by name, with the word
+   of one that hasn't passed. Another check named `servo` or `servo-review`, of the other kind, doesn't change servo's word, but its failure
+   still stops "merge it".
+5. A pull request labelled `stuck` with both of servo's passed and another not: a draft stays `stuck`, a ready one `waiting`; the next step has
+   "look at it first", and neither "merge it" nor "delete the branch".
+6. Unchanged: merged and closed pull requests show no `checks:` line, and a missing `servo` check is "not run".
+
+=== docs/specs/026-honest-reports/slice-03-hopper-not-counted.md
+---
+status: ready
+tests: acceptance/test_026_03.py
+---
+
+# 026-03: Spend that leaves out hopper's workers says so
+
+A project is one in gauge's registry. hopper has run in it when `hopper/log.jsonl` in its shared `.git` folder has a `start` line.
+
+## Acceptance Criteria
+
+1. `spend` adds a section `## Not counted: hopper's workers`, with a line per such project: `- acme/shop: $1.25`. The sum is of all runs (tries and reviews).
+2. A sum that isn't complete is worded as in `report`: a run without a cost gives `at least $1.00 (1 without a known cost, …)`; a torn line gives `at least`.
+   A log that can't be opened, or has torn lines and no `start` line, gives `not known`.
+   A line of a kind that gauge doesn't know counts like a torn one if it has a `cost`, `run` or `cap`, or if there is no `start` line.
+3. `--since YYYY-MM-DD` counts the runs that started on that local day or later; none gives `$0.00`. A value that isn't a date gives `not known`, and no
+   traceback.
+4. `--project` limits the lines to that project. `--by` and `--host` don't change them, and no host's total includes them.
+5. `spend --json` has `"hopper": {"acme/shop": {"usd": 1.25, "complete": true}}` for the same projects; `usd` is null if nothing is known.
+6. `status` ends that project's "Project spend:" line with `; hopper's workers are not counted.`, and each spend cell of its release table ends
+   with ` without hopper`; in `--json` the project has `"hopper_not_counted": true`.
+7. The statusline, for a release or a project, has `without hopper` right after the spend: `no spend without hopper`.
+8. Unchanged where hopper hasn't run (no log, or only claims): no section, no `hopper` or `hopper_not_counted` key, no words in `status` or the statusline.
+9. A registered path that is a linked worktree finds the same log. gauge writes nothing into the project.
+
+=== docs/specs/026-honest-reports/slice-04-since-message.md
+---
+status: ready
+tests: acceptance/test_026_04.py
+---
+
+# 026-04: Fix the message for a mistyped `report --since`
+
+## Acceptance Criteria
+
+1. A value that isn't a time exits 2 with nothing on stdout, and stderr has `--since` and `takes YYYY-MM-DD or YYYY-MM-DDTHH:MM, not '<value>'`,
+   without `_since` or a traceback. Examples: `yesterday`, `2026-13-01`, `2026-02-30`, the empty string, `0001-01-01`.
+2. Unchanged: `2026-03-01`, `2026-03-01T22:00`, `2026-03-01 22:00` and `2026-03-01T22:00+00:00` are accepted.
+
+=== docs/specs/026-honest-reports/slice-05-no-log-in-this-clone.md
+---
+status: ready
+tests: acceptance/test_026_05.py
+---
+
+# 026-05: Fix "no log on this computer"
+
+## Acceptance Criteria
+
+1. Without a log, the message (exit 2, or under "Not known") has "there is no log of hopper in this clone" and "another clone", not "on this computer".
+2. A pull request that the log doesn't have is "not in this clone's log".
+3. A slice that the log has as lost is, in the line under "Not known", one that "another clone or computer has"; with no pull request its detail is
+   "claimed by another clone or computer".
+4. Unchanged: a linked worktree reads the clone's log. A reason that hopper wrote into the log is shown as it is.
+
+The tests in `test/test_report.py` that expect the old words are updated with the change.
+
+=== docs/specs/026-honest-reports/spec.md
+---
+status: ready
+---
+
+# 026: gauge says what it doesn't know
+
+## Why
+
+Before gauge goes to others, it must not sound sure of what it can't know: an empty report for a repository that `gh` can't see,
+"merge it" while a check has failed, spend without hopper's workers, and messages that are wrong or show the program's inside.
+
+## Slices, in order
+
+None needs another.
+
+1. [026-01](slice-01-unseen-repository.md): Fix "Nothing from hopper" when `gh` can't see the repository.
+2. [026-02](slice-02-other-checks.md): Fix the advice to merge while another check hasn't passed.
+3. [026-03](slice-03-hopper-not-counted.md): `spend`, `status` and the statusline say that hopper's workers aren't counted.
+4. [026-04](slice-04-since-message.md): Fix the message for a mistyped `report --since`.
+5. [026-05](slice-05-no-log-in-this-clone.md): Fix "no log on this computer".
+
+## Choices made, for the owner to change
+
+- **`gh` is still asked once** (ADR-0025, point 2). `gh pr list --search` can give an empty list, without an error, for a repository that it can't see;
+  asked without a search, it fails. The cost: the limit of 200 then counts every pull request, not only hopper's, so in a busy repository older ones of hopper
+  drop out. gauge already says when it reached the limit. The other way, a second call that checks the repository, needs ADR-0025 replaced.
+- "hopper has run" means that the log in the clone's shared `.git` has a run (a `start` line). Only projects in gauge's registry are looked at.
+- hopper's amount stands apart, in USD. It is never added to a host's total (ADR-0022).
+- For another clone, gauge only says that it may have a log. It doesn't search for clones.
+
+## Assumption, not checked (no network or login while planning)
+
+- `gh pr list` without `--search` exits with an error ("Could not resolve to a Repository") for a repository that the login can't see. Try it once on such a
+  repository after building 026-01.
+
+## Not in
+
+- What hopper spent in another clone or on another computer: not looked for, not said by `spend`, `status` or the statusline.
+- Sessions that the old pass record `.hopper/passes.jsonl` launched: they are in the hosts' logs and are counted as before.
+- Merge conflicts, missing approvals and branch rules: `report` looks at checks only.
+- A required check that never reported, other than `servo` and `servo-review`: it isn't in what `gh` gives, so gauge can't see it.
+- A mistyped `spend --since`: unchanged.
+
+## For whoever builds
+
+- `pyproject.toml` has `testpaths = ["test"]`. Each slice adds its own acceptance file to it when built, so that a plain `pytest` runs it without the unbuilt ones.
+- Each slice updates `README.md` and `skills/gauge/SKILL.md` where they describe what it changes.
+

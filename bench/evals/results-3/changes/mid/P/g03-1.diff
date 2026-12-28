@@ -1,0 +1,671 @@
+=== acceptance/test_001_01.py
+"""001-01: `gauge report` doesn't say "Nothing from hopper" when it can't know that."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+BLIND = """case "$*" in *--search*) echo '[]';;
+*) echo "GraphQL: Could not resolve to a Repository with the name 'acme/shop'." >&2; exit 1;; esac"""
+SEES = "echo '[]'"
+NO_LOGIN = "echo 'To get started, please run: gh auth login' >&2; exit 4"
+FULL = "cat \"$(dirname \"$0\")/full.json\""
+
+
+@pytest.fixture
+def shop(tmp_path):
+    repo, tools = tmp_path / "shop", tmp_path / "bin"
+    tools.mkdir()
+    env = dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, PYTHONPATH=str(ROOT),
+               PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "git@github.com:acme/shop.git"], check=True, env=env)
+
+    def run(gh, log=None, *args):
+        stub = tools / "gh"
+        stub.write_text(f"#!/bin/sh\necho called >> '{tmp_path}/calls'\n{gh}\n")
+        stub.chmod(0o755)
+        if log is not None:
+            (repo / ".git" / "hopper").mkdir(exist_ok=True)
+            (repo / ".git" / "hopper" / "log.jsonl").write_text(log)
+        return subprocess.run([sys.executable, "-m", "gauge", "report", *args], cwd=repo,
+                              env=env, capture_output=True, text=True)
+
+    run.tools, run.calls = tools, tmp_path / "calls"
+    return run
+
+
+def lines(out):
+    return [x.strip() for x in out.stdout.splitlines()]
+
+
+def test_blind_and_no_log(shop):
+    out = shop(BLIND)
+    assert (out.returncode, out.stdout) == (2, "") and "Could not resolve" in out.stderr
+
+
+def test_blind_and_an_empty_log(shop):
+    out = shop(BLIND, "")
+    assert out.returncode == 0 and "Could not resolve" in out.stdout
+    assert "Nothing from hopper." not in lines(out)
+    assert json.loads(shop(BLIND, "", "--json").stdout)["github"] is False
+
+
+def test_blind_with_a_slice_in_the_log(shop):
+    claim = json.dumps({"time": "2026-03-01T22:00:00+00:00", "slice": "001-01", "what": "claim"})
+    out = shop(BLIND, claim + "\n")
+    assert "001-01" in out.stdout and "(by the log alone)" in out.stdout
+
+
+def test_no_answer_and_nothing_to_show(shop):
+    out = shop(NO_LOGIN, "")
+    assert out.returncode == 0 and "Nothing from hopper." not in lines(out)
+    assert any("Nothing" in x and "GitHub" in x for x in lines(out)), out.stdout
+
+
+def test_a_full_answer_without_hoppers(shop):
+    one = {"number": 1, "url": "u", "title": "t", "state": "OPEN", "isDraft": False,
+           "isCrossRepository": False, "headRefName": "other", "labels": [],
+           "createdAt": "2026-03-01T22:00:00Z", "closedAt": None, "mergedAt": None,
+           "mergedBy": None, "statusCheckRollup": []}
+    (shop.tools / "full.json").write_text(json.dumps([one] * 1000))
+    out = shop(FULL, "")
+    assert out.returncode == 0 and "Nothing from hopper." not in lines(out)
+    assert any("Nothing" in x and "GitHub" in x for x in lines(out)), out.stdout
+
+
+def test_seen_and_really_nothing(shop):
+    assert "Nothing from hopper." in lines(shop(SEES, ""))
+    assert json.loads(shop(SEES, "", "--json").stdout)["github"] is True
+
+
+@pytest.mark.parametrize("gh", [SEES, BLIND, NO_LOGIN])
+def test_one_call(shop, gh):
+    shop(gh, "")
+    assert shop.calls.read_text().count("called") == 1
+
+=== acceptance/test_001_02.py
+"""001-02: no advice to merge while any check has failed or is running."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+LOOK = "look at it first: not every check has passed"
+
+
+def check(name, conclusion, status="COMPLETED", workflow="ci", at="2026-03-01T22:00:00Z"):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "status": status,
+            "conclusion": conclusion, "startedAt": at}
+
+
+def status(name, state):
+    return {"__typename": "StatusContext", "context": name, "state": state,
+            "startedAt": "2026-03-01T22:00:00Z"}
+
+
+OWN = [check("servo", "SUCCESS", workflow="servo"), status("servo-review", "SUCCESS")]
+
+
+@pytest.fixture
+def report(tmp_path):
+    repo, tools = tmp_path / "shop", tmp_path / "bin"
+    tools.mkdir()
+    env = dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, PYTHONPATH=str(ROOT),
+               PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+    (tools / "gh").write_text(f"#!/bin/sh\ncat '{tmp_path}/out'\n")
+    (tools / "gh").chmod(0o755)
+
+    def run(*others, draft=False, labels=(), state="OPEN", text=False):
+        ended = "2026-03-01T23:00:00Z" if state != "OPEN" else None
+        (tmp_path / "out").write_text(json.dumps([{
+            "number": 7, "url": "https://github.com/acme/shop/pull/7", "title": "t",
+            "state": state, "isDraft": draft, "isCrossRepository": False,
+            "headRefName": "hopper/001-01", "labels": [{"name": x} for x in labels],
+            "createdAt": "2026-03-01T22:00:00Z", "closedAt": ended,
+            "mergedAt": ended if state == "MERGED" else None, "mergedBy": None,
+            "statusCheckRollup": OWN + list(others)}]))
+        out = subprocess.run([sys.executable, "-m", "gauge", "report",
+                              *([] if text else ["--json"])], cwd=repo, env=env,
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        return out.stdout if text else json.loads(out.stdout)["slices"][0]
+
+    return run
+
+
+@pytest.mark.parametrize("other", [
+    check("lint", x) for x in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
+                               "STARTUP_FAILURE", "STALE")
+] + [status("lint", "FAILURE"), status("lint", "ERROR")])
+def test_failed(report, other):
+    assert report(other)["next"] == LOOK
+
+
+@pytest.mark.parametrize("other", [
+    *(check("lint", "", x) for x in
+      ("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED")),
+    status("lint", "PENDING"), status("lint", "EXPECTED")])
+def test_running(report, other):
+    assert report(other)["next"] == LOOK
+
+
+def test_passed_neutral_and_skipped(report):
+    row = report(*(check(x, x) for x in ("SUCCESS", "NEUTRAL", "SKIPPED")))
+    assert row["next"] == "merge it or close it"
+
+
+def test_the_check_is_named(report):
+    assert "lint failed" in report(check("lint", "FAILURE"), text=True)
+    assert report(check("lint", "FAILURE"))["checks"]["lint"] == "failed"
+
+
+def test_latest_run_and_two_workflows(report):
+    old = check("lint", "FAILURE")
+    new = check("lint", "SUCCESS", at="2026-03-01T22:30:00Z")
+    assert report(old, new)["next"] == "merge it or close it"
+    other = check("lint", "SUCCESS", workflow="nightly", at="2026-03-01T22:30:00Z")
+    assert report(old, other)["next"] == LOOK
+    apps = [check("lint", "FAILURE", workflow=""),
+            check("lint", "SUCCESS", workflow="", at="2026-03-01T22:30:00Z")]
+    assert report(*apps)["next"] == LOOK
+
+
+def test_stuck_draft(report):
+    row = report(check("lint", "FAILURE"), draft=True, labels=["stuck"])
+    assert row["state"] == "stuck" and "merge" not in row["next"]
+    assert "not every check has passed" in row["next"]
+
+
+def test_a_hundred_checks(report):
+    row = report(*(check(f"c{n}", "SUCCESS") for n in range(98)))
+    assert "merge it" not in row["next"]
+    row = report(*(check(f"c{n}", "SUCCESS") for n in range(97)))
+    assert row["next"] == "merge it or close it"
+
+
+def test_state_and_ended_ones_unchanged(report):
+    assert report(check("lint", "FAILURE"))["state"] == "waiting"
+    for state in ("MERGED", "CLOSED"):
+        row = report(check("lint", "FAILURE"), state=state)
+        assert row["state"] == state.lower() and "not every check" not in str(row["next"])
+
+=== acceptance/test_001_03.py
+"""001-03: spend, status and statusline say what they leave out of hopper."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+WORDS = "hopper's workers and reviews"
+
+
+def runs(*costs):
+    """Log lines: one ended run for each cost, on 2026-03-01 at 12:00 UTC."""
+    out = []
+    for n, cost in enumerate(costs):
+        base = {"time": "2026-03-01T12:00:00+00:00", "slice": "001-01", "run": str(n),
+                "job": "worker", "try": 1, "cap": 1.5}
+        out += [dict(base, what="start"), dict(base, what="end", cost=cost)]
+    return "".join(json.dumps(x) + "\n" for x in out)
+
+
+class World:
+    def __init__(self, tmp):
+        self.tmp = tmp
+        self.env = dict(os.environ, HOME=str(tmp), XDG_CACHE_HOME=str(tmp / "cache"),
+                        CLAUDE_CONFIG_DIR=str(tmp / "claude"), CODEX_HOME=str(tmp / "codex"),
+                        COPILOT_HOME=str(tmp / "copilot"), PYTHONPATH=str(ROOT), TZ="UTC",
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+                        GAUGE_JIG="/nonexistent/jig",
+                        GAUGE_CONFIG=str(tmp / "config.json"),
+                        GAUGE_COST_PY=str(tmp / "cost.py"),
+                        SERVO_LEDGER=str(tmp / "no-ledger"))
+        (tmp / "cost.py").write_text("")
+        self.shop, self.other = self.repo("shop"), self.repo("other")
+        (tmp / "config.json").write_text(json.dumps({"version": 1, "projects": [
+            {"id": f"acme/{x.name}", "path": str(x)} for x in (self.shop, self.other)]}))
+
+    def git(self, repo, *args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, env=self.env,
+                       capture_output=True)
+
+    def repo(self, name):
+        path = self.tmp / name
+        path.mkdir()
+        self.git(path, "init", "-q")
+        self.git(path, "commit", "-q", "--allow-empty", "-m", "x")
+        return path
+
+    def log(self, text):
+        (self.shop / ".git" / "hopper").mkdir(exist_ok=True)
+        (self.shop / ".git" / "hopper" / "log.jsonl").write_text(text)
+
+    def gauge(self, *args, stdin=""):
+        out = subprocess.run([sys.executable, "-m", "gauge", *args], cwd=ROOT, env=self.env,
+                             input=stdin, capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        return out.stdout
+
+    def hopper(self, *args):
+        return json.loads(self.gauge("spend", "--json", *args))["hopper"]
+
+
+@pytest.fixture
+def w(tmp_path):
+    return World(tmp_path)
+
+
+def shop(usd, complete=True, cap=None):
+    return [{"project": "acme/shop", "usd": usd, "complete": complete, "cap_usd": cap}]
+
+
+def test_the_sum_beside_unchanged_tables(w):
+    record = {"v": 1, "kind": "spend", "host": "claude", "unit": "usd", "amount": 0.4,
+              "at": "2026-03-01T10:00:00.000Z", "session": "s", "cwd": str(w.shop)}
+    record.update(dict.fromkeys(
+        ("activity", "activity_source", "agent", "branch", "item_source", "model", "priced",
+         "project", "release", "run_id", "skill", "slice", "spec", "tags", "task", "ticket",
+         "ticket_source")))
+    record.update(activity_source="none", item_source="none", priced="call", tags={})
+    (w.tmp / "cost.py").write_text(f"print({json.dumps(record)!r})\n")
+    before = json.loads(w.gauge("spend", "--json"))
+    assert before["hosts"]["claude"]["total"] == 0.4
+    w.log(runs(1.0, 0.25))
+    after = json.loads(w.gauge("spend", "--json"))
+    assert after["hosts"] == before["hosts"] and after["hopper"] == shop(1.25)
+    text = w.gauge("spend")
+    assert WORDS in text and "acme/shop" in text and "$1.25" in text
+
+
+def test_unknown_costs(w):
+    w.log(runs(1.0, None))
+    text = w.gauge("spend")
+    assert "at least $1.00" in text and "cap of $1.50" in text
+    assert w.hopper() == shop(1.0, False, 1.5)
+    w.log(runs(None))
+    text = w.gauge("spend")
+    assert "not known" in text and "$0.00" not in text
+    assert w.hopper() == shop(None, False, 1.5)
+    w.log(runs(1.0) + "torn{\n")
+    assert "at least $1.00" in w.gauge("spend")
+
+
+def test_since_project_and_host(w):
+    w.log(runs(1.0))
+    assert w.hopper("--since", "2026-03-01") == shop(1.0)
+    assert w.hopper("--since", "2026-03-02") == shop(0.0)
+    assert w.hopper("--project", "acme/other") == []
+    assert w.hopper("--host", "codex") == shop(1.0)
+    w.env["TZ"] = "Etc/GMT-14"  # there, the run is on 2026-03-02
+    assert w.hopper("--since", "2026-03-02") == shop(1.0)
+
+
+@pytest.mark.parametrize("sign", ["local", "remote", "config", "unopenable"])
+def test_ran_without_a_readable_log(w, sign):
+    if sign == "local":
+        w.git(w.shop, "branch", "hopper/001-01")
+    elif sign == "remote":
+        w.git(w.shop, "update-ref", "refs/remotes/origin/hopper/001-01", "HEAD")
+    elif sign == "config":
+        (w.shop / "hopper.json").write_text("{}")
+    else:
+        (w.shop / ".git" / "hopper" / "log.jsonl").mkdir(parents=True)
+    text = w.gauge("spend")
+    assert WORDS in text and "not known" in text and "may not be" in text
+    assert w.hopper() == shop(None, False)
+
+
+def test_never_ran(w):
+    assert w.hopper() == []
+    for args in (("spend",), ("status",), ("statusline", "--live")):
+        stdin = json.dumps({"cwd": str(w.shop)})
+        assert "hopper" not in w.gauge(*args, stdin=stdin)
+
+
+def test_the_older_hopper(w):
+    w.git(w.shop, "branch", "hopper/001-01")
+    (w.shop / ".hopper").mkdir()
+    (w.shop / ".hopper" / "passes.jsonl").write_text("")
+    assert w.hopper() == []
+
+
+def test_status(w):
+    w.log(runs(1.0))
+    by_id = {p["id"]: p for p in json.loads(w.gauge("status", "--json"))["projects"]}
+    assert by_id["acme/shop"]["without_hopper"] is True
+    assert by_id["acme/other"]["without_hopper"] is False
+    said = [x for x in w.gauge("status").splitlines() if x.startswith("Project spend:")]
+    assert [f"without {WORDS}" in x for x in said] == [True, False]
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_statusline(w, release):
+    w.log(runs(1.0))
+    if release:
+        spec = w.shop / "docs" / "specs" / "001-a"
+        spec.mkdir(parents=True)
+        (spec / "spec.md").write_text("---\nstatus: ready\nrelease: v1\n---\n# 001: A\n")
+        (spec / "slice-01-a.md").write_text("---\nstatus: ready\n---\n# 001-01: A\n")
+        plan = w.shop / "docs" / "releases"
+        plan.mkdir()
+        (plan / "v1.md").write_text("---\nstatus: committed\n---\n# V1\n")
+        w.git(w.shop, "add", "-A")
+        w.git(w.shop, "commit", "-qm", "plan")
+    text = w.gauge("statusline", "--live", stdin=json.dumps({"cwd": str(w.shop)}))
+    assert "without hopper" in text
+    assert ("v1" in text) is release
+
+=== acceptance/test_001_04.py
+"""001-04: a mistyped `gauge report --since` says what to type."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def gauge(tmp_path, value):
+    env = dict(os.environ, HOME=str(tmp_path), PYTHONPATH=str(ROOT), TZ="Etc/GMT-2",
+               GIT_CEILING_DIRECTORIES=str(tmp_path.parent))
+    return subprocess.run([sys.executable, "-m", "gauge", "report", "--since", value],
+                          cwd=tmp_path, env={**env, "PYTHONPATH": str(ROOT)},
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "2026-02-30", "", "0001-01-01",
+                                   "9999-12-31T23:59"])
+def test_a_mistake(tmp_path, value):
+    # run where the package is found, outside any repository
+    out = gauge(tmp_path, value)
+    assert (out.returncode, out.stdout) == (2, "")
+    assert value in out.stderr
+    assert "YYYY-MM-DD" in out.stderr and "YYYY-MM-DDTHH:MM" in out.stderr
+    assert "_since" not in out.stderr and "Traceback" not in out.stderr
+
+
+@pytest.mark.parametrize("value", ["2026-03-01", "2026-03-01T18:30"])
+def test_the_two_forms(tmp_path, value):
+    # accepted: it gets as far as looking for the repository
+    assert "git repository" in gauge(tmp_path, value).stderr
+
+=== acceptance/test_001_05.py
+"""001-05: a missing log is said of this clone, not of this computer."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+PR = {"number": 7, "url": "u", "title": "t", "state": "OPEN", "isDraft": True,
+      "isCrossRepository": False, "headRefName": "hopper/001-01", "labels": [],
+      "createdAt": "2026-03-01T22:00:00Z", "closedAt": None, "mergedAt": None,
+      "mergedBy": None, "statusCheckRollup": []}
+
+
+@pytest.fixture
+def shop(tmp_path):
+    repo, tools = tmp_path / "shop", tmp_path / "bin"
+    tools.mkdir()
+    env = dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, PYTHONPATH=str(ROOT),
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+               PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, env=env, capture_output=True)
+
+    git("init", "-q", str(repo))
+
+    def run(pulls=None, log=None, folder=repo):
+        stub = tools / "gh"
+        stub.write_text("#!/bin/sh\necho 'no login' >&2; exit 4\n" if pulls is None
+                        else f"#!/bin/sh\necho '{json.dumps(pulls)}'\n")
+        stub.chmod(0o755)
+        if log is not None:
+            (repo / ".git" / "hopper").mkdir(exist_ok=True)
+            (repo / ".git" / "hopper" / "log.jsonl").write_text(
+                "".join(json.dumps(x) + "\n" for x in log))
+        return subprocess.run([sys.executable, "-m", "gauge", "report"], cwd=folder, env=env,
+                              capture_output=True, text=True)
+
+    run.repo, run.git, run.tmp = repo, git, tmp_path
+    return run
+
+
+def says_where(shop, text):
+    path = str((shop.repo / ".git" / "hopper" / "log.jsonl").resolve())
+    assert "this clone" in text and path in text and "on this computer" not in text
+
+
+def test_no_log_and_no_answer(shop):
+    out = shop()
+    assert out.returncode == 2
+    says_where(shop, out.stderr)
+
+
+def test_no_log(shop):
+    out = shop([])
+    assert out.returncode == 0
+    says_where(shop, out.stdout.split("Not known")[1])
+
+
+def line(slice_id, what):
+    return {"time": "2026-03-01T22:00:00+00:00", "slice": slice_id, "what": what}
+
+
+def test_elsewhere(shop):
+    out = shop([PR], [line("002-01", "claim"), line("002-01", "lost")])
+    notes = out.stdout.split("Not known")[1].splitlines()
+    for slice_id in ("001-01", "002-01"):
+        assert any(slice_id in x and "another clone or computer" in x for x in notes), notes
+
+
+def test_a_linked_worktree(shop):
+    shop.git("-C", str(shop.repo), "commit", "-q", "--allow-empty", "-m", "x")
+    shop.git("-C", str(shop.repo), "worktree", "add", "-q", str(shop.tmp / "linked"))
+    out = shop([], [line("001-01", "claim")], folder=shop.tmp / "linked")
+    assert "001-01" in out.stdout and "no log" not in out.stdout
+
+=== docs/specs/001-say-what-isnt-known/slice-01-github-cannot-see.md
+---
+status: ready
+tests: acceptance/test_001_01.py
+---
+
+# 001-01: Fix: "Nothing from hopper" when GitHub can't see the repository
+
+"GitHub can't see" below: a search for pull requests gives an empty list, and anything else about the repository fails with
+`GraphQL: Could not resolve to a Repository`.
+
+## Acceptance Criteria
+
+1. GitHub can't see the repository and there is no log: `gauge report` exits 2, prints nothing on stdout, and gives GitHub's reason.
+2. GitHub can't see it and the log is empty: the report gives GitHub's reason, `--json` has `"github": false`, and no line reads `Nothing from hopper.`
+3. GitHub can't see it and the log has a slice: the slice is shown from the log, marked `(by the log alone)`.
+4. Whenever GitHub didn't answer (no login, say) and there is nothing to show, the line is not `Nothing from hopper.`; it names GitHub as what
+   wasn't heard from.
+5. The same when GitHub answered with as many pull requests as were asked for, none of them hopper's.
+6. GitHub sees the repository and has no pull request of hopper, and the log is empty: the line is `Nothing from hopper.`, and `"github": true`.
+7. `gh` is still called once, and only to read (ADR-0025).
+
+=== docs/specs/001-say-what-isnt-known/slice-02-other-checks.md
+---
+status: ready
+tests: acceptance/test_001_02.py
+---
+
+# 001-02: Fix: advice to merge while another check has failed or is running
+
+## Acceptance Criteria
+
+Each is about an open pull request on which `servo` and `servo-review` passed.
+
+1. Another check failed (`FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `STALE`; a status `FAILURE` or `ERROR`):
+   the next step is `look at it first: not every check has passed`.
+2. The same while another check run isn't completed (queued, running, waiting, pending, requested), or a status is `PENDING` or `EXPECTED`.
+3. Other checks that are `SUCCESS`, `NEUTRAL` or `SKIPPED` leave `merge it or close it`.
+4. A check that keeps the advice away is named with how it stands (`lint failed`) in the text, and is in `checks` of `--json`.
+5. Of the runs of one check in one workflow, the latest counts, and one that isn't completed is later than any completed one. Checks of one name in two
+   workflows are two checks. Runs without a workflow (other apps') all count. In `checks`, a name shows one that didn't pass, if there is one.
+6. A draft with the label `stuck` stays `stuck`, but doesn't say `mark it ready and merge it`: it says that not every check has passed.
+7. With 100 or more entries in the list of checks, which is as many as `gh` fetches, no merge is advised.
+8. The `state` of a slice is what it was before; a merged or closed one gets no new advice.
+
+=== docs/specs/001-say-what-isnt-known/slice-03-hopper-cost.md
+---
+status: ready
+tests: acceptance/test_001_03.py
+---
+
+# 001-03: spend, status and statusline say what they leave out of hopper
+
+"hopper has run" is as `spec.md` defines it.
+
+## Acceptance Criteria
+
+1. Where it has, `gauge spend` names the project, says that `hopper's workers and reviews` aren't in the tables, and gives their sum from the log:
+   runs of $1.00 and $0.25 give `$1.25`. Every host's table and total is as without the log.
+2. The sum reads as the `Cost:` line of `gauge report` does for the same log and `--since` (ADR-0025): a run without a reported cost gives
+   `at least $1.00 (1 without a known cost, for which hopper counts the cap of $1.50)`; torn lines, and unknown ones that may hold a cost, give
+   `at least`; if nothing is known it is `not known`, never `$0.00`. A log with a claim and no run gives `$0.00`.
+3. `--since 2026-03-01` counts the runs that started at or after that day's local midnight. A run of 2026-03-01 12:00 UTC counts, with `TZ=UTC`;
+   with `--since 2026-03-02` it doesn't, and the sum is `$0.00`.
+4. `--project` leaves out the other projects' hopper. `--host` doesn't remove the statement.
+5. `gauge spend --json` has `"hopper": [{"project": "acme/shop", "usd": 1.25, "complete": true, "cap_usd": null}]`, with `"usd": null` when not
+   known, `cap_usd` as in `gauge report --json`, and `[]` where hopper never ran.
+6. With no log that can be read, but a `hopper/*` branch (local or remote-tracking), a `hopper.json`, or a log that can't be opened: the statement
+   says they `may not be` in the tables, the sum is `not known`, and the command exits 0.
+   `status` and `statusline` then say `may be without`.
+7. Where hopper never ran, `spend`, `status` and `statusline` don't mention it. The same for a clone with `.hopper/passes.jsonl` and no log of the
+   lean hopper, even with `hopper/*` branches.
+8. `gauge status` says `without hopper's workers and reviews` in the project's `Project spend:` line, and `--json` has `"without_hopper": true`
+   on that project (`false` on others).
+9. `gauge statusline` says `without hopper`, both for a release and for a project without one.
+
+=== docs/specs/001-say-what-isnt-known/slice-04-since-message.md
+---
+status: ready
+tests: acceptance/test_001_04.py
+---
+
+# 001-04: Fix: a mistyped --since gets a message about the inside of the program
+
+## Acceptance Criteria
+
+1. `gauge report --since` with `yesterday`, `2026-13-01`, `2026-02-30`, an empty value, `0001-01-01` or `9999-12-31T23:59` exits 2, prints nothing
+   on stdout, and says on stderr what was typed (where not empty) and both forms: `YYYY-MM-DD` and `YYYY-MM-DDTHH:MM`.
+2. The message has no `_since` and no traceback.
+3. `2026-03-01` and `2026-03-01T18:30` work as before, and so does whatever else is accepted today.
+
+=== docs/specs/001-say-what-isnt-known/slice-05-this-clone.md
+---
+status: ready
+tests: acceptance/test_001_05.py
+---
+
+# 001-05: Fix: "no log on this computer" when the log is in another clone
+
+## Acceptance Criteria
+
+1. No log, and GitHub doesn't answer: the message says that there is no log of hopper in `this clone`, gives the path where gauge looked
+   (`.git/hopper/log.jsonl`, in full), and doesn't say `on this computer`.
+2. No log, and GitHub answers: the report says the same, under what isn't known.
+3. A pull request that the log doesn't have, and a slice that the log says is claimed elsewhere, are put down to `another clone or computer`.
+4. From a linked worktree of the clone that has the log, the log is found, as before.
+
+=== docs/specs/001-say-what-isnt-known/spec.md
+---
+status: ready
+---
+
+# 001: gauge says what it doesn't know
+
+## Why
+
+gauge is about to go to other people, and it sounds sure of things that it doesn't know.
+
+## What is in
+
+The slices, in any order. None needs another.
+
+1. `slice-01`: `gauge report` doesn't say "Nothing from hopper" when GitHub can't see the repository, or didn't say everything.
+2. `slice-02`: it doesn't advise a merge while any check has failed or is still running.
+3. `slice-03`: `gauge spend`, `status` and `statusline` say that hopper's workers and reviews aren't in their amounts; `spend` says how much they were.
+4. `slice-04`: a mistyped `gauge report --since` gets a message about what to type.
+5. `slice-05`: a missing log is said of this clone, not of this computer.
+
+## What is not in
+
+- Finding hopper's log in another clone. gauge says where it looked.
+- Adding hopper's amount to any host's table, total or share, or to a release.
+- `gauge spend --since` with a typing mistake. It goes to jig's `cost.py` as now.
+
+## Readings chosen, for the owner to check
+
+- **ADR-0022** takes spend from `cost.py` only, and ADR-0024 repeats it: "there's no second source". So hopper's amount stands beside the spend, as what the spend leaves out, taken from hopper's log as
+  `gauge report` does (ADR-0025). It is never a spend record. A lean hopper worker leaves no session log (README), so nothing is counted twice.
+  If showing it in `gauge spend` is already a second source of spend to you, ADR-0022 needs replacing before slice 03.
+- **ADR-0025** asks GitHub with one call that only reads. That stays.
+- **"hopper has run here"** means: its log is in this clone, or the clone has a `hopper/*` branch (local or remote-tracking), or `hopper.json` is in its
+  folder. Without the log the amount is "not known", and gauge says "may not be" in the
+  tables. Without the log, a clone with `.hopper/passes.jsonl` is one of the older hopper, whose sessions are in the tables: nothing is said.
+- A neutral or skipped check of somebody else counts as passed, as GitHub counts it. servo's own two must say "passed", as now.
+
+## Assumption, not checked
+
+`gh pr list --search` gives an empty list, and no error, for a repository that the login can't see, while `gh pr list` without `--search` fails. The
+planning session had no GitHub login to try it. The tests of slice 01 stand in for `gh pr list` in this way. Please try both once with a repository
+that doesn't exist: `gh pr list -R you/nothing --search head:hopper/ --json number`, and the same without `--search`.
+
+## Where it ends: what doesn't count
+
+| Case | What happens |
+|---|---|
+| A repository has more pull requests than gauge asks for (at most 1000) | older ones of hopper aren't seen; the report says how many were asked for |
+| A required check that has not reported at all, say a workflow that never started | gauge can't see it; the advice goes by the checks that GitHub lists |
+| Requested changes, conflicts, branch rules | the advice is about checks only |
+| hopper ran in another clone, and left no `hopper/*` branch or `hopper.json` in this one | `spend`, `status` and `statusline` don't mention it |
+| hopper's log is in another clone, and this one shows that hopper ran | "not known" |
+| hopper ran in a project that isn't in the list of projects | not mentioned by `spend`, `status`, `statusline` |
+| Two entries of the list share one clone | each says the same sum; the sums aren't added up |
+| One workflow run for both `push` and `pull_request` | GitHub lists two runs of one name; the latest counts |
+| GitHub takes over 60 s to list the pull requests | "`gh` gave no answer", as now |
+| The older hopper, used from another clone, so no `.hopper/passes.jsonl` here | "may not be" in the tables, "not known" |
+| Which host hopper's workers ran on | not split; shown also with `--host` |
+
+## Also to do when building
+
+Update the README (its "Honest limits") and `skills/gauge/SKILL.md` where they say otherwise. Some tests in `test/` expect "another computer" or
+"this computer's log"; slice 05 changes those words.
+

@@ -1,0 +1,1186 @@
+=== gauge/cli.py
+"""Command line entry point."""
+
+import argparse
+import json
+import sys
+from datetime import date, datetime
+
+from gauge import __version__, cost, registry, report, rollup, spend, status, statusline
+
+
+def _dims(text: str) -> list:
+    dims = [d.strip() for d in text.split(",") if d.strip()]
+    unknown = [d for d in dims if d not in rollup.DIMS]
+    if unknown or not dims:
+        raise ValueError(f"gauge spend: unknown dimension {', '.join(unknown) or text!r}; "
+                         f"use {', '.join(rollup.DIMS)}")
+    return list(dict.fromkeys(dims))  # a repeat adds nothing
+
+
+def run_spend(args) -> int:
+    try:
+        by = _dims(args.by)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    got = spend.collect(since=args.since, host=args.host)
+    records, unpriced, name = got["records"], got["unpriced"], args.project
+    if name:
+        projects = registry.load()
+        name = registry.canonical(projects, name)
+        if name in {p["id"] for p in projects}:
+            def wanted(other):
+                return other == name  # the join has spelled its records the same way
+        else:
+            got["warnings"].append(f"spend: project {name} is not in the registry")
+
+            def wanted(other):
+                return registry.same_id(other, name)
+
+        records = [r for r in records if wanted(r.get("project"))]
+        unpriced = [u for u in unpriced if wanted(u["project"])]
+    pending = spend.pending(unpriced)
+    shown = (args.host,) if args.host else rollup.HOSTS
+    try:
+        report = rollup.rollup(records, pending, by, got["warnings"], shown)
+    except rollup.MixedUnits as e:
+        print(e, file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=1, sort_keys=False))
+    else:
+        sys.stdout.write(rollup.markdown(report))
+    return 0
+
+
+def _since(text: str) -> datetime:
+    return datetime.fromisoformat(text).astimezone()
+
+
+def run_report(args) -> int:
+    try:
+        data = report.build(".", args.since)
+    except report.ReportError as e:
+        print(f"gauge: {e}", file=sys.stderr)
+        return 2
+    sys.stdout.write(json.dumps(data, indent=1) + "\n" if args.json else report.text(data))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="gauge", description="What your agents built, what it cost, and what is stuck.")
+    parser.add_argument("--version", action="version", version=f"gauge {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    p_report = commands.add_parser(
+        "report", help="what hopper built here, what waits for you, what is stuck, its cost")
+    p_report.add_argument("--since", type=_since, metavar="WHEN",
+                          help="YYYY-MM-DD or YYYY-MM-DDTHH:MM, in local time")
+    p_report.add_argument("--json", action="store_true", help="the same as data")
+    p_spend = commands.add_parser("spend",
+                                  help="spend by project, activity, release, spec and slice")
+    p_spend.add_argument("--by", default=",".join(rollup.DEFAULT_BY),
+                         help=f"comma list of: {', '.join(rollup.DIMS)} "
+                              f"(default: {','.join(rollup.DEFAULT_BY)})")
+    p_spend.add_argument("--since", metavar="YYYY-MM-DD")
+    p_spend.add_argument("--host", choices=rollup.HOSTS)
+    p_spend.add_argument("--project", metavar="OWNER/NAME")
+    fmt = p_spend.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="the JSON report (the contract)")
+    fmt.add_argument("--md", action="store_true", help="markdown tables (default)")
+    p_status = commands.add_parser("status",
+                                   help="release progress, forecast, RAG and attention")
+    p_status.add_argument("--project", metavar="OWNER/NAME")
+    p_status.add_argument("--history-days", type=int, default=120,
+                          help="how far back git history is read (default: 120)")
+    p_status.add_argument("--today", metavar="YYYY-MM-DD", type=date.fromisoformat,
+                          help=argparse.SUPPRESS)  # tests pin the day
+    sfmt = p_status.add_mutually_exclusive_group()
+    sfmt.add_argument("--json", action="store_true", help="the JSON report (the contract)")
+    sfmt.add_argument("--md", action="store_true", help="markdown (default)")
+    p_line = commands.add_parser(
+        "statusline", help="one line of release health for Claude Code's statusline")
+    p_line.add_argument("--today", metavar="YYYY-MM-DD", type=date.fromisoformat,
+                        help=argparse.SUPPRESS)  # tests pin the day
+    p_line.add_argument("--live", action="store_true",
+                        help="compute the line now, without the cache (slow)")
+    p_line.add_argument("--refresh", metavar="JSON", help=argparse.SUPPRESS)  # spec 024
+    args = parser.parse_args(argv)
+    if args.command == "report":
+        return run_report(args)
+    if args.command == "statusline":
+        if args.refresh is not None:
+            statusline.refresh(args.refresh, args.today)
+            return 0
+        text = (statusline.live if args.live else statusline.main)(sys.stdin, args.today)
+        try:
+            if text:
+                sys.stdout.write(text + "\n")
+                sys.stdout.flush()
+        except (BrokenPipeError, KeyboardInterrupt):  # Claude Code cancelled the run
+            pass
+        return 0
+    try:
+        if args.command == "spend":
+            return run_spend(args)
+        releases = status.build(args.project, args.history_days, args.today)
+    except (registry.RegistryError, cost.CostError) as e:
+        print(f"gauge: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(releases, indent=1))
+    else:
+        sys.stdout.write(status.markdown(releases))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+=== gauge/registry.py
+"""The project registry: which projects gauge reads, where they live, and their curated
+targets. It lives outside every source repo and gauge never writes it."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import date
+from pathlib import Path
+
+HOME_CONFIG = "~/.config/gauge/config.json"
+EXAMPLE = """{"version": 1, "projects": [
+  {"id": "owner/name", "path": "~/code/name", "deadline": "2027-01-31"}
+]}"""
+PROJECT_ID = re.compile(r"^[^/\s]+/[^/\s]+$")
+TARGETS = ("deadline", "appetiteWindow")
+
+
+class RegistryError(Exception):
+    """A registry gauge cannot use; the CLI prints it and exits 2."""
+
+
+def config_path() -> Path:
+    env = os.environ.get("GAUGE_CONFIG")
+    return Path(env).expanduser() if env else Path(HOME_CONFIG).expanduser()
+
+
+def _target(value, pid: str, key: str):
+    if value is None or value == "unknown":
+        return value
+    try:
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            date.fromisoformat(value)
+            return value
+    except ValueError:
+        pass
+    raise RegistryError(f"registry: project {pid}: {key} must be YYYY-MM-DD or 'unknown', "
+                        f"got {value!r}")
+
+
+def load() -> list:
+    """The registered projects, validated, with `~` expanded. Raises RegistryError."""
+    path = config_path()
+    if not path.is_file():
+        raise RegistryError(
+            f"registry: no project registry at {path}.\n"
+            f"gauge reads $GAUGE_CONFIG, else {HOME_CONFIG}. A minimal one:\n{EXAMPLE}")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise RegistryError(f"registry: cannot read {path}: {e}") from None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise RegistryError(f"registry: {path}: expected \"version\": 1")
+    entries = data.get("projects")
+    if not isinstance(entries, list):
+        raise RegistryError(f"registry: {path}: expected a \"projects\" list")
+    out, ids, paths = [], set(), set()
+    for n, e in enumerate(entries, 1):
+        if not isinstance(e, dict):
+            raise RegistryError(f"registry: project entry {n} is not an object")
+        pid = e.get("id")
+        if not isinstance(pid, str) or not PROJECT_ID.match(pid):
+            raise RegistryError(f"registry: project id {pid!r} is not owner/name")
+        raw = e.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            raise RegistryError(f"registry: project {pid}: missing path")
+        folder = os.path.normpath(os.path.expanduser(raw))
+        if not os.path.isabs(folder):
+            raise RegistryError(f"registry: project {pid}: path {raw!r} must be absolute "
+                                "or start with ~")
+        if pid in ids:
+            raise RegistryError(f"registry: duplicate project id {pid}")
+        if folder in paths:
+            raise RegistryError(f"registry: project {pid}: path {folder} is already registered")
+        ids.add(pid)
+        paths.add(folder)
+        out.append({"id": pid, "path": folder,
+                    **{k: _target(e.get(k), pid, k) for k in TARGETS}})
+    return out
+
+
+def same_id(a, b) -> bool:
+    """Whether two owner/name ids name one project: GitHub ignores their case."""
+    return isinstance(a, str) and isinstance(b, str) and a.casefold() == b.casefold()
+
+
+def canonical(projects: list, name: str) -> str:
+    """`name` spelled as the registry spells it; as it is if not registered."""
+    if any(p["id"] == name for p in projects):
+        return name
+    return next((p["id"] for p in projects if same_id(p["id"], name)), name)
+
+
+def project_for(projects: list, path):
+    """The project whose folder contains `path` (longest match), or None."""
+    if not path:
+        return None
+    target = os.path.normpath(os.path.expanduser(str(path)))
+    best = None
+    for p in projects:
+        root = p["path"]
+        if target == root or target.startswith(root.rstrip(os.sep) + os.sep):
+            if best is None or len(root) > len(best["path"]):
+                best = p
+    return best
+
+=== gauge/shaper.py
+"""shaper adapter: release plans in docs/releases/<slug>.md. Read-only.
+
+Only the title and the status are read as data. Appetite and the JIG handoff are kept as
+raw text for display; nothing is parsed out of them (ADR-0011, ADR-0018).
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+STATUSES = ("candidate", "committed", "shipping", "shipped", "dropped")
+SLUG = re.compile(r"[a-z0-9-]+")
+TITLE = re.compile(r"# Release Plan: *(.+?) *", re.IGNORECASE)
+BACKTICKED = re.compile(r"`([^`]*)`")
+
+
+def _sections(text: str) -> dict:
+    """`## Heading` -> its body, stripped."""
+    out, name, body = {}, None, []
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            if name is not None:
+                out[name] = "\n".join(body).strip()
+            name, body = line[3:].strip(), []
+        elif name is not None:
+            body.append(line)
+    if name is not None:
+        out[name] = "\n".join(body).strip()
+    return out
+
+
+def read(repo) -> dict:
+    """{"releases": [{slug, title, status, path, appetite, handoff}], "warnings": [...]}"""
+    repo = Path(repo)
+    folder = repo / "docs" / "releases"
+    releases, warnings = [], []
+    if not folder.is_dir():
+        return {"releases": releases, "warnings": warnings}
+    for f in sorted(folder.glob("*.md")):
+        if not SLUG.fullmatch(f.stem):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError as e:
+            warnings.append(f"shaper: {f.stem}: cannot read ({e})")
+            continue
+        first = text.split("\n", 1)[0]
+        m = TITLE.fullmatch(first)
+        sections = _sections(text)
+        status_text = sections.get("Status", "")
+        found = BACKTICKED.search(status_text)
+        status = found.group(1).strip().lower() if found else None
+        if status not in STATUSES:
+            warnings.append(f"shaper: {f.stem}: no shaper status under '## Status' "
+                            f"(got {status!r}); read as unknown")
+            status = "unknown"
+        releases.append({
+            "slug": f.stem,
+            "title": m.group(1) if m else None,
+            "status": status,
+            "path": f.relative_to(repo).as_posix(),
+            "appetite": sections.get("Appetite"),
+            "handoff": sections.get("JIG Handoff"),
+        })
+    return {"releases": releases, "warnings": warnings}
+
+
+def dangling(specs: list, releases: list) -> list:
+    """Warnings for specs whose `release:` names no plan file."""
+    known = {r["slug"] for r in releases}
+    out = []
+    for s in specs:
+        slug = s.get("release")
+        if slug and slug not in known:
+            num = str(s.get("id") or "")[:3]
+            out.append(f"spec {num}: release '{slug}' has no docs/releases/{slug}.md")
+    return out
+
+=== gauge/spend.py
+"""`gauge spend`: join host spend with jig, servo and hopper, then roll it up (spec 019).
+
+Join precedence for spec and slice (ADR-0022), strongest first:
+tag > run > branch > trailer > file > request > none. cost.py fills tag, trailer, file and
+request; gauge adds run (a servo run's session) and branch (a hopper claim branch).
+Release is set only from the spec's own `release:`.
+"""
+
+from __future__ import annotations
+
+import re
+
+from gauge import cost, hopper, jig, registry, servo
+
+ORDER = ("tag", "run", "branch", "trailer", "file", "request", "none")
+SLICE = re.compile(r"\d{3}-\d{2}")
+CLAIM = re.compile(r"hopper/(\d{3}-\d{2})")
+PROJECT = re.compile(r"[^/\s]+/[^/\s]+")
+
+
+def _weaker(source, than: str) -> bool:
+    rank = ORDER.index(source) if source in ORDER else len(ORDER)
+    return rank > ORDER.index(than)
+
+
+def _sources(projects: list, warnings: list):
+    """Per project: spec -> release; and across projects: session -> (run_id, slice,
+    launched by hopper)."""
+    releases, runs = {}, {}
+    for p in projects:
+        j = jig.read(p["path"])
+        releases[p["id"]] = {s["id"][:3]: s["release"] for s in j["specs"]
+                             if re.match(r"\d{3}-", str(s.get("id") or ""))}
+        sv = servo.read(p["path"])
+        hp = hopper.read(p["path"], remote=False)
+        # worded as `gauge status` words them, so that it lists each only once
+        warnings.extend(f"{p['id']}: {w}"
+                        for w in j["warnings"] + sv["warnings"] + hp["warnings"])
+        launched = hopper.launched(hp["passes"])
+        for rid, run in sv["runs"].items():
+            goal = run.get("goal")
+            target = goal if isinstance(goal, str) and SLICE.fullmatch(goal) \
+                else launched.get(rid)
+            target = target if isinstance(target, str) and SLICE.fullmatch(target) else None
+            for sid in run["session_ids"]:
+                runs[sid] = (rid, target, rid in launched)
+    return releases, runs
+
+
+def join(rec: dict, projects: list, releases: dict, runs: dict) -> dict:
+    r = dict(rec)
+    if not (isinstance(r.get("project"), str) and PROJECT.fullmatch(r["project"])):
+        found = registry.project_for(projects, r.get("cwd"))
+        r["project"] = found["id"] if found else None
+    else:
+        r["project"] = registry.canonical(projects, r["project"])
+    run = runs.get(r.get("session"))
+    claim = CLAIM.fullmatch(r.get("branch") or "")
+    if run:
+        r["run_id"] = run[0]
+        if run[1] and _weaker(r.get("item_source"), "run"):
+            r["slice"], r["item_source"] = run[1], "run"
+        if run[2] and r.get("activity_source") in ("guess", "none"):
+            r["activity"], r["activity_source"] = "implement", "run"
+    if not (run and run[1]) and claim and _weaker(r.get("item_source"), "branch"):
+        r["slice"], r["item_source"] = claim.group(1), "branch"
+    if r.get("slice"):
+        r["spec"] = r["slice"][:3]
+    r["release"] = releases.get(r["project"], {}).get(r.get("spec")) if r.get("spec") else None
+    return r
+
+
+def collect(since=None, host=None) -> dict:
+    """{"records", "not_yet_priced", "unpriced": [{host, session, project}], "warnings"}.
+    Raises RegistryError or CostError."""
+    projects = registry.load()
+    got = cost.run(since=since, host=host)
+    warnings = list(got["warnings"])
+    releases, runs = _sources(projects, warnings)
+    records = [join(r, projects, releases, runs) for r in got["records"]]
+    unpriced = []
+    for u in got.get("unpriced", []):
+        project = u.get("project")
+        if not (isinstance(project, str) and PROJECT.fullmatch(project)):
+            found = registry.project_for(projects, u.get("cwd"))
+            project = found["id"] if found else None
+        else:
+            project = registry.canonical(projects, project)
+        unpriced.append({"host": u.get("host"), "session": u.get("session"),
+                         "project": project})
+    return {"records": records, "not_yet_priced": got["not_yet_priced"],
+            "unpriced": unpriced, "warnings": warnings}
+
+
+def pending(unpriced: list, project=None) -> dict:
+    """host -> distinct sessions not yet priced, optionally for one project."""
+    out: dict = {}
+    for u in unpriced:
+        if project is None or u["project"] == project:
+            sessions = out.setdefault(u["host"], [])
+            if u["session"] not in sessions:
+                sessions.append(u["session"])
+    return out
+
+=== gauge/status.py
+"""`gauge status` (spec 020-04): per project, its releases with progress, forecast, RAG
+and spend; then the cross-project attention queue. Read-only."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from gauge import attention, cost, history, hopper, jig, registry, servo, shaper, spend
+from gauge.forecast import RAG, forecast, scope_change
+from gauge.rollup import HOSTS, amount
+
+OPEN = ("candidate", "committed", "shipping", "unknown")
+
+
+def _newest_reviews(trailers: dict) -> dict:
+    """slice -> verdict of the newest Jig-Review covering it ("pass" or "fail")."""
+    out = {}
+    for commit in trailers.values():  # newest first, as git log lists them
+        for review in commit["reviews"]:
+            for sid in review["covers"]:
+                out.setdefault(sid, "pass" if review["verdict"] == "pass" else "fail")
+    return out
+
+
+def _spend(warnings: list, since=None):
+    """(project -> release -> host -> {unit, amount}, project -> host -> {...},
+    unpriced lines) or Nones."""
+    try:
+        got = spend.collect(since=since)
+    except cost.CostError as e:
+        warnings.append(f"{e}; spend shown as unknown")
+        return None, None, None
+    warnings.extend(got["warnings"])
+    by_release = defaultdict(lambda: defaultdict(dict))
+    by_project = defaultdict(dict)
+    for r in got["records"]:
+        for bucket in (by_release[r["project"]].setdefault(r["release"], {}),
+                       by_project[r["project"]]):
+            cell = bucket.setdefault(r["host"], {"unit": r["unit"], "amount": 0.0})
+            cell["amount"] = round(cell["amount"] + r["amount"], 10)
+    return by_release, by_project, got["unpriced"]
+
+
+def build(project=None, history_days=120, today=None, since=None) -> dict:
+    """{"v": 1, "projects", "attention", "warnings"}. Raises RegistryError."""
+    projects = registry.load()
+    warnings: list = []
+    if project:
+        name = registry.canonical(projects, project)
+        projects = [p for p in projects if p["id"] == name]
+        if not projects:
+            warnings.append(f"status: project {project} is not in the registry")
+    today = today or datetime.now(timezone.utc).date()
+    spend_rel, spend_proj, unpriced = _spend(warnings, since) if projects else ({}, {}, [])
+    out, queue_in = [], []
+    for p in projects:
+        path = p["path"]
+        j, sh = jig.read(path), shaper.read(path)
+        hist = history.series(path, history_days,
+                              now=datetime(today.year, today.month, today.day, 23, 59, 59,
+                                           tzinfo=timezone.utc))
+        sv, hp = servo.read(path), hopper.read(path, remote=False)
+        reviews = _newest_reviews(jig.trailers(path))
+        # tie a run to its slice as the spend join does: its goal, else hopper's pass
+        launched = hopper.launched(hp["passes"])
+        runs = [dict(r, goal=r["goal"] if spend.SLICE.fullmatch(str(r.get("goal") or ""))
+                     else launched.get(r["run_id"], r.get("goal")))
+                for r in sv["runs"].values()]
+        dangling = shaper.dangling(j["specs"], sh["releases"])
+        warnings += [f"{p['id']}: {w}" for w in j["warnings"] + sh["warnings"]
+                     + hist["warnings"] + sv["warnings"] + hp["warnings"] + dangling]
+        plans = {r["slug"]: r for r in sh["releases"]}
+        linked = sorted({s["release"] for s in j["specs"] if s["release"]} - set(plans))
+        releases = []
+        for slug in sorted(plans) + linked:
+            plan = plans.get(slug)
+            status = plan["status"] if plan else "unknown"
+            slices = [s for s in j["slices"] if s["release"] == slug]
+            done = sum(1 for s in slices if s["status"] == "done")
+            series = hist["series"].get(slug, [])
+            fc = forecast(series, p["deadline"], p["appetiteWindow"], today, status=status)
+            rel = {"slug": slug, "title": plan["title"] if plan else None, "status": status,
+                   "plan": bool(plan),
+                   "progress": {"done": done, "total": len(slices),
+                                "pct": round(100 * done / len(slices)) if slices else None,
+                                "scope_change": scope_change(series, today)},
+                   **fc,
+                   "spend": None if spend_rel is None
+                   else spend_rel.get(p["id"], {}).get(slug, {})}
+            releases.append(rel)
+            if status in OPEN:
+                queue_in.append({"project": p["id"], "release": slug, "forecast": fc,
+                                 "slices": [s["id"] for s in slices],
+                                 "runs": runs, "reviews": reviews,
+                                 "dangling": not plan, "passes": hp["passes"]})
+        entry = {"id": p["id"], "releases": releases,
+                 "specs": len(j["specs"]), "slices": len(j["slices"]),
+                 "spend": None if spend_proj is None else spend_proj.get(p["id"], {}),
+                 "not_yet_priced": None if unpriced is None else
+                 {h: len(s) for h, s in spend.pending(unpriced, p["id"]).items()}}
+        if not plans:
+            entry["forecast"] = {"forecast": "unknown", "reason": "no-release-plan",
+                                 "rag": RAG["unknown"]}
+        out.append(entry)
+    return {"v": 1, "projects": out, "attention": attention.queue(queue_in, today),
+            "warnings": list(dict.fromkeys(warnings))}
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _money(cells) -> str:
+    if cells is None:
+        return "unknown"
+    parts = [f"{h} {amount(cells[h]['amount'], cells[h]['unit'])}" for h in HOSTS
+             if h in cells]
+    return " · ".join(parts) or "none recorded"
+
+
+def markdown(report: dict) -> str:
+    out = ["# gauge status", ""]
+    for p in report["projects"]:
+        out += [f"## {p['id']}", ""]
+        if "forecast" in p:
+            out += [f"No shaper release plans: {_count(p['specs'], 'spec')}, "
+                    f"{_count(p['slices'], 'slice')}; "
+                    "forecast: unknown (no-release-plan).", ""]
+        if p["releases"]:
+            out += ["| release | title | status | progress | forecast | RAG | spend |",
+                    "|---|---|---|---|---|---|---|"]
+            for r in p["releases"]:
+                pr = r["progress"]
+                pct = f" ({pr['pct']}%)" if pr["pct"] is not None else ""
+                if pr.get("scope_change"):
+                    pct += f", scope {pr['scope_change']:+d}"
+                fc = r["forecast"] + (f" ({r['reason']})" if r["reason"] else "")
+                title = (r["title"] or ("(no title)" if r["plan"] else "(no plan file)")).replace("|", "\\|")
+                out.append(f"| {r['slug']} | {title} | {r['status']} | "
+                           f"{pr['done']}/{pr['total']}{pct} | {fc} | {r['rag'] or '—'} | "
+                           f"{_money(r['spend'])} |")
+            out.append("")
+        pending = ", ".join(f"{h} {n}" for h, n in sorted((p["not_yet_priced"] or {}).items()))
+        out += [f"Project spend: {_money(p['spend'])}"
+                + (f"; sessions not yet priced: {pending}" if pending else "") + ".", ""]
+    out += ["## Attention", ""]
+    if not report["attention"]:
+        out.append("Nothing open.")
+    for n, a in enumerate(report["attention"], 1):
+        why = "; ".join(f"{x['source']}: {x['reason']}" if x["source"] else x["reason"]
+                        for x in a["reasons"])
+        out.append(f"{n}. tier {a['tier']} · {a['project']} · {a['release']}: {why}")
+    if report["warnings"]:
+        out += ["", "## Warnings", ""] + [f"- {w}" for w in report["warnings"]]
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+=== test/test_shaper.py
+"""Slice 018-03: the shaper adapter."""
+
+from conftest import FIXTURES, write
+
+from gauge import jig, shaper
+
+REPO = FIXTURES / "repo"
+
+PLAN = """# Release Plan: Checkout v3
+
+## Status
+
+`{status}` (owner decision, 2027-01-02)
+
+Allowed statuses: `candidate`, `committed`, `shipping`, `shipped`, `dropped`.
+
+## Appetite
+
+- Two weeks, ship by 2027-02-14; covers 007-03 and 012.
+
+## Solution Outline
+
+- Text.
+
+## JIG Handoff
+
+- Candidate JIG specs or slices: 007, 008-02.
+"""
+
+
+def test_reads_slug_title_status_from_the_fixture():
+    got = shaper.read(REPO)
+    assert got["warnings"] == []
+    [rel] = got["releases"]
+    assert (rel["slug"], rel["title"], rel["status"]) == ("checkout-v2", "Checkout v2",
+                                                          "committed")
+    assert rel["path"] == "docs/releases/checkout-v2.md"
+
+
+def test_every_allowed_status_and_an_unknown_one(tmp_path):
+    for status in ("candidate", "committed", "shipping", "shipped", "dropped", "paused"):
+        write(tmp_path, f"docs/releases/r-{status}.md", PLAN.format(status=status))
+    write(tmp_path, "docs/releases/no-status.md", "# Release Plan: X\n\n## Appetite\n\nx\n")
+    got = shaper.read(tmp_path)
+    by = {r["slug"]: r["status"] for r in got["releases"]}
+    assert by == {"r-candidate": "candidate", "r-committed": "committed",
+                  "r-shipping": "shipping", "r-shipped": "shipped", "r-dropped": "dropped",
+                  "r-paused": "unknown", "no-status": "unknown"}
+    assert sorted(w.split(":")[1].strip() for w in got["warnings"]) == ["no-status", "r-paused"]
+
+
+def test_appetite_and_handoff_are_raw_text_and_never_mined(tmp_path):
+    write(tmp_path, "docs/releases/checkout-v3.md", PLAN.format(status="committed"))
+    [rel] = shaper.read(tmp_path)["releases"]
+    assert rel["appetite"] == "- Two weeks, ship by 2027-02-14; covers 007-03 and 012."
+    assert rel["handoff"] == "- Candidate JIG specs or slices: 007, 008-02."
+    others = {k: v for k, v in rel.items() if k not in ("appetite", "handoff")}
+    for value in others.values():
+        for token in ("2027-02-14", "007-03", "008-02", "two weeks"):
+            assert token not in str(value).lower(), (token, value)
+    assert set(rel) == {"slug", "title", "status", "path", "appetite", "handoff"}
+
+
+def test_dangling_release_link_warns_like_the_fixture_expects():
+    specs = jig.read(REPO)["specs"]
+    warnings = shaper.dangling(specs, shaper.read(REPO)["releases"])
+    assert warnings == ["spec 008: release 'no-such-plan' has no docs/releases/no-such-plan.md"]
+
+
+def test_no_releases_folder_is_empty_without_error(tmp_path):
+    assert shaper.read(tmp_path) == {"releases": [], "warnings": []}
+
+
+def test_files_that_are_not_safe_slugs_are_skipped(tmp_path):
+    write(tmp_path, "docs/releases/README.md", "# Releases\n")
+    write(tmp_path, "docs/releases/ok-1.md", PLAN.format(status="shipped"))
+    got = shaper.read(tmp_path)
+    assert [r["slug"] for r in got["releases"]] == ["ok-1"]
+
+
+def test_the_title_heading_is_read_in_any_case(tmp_path):
+    write(tmp_path, "docs/releases/checkout.md",
+          "# Release plan: Checkout\n\n## Status\n\n`committed`\n")
+    [release] = shaper.read(tmp_path)["releases"]
+    assert release["title"] == "Checkout"
+
+=== test/test_spend_cli.py
+"""Slice 019-02: `gauge spend` rollup and output."""
+
+import json
+import os
+
+import pytest
+from conftest import FIXTURES, ROOT, fixture_setup, write
+
+from gauge import cli, rollup, spend
+
+
+def run(capsys, *argv):
+    code = cli.main(["spend", *argv])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    return fixture_setup(tmp_path, monkeypatch)
+
+
+def groups(report, host):
+    return {tuple(g["key"].values()): g for g in report["hosts"][host]["groups"]}
+
+
+def test_fixture_by_release_and_slice(scenario, capsys):
+    code, out, _ = run(capsys, "--by", "release,slice", "--json")
+    assert code == 0
+    report = json.loads(out)
+    assert report["v"] == 1 and report["by"] == ["release", "slice"]
+    claude = groups(report, "claude")
+    assert claude[("checkout-v2", "007-02")]["amount"] == 1.2
+    assert claude[("checkout-v2", "007-01")]["amount"] == 0.3
+    assert groups(report, "copilot") == {("checkout-v2", "007-01"): {
+        "key": {"release": "checkout-v2", "slice": "007-01"}, "amount": 5.0, "share": 1.0,
+        "calls": 2, "sessions": 1}}
+    assert groups(report, "codex")[("unattributed", "unattributed")]["amount"] == 9000.0
+
+
+def test_default_dims_units_per_host_and_counts(scenario, capsys):
+    report = json.loads(run(capsys, "--json")[1])
+    assert report["by"] == ["project", "activity"]
+    hosts = report["hosts"]
+    assert [(h, hosts[h]["unit"], hosts[h]["total"]) for h in rollup.HOSTS] == [
+        ("claude", "usd", 1.5), ("copilot", "credits", 5.0), ("codex", "tokens", 9000.0)]
+    impl = groups(report, "claude")[("acme/shop", "implement")]
+    assert (impl["calls"], impl["sessions"], impl["share"]) == (3, 1, 0.8)
+
+
+def test_evidence_shares_and_not_yet_priced(scenario, capsys):
+    claude = json.loads(run(capsys, "--json")[1])["hosts"]["claude"]
+    assert claude["item_sources"] == {"tag": 0.8, "request": 0.2}
+    assert claude["activity_sources"] == {"tag": 0.8, "subagent": 0.15, "guess": 0.05}
+    assert claude["not_yet_priced"] == 1
+
+
+def test_markdown_is_the_default(scenario, capsys):
+    code, out, _ = run(capsys, "--by", "release,slice")
+    assert code == 0
+    assert "## Claude Code: $1.50 (2 session(s); 1 session(s) not yet priced)" in out
+    assert "| release | slice | amount | share | calls | sessions |" in out
+    assert "| checkout-v2 | 007-02 | $1.20 | 80.0% | 3 | 1 |" in out
+    assert "| unattributed | unattributed | 9,000 tokens | 100.0% | 1 | 1 |" in out
+    assert "Spec/slice evidence: tag 80.0%, request 20.0%." in out
+    assert "## Copilot CLI: 5.0 credits" in out
+
+
+def test_unknown_dimension_exits_2_naming_it(scenario, capsys):
+    code, _, err = run(capsys, "--by", "release,colour")
+    assert code == 2 and "colour" in err
+
+
+def test_no_spend_in_range(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch, [])
+    code, out, _ = run(capsys)
+    assert code == 0
+    assert out.count("no spend found") == 3
+    report = json.loads(run(capsys, "--json")[1])
+    assert all(report["hosts"][h]["total"] is None for h in rollup.HOSTS)
+
+
+def test_cost_failure_exits_2(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "absent.py"))
+    code, out, err = run(capsys)
+    assert code == 2 and out == "" and "GAUGE_COST_PY" in err
+
+
+def test_project_filter_covers_not_yet_priced(scenario, capsys):
+    report = json.loads(run(capsys, "--project", "other/repo", "--json")[1])
+    assert all(report["hosts"][h]["total"] is None for h in rollup.HOSTS)
+    assert "spend: project other/repo is not in the registry" in report["warnings"]
+    assert all(report["hosts"][h]["not_yet_priced"] == 0 for h in rollup.HOSTS)
+    report = json.loads(run(capsys, "--project", "acme/shop", "--json")[1])
+    assert report["hosts"]["claude"]["not_yet_priced"] == 1
+    assert report["hosts"]["claude"]["total"] == 1.5
+
+
+def test_host_and_since_reach_cost_py_and_only_that_host_is_shown(scenario, capsys,
+                                                                  tmp_path):
+    script = os.environ["GAUGE_COST_PY"]
+    log = tmp_path / "argv.txt"
+    with open(script, "a") as f:
+        f.write(f"open({str(log)!r}, 'w').write(' '.join(sys.argv[1:]))\n")
+    report = json.loads(run(capsys, "--host", "claude", "--since", "2026-12-01",
+                            "--json")[1])
+    assert log.read_text().startswith("--records --since 2026-12-01 --host claude --cache ")
+    assert list(report["hosts"]) == ["claude"]
+    with pytest.raises(SystemExit):
+        cli.main(["spend", "--host", "gemini"])
+
+
+def test_explicit_md_and_warnings_are_shown(scenario, capsys):
+    code, out, _ = run(capsys, "--md")
+    assert code == 0 and "## Claude Code" in out
+    report = json.loads(run(capsys, "--json")[1])
+    assert report["warnings"]
+    for w in report["warnings"]:
+        assert f"- {w}" in out
+
+
+def test_pending_counts_distinct_sessions():
+    unpriced = [{"host": "claude", "session": "a", "project": "x/y"},
+                {"host": "claude", "session": "a", "project": "x/y"},
+                {"host": "codex", "session": "b", "project": None}]
+    assert spend.pending(unpriced) == {"claude": ["a"], "codex": ["b"]}
+    assert spend.pending(unpriced, "x/y") == {"claude": ["a"]}
+
+
+def test_cross_unit_records_are_never_summed():
+    recs = [{"host": "claude", "unit": "usd", "amount": 1, "session": "a"},
+            {"host": "claude", "unit": "tokens", "amount": 1, "session": "b"}]
+    with pytest.raises(rollup.MixedUnits):
+        rollup.rollup(recs, {}, ["host"])
+
+
+def test_main_agent_groups_as_main_not_unattributed(scenario, capsys):
+    report = json.loads(run(capsys, "--by", "agent", "--json")[1])
+    assert set(groups(report, "claude")) == {("main",), ("jig:reviewer",)}
+
+
+def test_readme_documents_the_json_shape():
+    text = (ROOT / "README.md").read_text()
+    for needle in ('"hosts"', '"groups"', '"item_sources"', '"not_yet_priced"',
+                   "gauge spend"):
+        assert needle in text, needle
+
+
+def test_a_remainder_with_no_agent_is_unattributed_not_main(tmp_path, monkeypatch, capsys):
+    rec = json.loads((FIXTURES / "cost-records.jsonl").read_text().split("\n")[0])
+    rem = dict(rec, priced="remainder", agent=None, amount=0.5, session="r1")
+    fixture_setup(tmp_path, monkeypatch, [rec, rem])
+    report = json.loads(run(capsys, "--by", "agent", "--json")[1])
+    assert {k: g["amount"] for k, g in groups(report, "claude").items()} == {
+        ("main",): rec["amount"], ("unattributed",): 0.5}
+
+
+def test_a_failing_cost_py_exits_2_through_the_command(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    bad = tmp_path / "bad.py"
+    bad.write_text("import sys\nsys.stderr.write('boom\\n')\nsys.exit(3)\n")
+    monkeypatch.setenv("GAUGE_COST_PY", str(bad))
+    code, out, err = run(capsys)
+    assert code == 2 and out == "" and "boom" in err
+
+
+def test_mixed_units_exit_2_through_the_command(tmp_path, monkeypatch, capsys):
+    rec = json.loads((FIXTURES / "cost-records.jsonl").read_text().split("\n")[0])
+    fixture_setup(tmp_path, monkeypatch, [rec, dict(rec, unit="tokens", session="z")])
+    code, out, err = run(capsys)
+    assert code == 2 and out == "" and "mix units" in err
+
+
+def test_pipes_in_values_are_escaped_in_markdown(tmp_path, monkeypatch, capsys):
+    rec = json.loads((FIXTURES / "cost-records.jsonl").read_text().split("\n")[0])
+    fixture_setup(tmp_path, monkeypatch, [dict(rec, model="a|b")])
+    out = run(capsys, "--by", "model")[1]
+    assert "| a\\|b | $" in out
+
+
+def test_a_jig_warning_names_its_project(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch, [])
+    bad = tmp_path / "bad"
+    write(bad, "docs/specs/001-a/spec.md", "---\nstatus: ready\nrelease: not ok\n---\n")
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/bad", "path": str(bad)}]}))
+    report = json.loads(run(capsys, "--json")[1])
+    assert [w for w in report["warnings"] if "safe slug" in w] == [
+        "acme/bad: jig: spec 001-a: release 'not ok' is not a safe slug; ignored"]
+
+
+def test_project_is_found_in_any_case(scenario, capsys):
+    want = json.loads(run(capsys, "--project", "acme/shop", "--json")[1])
+    got = json.loads(run(capsys, "--project", "Acme/Shop", "--json")[1])
+    assert got == want
+
+
+def test_a_repeated_dimension_is_one_column(scenario, capsys):
+    report = json.loads(run(capsys, "--by", "project,project", "--json")[1])
+    assert report["by"] == ["project"]
+    assert "| project | amount |" in run(capsys, "--by", "project,project")[1]
+
+
+def test_a_record_that_spells_its_project_in_another_case_joins(tmp_path, monkeypatch,
+                                                                capsys):
+    lines = (FIXTURES / "cost-records.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in lines if line.strip()]
+    for r in records:
+        if r.get("cwd") == "/w/shop":
+            r["project"] = "Acme/Shop"
+    fixture_setup(tmp_path, monkeypatch, records)
+    report = json.loads(run(capsys, "--by", "project,release", "--json")[1])
+    assert ("acme/shop", "checkout-v2") in groups(report, "claude")
+    assert not [k for k in groups(report, "claude") if k[0] == "Acme/Shop"]
+
+
+@pytest.mark.parametrize("asked", ["acme/shop", "Acme/Shop"])
+def test_project_leaves_out_what_belongs_to_no_project(tmp_path, monkeypatch, capsys, asked):
+    lines = (FIXTURES / "cost-records.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in lines if line.strip()]
+    records = [r for r in records if r.get("kind") != "unpriced" and r["host"] == "claude"]
+    stray = dict(records[0], session="c-stray", cwd="/elsewhere", project=None, amount=100.0)
+    unpriced = {"v": 1, "kind": "unpriced", "host": "claude", "session": "c-wait",
+                "cwd": "/elsewhere", "project": None}
+    fixture_setup(tmp_path, monkeypatch, records + [stray, unpriced])
+    claude = json.loads(run(capsys, "--project", asked, "--json")[1])["hosts"]["claude"]
+    assert claude["total"] == round(sum(r["amount"] for r in records), 10)
+    assert claude["not_yet_priced"] == 0
+
+=== test/test_status.py
+"""Slice 020-04: `gauge status` output."""
+
+import json
+import shutil
+from datetime import date
+
+import pytest
+from conftest import FIXTURES, ROOT, fixture_setup, write
+
+from gauge import cli, status
+
+TODAY = date(2026, 12, 18)
+
+
+def run(capsys, *argv):
+    code = cli.main(["status", "--today", TODAY.isoformat(), *argv])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    return fixture_setup(tmp_path, monkeypatch)
+
+
+def report(capsys, *argv):
+    code, out, err = run(capsys, "--json", *argv)
+    assert code == 0, err
+    return json.loads(out)
+
+
+def test_releases_with_progress_forecast_rag_and_spend(scenario, capsys):
+    got = report(capsys)
+    assert got["v"] == 1 and set(got) == {"v", "projects", "attention", "warnings"}
+    [p] = got["projects"]
+    rel = {r["slug"]: r for r in p["releases"]}
+    v2 = rel["checkout-v2"]
+    assert (v2["title"], v2["status"], v2["plan"]) == ("Checkout v2", "committed", True)
+    assert {k: v2["progress"][k] for k in ("done", "total", "pct")} == {
+        "done": 1, "total": 2, "pct": 50}
+    assert v2["progress"]["scope_change"] in (0, None)  # one commit of fixture history
+    assert rel["no-such-plan"]["progress"]["scope_change"] is None
+    assert (v2["forecast"], v2["reason"], v2["rag"]) == ("unknown", "insufficient-history",
+                                                         "gray")
+    assert v2["spend"] == {"claude": {"unit": "usd", "amount": 1.5},
+                           "copilot": {"unit": "credits", "amount": 5.0}}
+    orphan = rel["no-such-plan"]
+    assert (orphan["plan"], orphan["status"], orphan["progress"]["total"]) == (False,
+                                                                               "unknown", 0)
+    assert p["spend"]["codex"] == {"unit": "tokens", "amount": 9000.0}
+
+
+def test_attention_lists_open_releases_with_reasons(scenario, capsys):
+    got = report(capsys)
+    assert [(a["release"], a["tier"]) for a in got["attention"]] == [
+        ("no-such-plan", 3), ("checkout-v2", 4)]
+    assert got["attention"][0]["reasons"][0]["source"] == "shaper"
+
+
+def test_status_spend_equals_gauge_spend_by_project_release(scenario, capsys):
+    st = report(capsys)
+    assert cli.main(["spend", "--by", "project,release", "--json"]) == 0
+    sp = json.loads(capsys.readouterr().out)
+    from_spend = {}
+    for host, sec in sp["hosts"].items():
+        for g in sec["groups"]:
+            key = (g["key"]["project"], g["key"]["release"])
+            from_spend.setdefault(key, {})[host] = g["amount"]
+    from_status = {}
+    for p in st["projects"]:
+        for r in p["releases"]:
+            for host, cell in (r["spend"] or {}).items():
+                from_status.setdefault((p["id"], r["slug"]), {})[host] = cell["amount"]
+    shared = {k: v for k, v in from_spend.items() if k[1] != "unattributed"}
+    assert from_status == shared
+
+
+def test_a_project_without_plans(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    bare = tmp_path / "bare"
+    write(bare, "docs/specs/001-a/spec.md", "---\nstatus: ready\n---\n")
+    write(bare, "docs/specs/001-a/slice-01-x.md", "---\nstatus: done\n---\n")
+    reg = json.loads(open(tmp_path / "config.json").read())
+    reg["projects"].append({"id": "acme/bare", "path": str(bare)})
+    write(tmp_path, "config.json", json.dumps(reg))
+    got = report(capsys, "--project", "acme/bare")
+    [p] = got["projects"]
+    assert (p["specs"], p["slices"], p["releases"]) == (1, 1, [])
+    assert p["forecast"] == {"forecast": "unknown", "reason": "no-release-plan", "rag": "gray"}
+    assert p["spend"] == {}
+    out = run(capsys, "--project", "acme/bare")[1]
+    assert "forecast: unknown (no-release-plan)" in out
+
+
+def test_markdown_is_the_default(scenario, capsys):
+    code, out, _ = run(capsys)
+    assert code == 0
+    assert "| release | title | status | progress | forecast | RAG | spend |" in out
+    assert ("| checkout-v2 | Checkout v2 | committed | 1/2 (50%) | unknown "
+            "(insufficient-history) | gray | claude $1.50 · copilot 5.0 credits |") in out
+    assert "## Attention" in out
+    assert "1. tier 3 · acme/shop · no-such-plan: shaper:" in out
+
+
+def test_spend_failure_still_prints_releases_and_exits_0(scenario, capsys, tmp_path,
+                                                         monkeypatch):
+    monkeypatch.setenv("GAUGE_COST_PY", str(tmp_path / "absent.py"))
+    got = report(capsys)
+    [p] = got["projects"]
+    assert p["spend"] is None and all(r["spend"] is None for r in p["releases"])
+    assert any("spend shown as unknown" in w for w in got["warnings"])
+    assert "| unknown |" in run(capsys)[1]
+
+
+def test_registry_errors_exit_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GAUGE_CONFIG", str(tmp_path / "absent.json"))
+    code, out, err = run(capsys)
+    assert code == 2 and out == ""
+
+
+def test_readme_documents_status_json():
+    text = (ROOT / "README.md").read_text()
+    for needle in ("gauge status", '"attention"', '"releases"', '"forecast"', '"rag"'):
+        assert needle in text, needle
+
+
+def test_newest_review_wins():
+    trailers = {"new": {"reviews": [{"verdict": "fail", "covers": ["001-01"]}]},
+                "old": {"reviews": [{"verdict": "pass", "covers": ["001-01", "001-02"]}]}}
+    assert status._newest_reviews(trailers) == {"001-01": "fail", "001-02": "pass"}
+
+
+def test_closed_releases_stay_out_of_the_attention_queue(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    proj = tmp_path / "proj"
+    for slug, state in (("old", "shipped"), ("gone", "dropped"), ("live", "candidate")):
+        write(proj, f"docs/releases/{slug}.md",
+              f"# Release Plan: {slug}\n\n## Status\n\n`{state}`\n")
+    reg = json.loads(open(tmp_path / "config.json").read())
+    reg["projects"].append({"id": "acme/proj", "path": str(proj)})
+    write(tmp_path, "config.json", json.dumps(reg))
+    got = report(capsys, "--project", "acme/proj")
+    assert {r["slug"]: r["forecast"] for r in got["projects"][0]["releases"]} == {
+        "gone": "closed", "live": "unknown", "old": "closed"}
+    assert [a["release"] for a in got["attention"]] == ["live"]
+
+
+def test_unpriced_sessions_show_per_project_and_warnings_are_prefixed_once(scenario, capsys):
+    got = report(capsys)
+    [p] = got["projects"]
+    assert p["not_yet_priced"] == {"claude": 1}
+    assert len(got["warnings"]) == len(set(got["warnings"]))
+    assert all(w.startswith(("acme/shop: ", "jig:", "spend:")) for w in got["warnings"])
+    assert "sessions not yet priced: claude 1" in run(capsys)[1]
+
+
+def test_an_unknown_project_is_warned_about(scenario, capsys):
+    got = report(capsys, "--project", "nobody/here")
+    assert got["projects"] == [] and got["warnings"] == [
+        "status: project nobody/here is not in the registry"]
+
+
+def test_scope_change_is_shown_next_to_progress(monkeypatch):
+    rep = {"projects": [{"id": "a/b", "spend": {}, "not_yet_priced": {}, "releases": [
+        {"slug": "r", "title": "R", "status": "committed", "plan": True,
+         "progress": {"done": 37, "total": 45, "pct": 82, "scope_change": 9},
+         "forecast": "advancing", "reason": None, "rag": "gray", "spend": {}},
+        {"slug": "q", "title": "Q", "status": "committed", "plan": True,
+         "progress": {"done": 1, "total": 2, "pct": 50, "scope_change": 0},
+         "forecast": "advancing", "reason": None, "rag": "gray", "spend": {}}]}],
+           "attention": [], "warnings": []}
+    out = status.markdown(rep)
+    assert "| 37/45 (82%), scope +9 |" in out
+    assert "| 1/2 (50%) |" in out
+
+
+def test_a_capped_run_reaches_attention_through_its_launched_pass(tmp_path, monkeypatch,
+                                                                  capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    ledger = write(tmp_path, "ledger.jsonl", "".join(json.dumps(e) + "\n" for e in [
+        {"kind": "launch", "run_id": "a1b2c3d4e5f6", "goal": "not-a-slice", "host": "claude",
+         "unit": "usd", "reserved": 2},
+        {"kind": "observe", "run_id": "a1b2c3d4e5f6", "session_id": "x", "decision": "cap"}]))
+    monkeypatch.setenv("SERVO_LEDGER", str(ledger))
+    got = report(capsys)
+    v2 = next(a for a in got["attention"] if a["release"] == "checkout-v2")
+    assert v2["tier"] == 2 and v2["reasons"][0] == {
+        "source": "servo", "reason": "run on 007-02 ended in cap"}
+
+
+def test_a_started_pass_ties_a_capped_run_to_its_slice_once(tmp_path, monkeypatch, capsys):
+    """018-07 AC 7: started only, started then launched, and launched only all agree."""
+    fixture_setup(tmp_path, monkeypatch)
+    ledger = write(tmp_path, "ledger.jsonl", "".join(json.dumps(e) + "\n" for e in [
+        {"kind": "launch", "run_id": "r1", "goal": "not-a-slice", "host": "claude",
+         "unit": "usd", "reserved": 2},
+        {"kind": "observe", "run_id": "r1", "session_id": "x", "decision": "cap"}]))
+    monkeypatch.setenv("SERVO_LEDGER", str(ledger))
+    repo = tmp_path / "shop"
+    shutil.copytree(FIXTURES / "repo", repo)
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/shop", "path": str(repo)}]}))
+    started = {"slice": "007-02", "outcome": "started", "run_id": "r1"}
+    launched = dict(started, outcome="launched")
+    for rows in ([started], [started, launched], [launched]):
+        write(repo, ".hopper/passes.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        v2 = next(a for a in report(capsys)["attention"] if a["release"] == "checkout-v2")
+        assert (v2["tier"], v2["reasons"]) == (2, [
+            {"source": "servo", "reason": "run on 007-02 ended in cap"}]), rows
+
+
+@pytest.mark.parametrize("command", ["spend", "status"])
+@pytest.mark.parametrize("form", ["--json", "--md"])
+def test_publish_and_pr_show_in_no_report(scenario, capsys, command, form):
+    """018-07 AC 8: the fixture's launched pass carries both fields."""
+    assert '"publish":"draft-opened"' in (FIXTURES / "repo/.hopper/passes.jsonl").read_text()
+    assert cli.main([command, form]) == 0
+    out = capsys.readouterr().out
+    assert out.strip()
+    for leak in ("publish", "draft-opened", "shop/pull/12", '"pr"'):
+        assert leak not in out, leak
+
+
+def test_one_spec_and_one_slice_are_singular(tmp_path, monkeypatch, capsys):
+    fixture_setup(tmp_path, monkeypatch)
+    bare = tmp_path / "bare"
+    write(bare, "docs/specs/001-a/spec.md", "---\nstatus: ready\n---\n")
+    write(bare, "docs/specs/001-a/slice-01-x.md", "---\nstatus: done\n---\n")
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/bare", "path": str(bare)}]}))
+    assert "1 spec, 1 slice;" in run(capsys)[1]
+
+
+def test_a_bad_release_name_is_warned_once_with_its_project(tmp_path, monkeypatch, capsys):
+    bad_release(tmp_path, monkeypatch)
+    got = report(capsys)
+    assert [w for w in got["warnings"] if "safe slug" in w] == [
+        "acme/bad: jig: spec 001-a: release 'not ok' is not a safe slug; ignored"]
+
+
+def test_project_is_found_in_any_case(scenario, capsys):
+    got = report(capsys, "--project", "Acme/Shop")
+    assert [p["id"] for p in got["projects"]] == ["acme/shop"]
+    assert got["warnings"] == report(capsys, "--project", "acme/shop")["warnings"]
+
+
+def bad_release(tmp_path, monkeypatch):
+    fixture_setup(tmp_path, monkeypatch)
+    bad = tmp_path / "bad"
+    write(bad, "docs/specs/001-a/spec.md", "---\nstatus: ready\nrelease: not ok\n---\n")
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/bad", "path": str(bad)}]}))
+    return bad
+
+
+def test_a_plan_without_a_title_heading_is_not_called_missing(scenario, tmp_path, capsys):
+    repo = tmp_path / "plain"
+    write(repo, "docs/releases/ops.md", "# Ops\n\n## Status\n\n`committed`\n")
+    write(tmp_path, "config.json", json.dumps(
+        {"version": 1, "projects": [{"id": "acme/plain", "path": str(repo)}]}))
+    out = run(capsys)[1]
+    assert "| ops | (no title) | committed |" in out
+
+
+def test_two_ids_that_differ_in_case_stay_apart(tmp_path, monkeypatch, capsys):
+    repo = fixture_setup(tmp_path, monkeypatch)
+    write(tmp_path, "config.json", json.dumps({"version": 1, "projects": [
+        {"id": "acme/shop", "path": str(repo)},
+        {"id": "Acme/Shop", "path": str(tmp_path / "other")}]}))
+    got = report(capsys)
+    pending = {p["id"]: p["not_yet_priced"] for p in got["projects"]}
+    assert pending["Acme/Shop"] == {}
+    assert [p["id"] for p in report(capsys, "--project", "Acme/Shop")["projects"]] == [
+        "Acme/Shop"]
+

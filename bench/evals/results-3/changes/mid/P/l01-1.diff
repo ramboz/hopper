@@ -1,0 +1,714 @@
+=== acceptance/hb_fixture.py
+"""Shared fixture for spec 042: a real git target, a fake `gh`, a fake loop."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEARTBEAT = ROOT / "skills" / "heartbeat" / "heartbeat.py"
+GIT = shutil.which("git")
+
+FAKE_GH = """#!/bin/sh
+case "$1 $2" in
+  "run list") f=runs.json ;;
+  "issue list") f=issues.json ;;
+  "repo view") echo '{"defaultBranchRef":{"name":"main"}}'; exit 0 ;;
+  *) exit 1 ;;
+esac
+[ -f "$FAKE/$f" ] || exit 1
+cat "$FAKE/$f"
+"""
+
+FAKE_GIT = """#!/bin/sh
+for a in "$@"; do [ "$a" = log ] && [ -f "$FAKE/fail_log" ] && exit 1; done
+exec "%s" "$@"
+"""
+
+FAKE_LOOP = """import json, os, sys
+fake = os.environ["FAKE"]
+with open(fake + "/loop.log", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+beh = json.load(open(fake + "/loop.json"))
+print(json.dumps({"terminal_reason": "done", "cumulative_cost_usd": beh["cost"],
+                  "final_oracle_status": beh["status"], "run_id": "r",
+                  "oracle_score_history": [], "iterations_completed": 1}))
+"""
+
+
+def ci_run(created="2000-01-01T00:00:00Z"):
+    return {"workflowName": "build", "headBranch": "main", "conclusion": "failure",
+            "url": "u", "displayTitle": "d", "event": "push", "createdAt": created}
+
+
+def issue(number):
+    return {"number": number, "title": "issue %d" % number, "body": "", "url": "u",
+            "labels": []}
+
+
+class HeartbeatCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.fake, self.target = root / "fake", root / "repo"
+        self.fake.mkdir()
+        self.target.mkdir()
+        for name, body in (("gh", FAKE_GH), ("git", FAKE_GIT % GIT)):
+            (self.fake / name).write_text(body)
+            (self.fake / name).chmod(0o755)
+        (self.fake / "loop.py").write_text(FAKE_LOOP)
+        self.gh(runs=[], issues=[])
+        self.loop()
+        (self.target / "oracle.sh").write_text(
+            "#!/bin/sh\necho 'oracle: composite=1.0 threshold=0.5'\n")
+        (self.target / "oracle.sh").chmod(0o755)
+        (self.target / ".gitignore").write_text(".servo/\n")
+        (self.target / ".servo").mkdir()
+        (self.target / ".servo" / "install.json").write_text(
+            '{"installed_tier": "tier-0", "components": []}')
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "-c",
+                      "commit.gpgsign=false", "commit", "-qm", "init"]):
+            subprocess.run([GIT, "-C", str(self.target)] + args, check=True)
+        self.triage = self.target / ".servo" / "triage"
+
+    def gh(self, **answers):
+        """Set answers; a list is returned, a str raw, None makes the call fail."""
+        for key, value in answers.items():
+            path = self.fake / (key + ".json")
+            if value is None:
+                path.unlink()
+            else:
+                path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+    def loop(self, status="pass", cost=0.25):
+        (self.fake / "loop.json").write_text(json.dumps({"status": status, "cost": cost}))
+
+    def hb(self, command, *args, code=0):
+        env = dict(os.environ, FAKE=str(self.fake),
+                   PATH=str(self.fake) + os.pathsep + os.environ["PATH"],
+                   SERVO_HEARTBEAT_LOOP_PY=str(self.fake / "loop.py"))
+        res = subprocess.run(
+            [sys.executable, str(HEARTBEAT), command, str(self.target)] + list(args),
+            capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, code, res.stderr)
+        return res
+
+    def records(self, source=None):
+        lines = (self.triage / "inbox.jsonl").read_text().splitlines()
+        records = [json.loads(line) for line in lines]
+        return [r for r in records if source in (None, r["source"])]
+
+    def md(self):
+        return (self.triage / "inbox.md").read_text()
+
+    def calls(self):
+        log = self.fake / "loop.log"
+        return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def spent(self, cost, hours_ago):
+        self.triage.mkdir(parents=True, exist_ok=True)
+        when = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+        with (self.triage / "spend.jsonl").open("a") as f:
+            f.write(json.dumps({"dispatched_at": when.isoformat(), "cost_usd": cost}) + "\n")
+
+=== acceptance/test_042_01.py
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run, issue  # noqa: E402
+
+
+class UnreadSource(HeartbeatCase):
+    def test_ac1_issues_survive_an_outage(self):
+        self.gh(issues=[issue(1)])
+        self.hb("discover")
+        self.gh(issues=None)
+        self.hb("discover")
+        self.assertEqual([r["status"] for r in self.records("issue")], ["open"])
+        self.assertIn("issue 1", self.md())
+
+    def test_ac2_ci_and_commits_survive(self):
+        self.gh(runs=[ci_run()])
+        self.hb("discover")
+        self.gh(runs=None)
+        (self.fake / "fail_log").write_text("")
+        self.hb("discover")
+        self.assertEqual(len(self.records("ci")), 1)
+        self.assertEqual(len(self.records("commit")), 1)
+
+    def test_ac3_unparseable_is_a_failure(self):
+        self.gh(issues=[issue(1)])
+        self.hb("discover")
+        self.gh(issues="{{{")
+        self.hb("discover")
+        self.assertEqual(len(self.records("issue")), 1)
+
+    def test_ac4_and_ac5_not_dispatched_until_seen_again(self):
+        self.gh(issues=[issue(1)])
+        self.hb("discover")
+        self.gh(issues=None)
+        self.hb("run")
+        self.hb("dispatch")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([r["status"] for r in self.records("issue")], ["open"])
+        self.gh(issues=[issue(1)])
+        self.hb("run")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ac6_answered_sources_still_evict(self):
+        self.gh(issues=[issue(1)], runs=[ci_run()])
+        self.hb("discover")
+        self.gh(issues=[], runs=None)
+        self.hb("discover")
+        self.assertEqual(self.records("issue"), [])
+        self.assertEqual(len(self.records("ci")), 1)
+
+=== acceptance/test_042_02.py
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run, issue  # noqa: E402
+
+
+class InboxView(HeartbeatCase):
+    def test_ac1_and_ac2_statuses_and_counts(self):
+        self.gh(issues=[issue(1)])
+        self.hb("run")
+        self.assertIn("[passed] issue 1", self.md())
+        self.assertNotIn("[open] issue 1", self.md())
+        self.assertIn("passed: 1", self.md())
+        self.gh(issues=[issue(1), issue(2)])
+        self.loop(status="fail")
+        self.hb("run")
+        self.assertIn("[tried] issue 2", self.md())
+        self.assertIn("tried: 1", self.md())
+
+    def test_ac3_source_status_is_kept(self):
+        self.gh(issues=[issue(1)], runs=None)
+        self.hb("discover")
+        before = self.md().split("## Lifecycle")[0].split("## Source status")[1]
+        self.hb("dispatch")
+        after = self.md().split("## Lifecycle")[0].split("## Source status")[1]
+        self.assertIn("[passed] issue 1", self.md())
+        self.assertEqual(before, after)
+
+    def test_ac4_undispatched_stays_open(self):
+        self.gh(issues=[issue(1), issue(2)])
+        self.hb("run", "--max-candidates", "1")
+        self.assertEqual(self.md().count("[passed] issue"), 1)
+        self.assertEqual(self.md().count("[open] issue"), 1)
+
+=== acceptance/test_042_03.py
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run, issue  # noqa: E402
+
+import subprocess
+
+from hb_fixture import ROOT  # noqa: E402
+
+MINE = b"#!/bin/sh\n# my threshold, weights and extra check\nexit 0\n"
+
+
+class OracleBackup(HeartbeatCase):
+    def scaffold(self, *args):
+        self.oracle = self.target / "oracle.sh"
+        self.backups = self.target / ".servo" / "backups"
+        return subprocess.run(
+            [sys.executable, str(ROOT / "skills/scaffold-init/scaffold.py"),
+             str(self.target)] + list(args), capture_output=True, text=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.fake)})
+
+    def mine(self):
+        (self.target / "oracle.sh").write_bytes(MINE)
+
+    def test_ac1_and_ac2_copy_and_path(self):
+        self.mine()
+        res = self.scaffold("--force")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        copy = self.backups / "oracle.sh.1"
+        self.assertEqual(copy.read_bytes(), MINE)
+        self.assertEqual(copy.stat().st_mode & 0o777, self.oracle.stat().st_mode & 0o777)
+        self.assertNotEqual(self.oracle.read_bytes(), MINE)
+        self.assertIn(str(Path(".servo/backups/oracle.sh.1")), res.stdout)
+
+    def test_ac3_never_overwritten(self):
+        self.mine()
+        self.scaffold("--force")
+        self.scaffold("--force")
+        self.assertEqual((self.backups / "oracle.sh.1").read_bytes(), MINE)
+        self.assertTrue((self.backups / "oracle.sh.2").exists())
+        (self.backups / "oracle.sh.1").unlink()
+        self.scaffold("--force")
+        self.assertTrue((self.backups / "oracle.sh.3").exists())
+
+    def test_ac4_nothing_to_back_up(self):
+        self.mine()
+        self.assertEqual(self.scaffold().returncode, 1)
+        self.assertFalse(self.backups.exists())
+        self.oracle.unlink()
+        self.assertEqual(self.scaffold("--force").returncode, 0)
+        self.assertFalse(self.backups.exists())
+
+    def test_ac5_failed_backup_leaves_oracle(self):
+        self.mine()
+        (self.target / ".servo" / "backups").write_text("in the way")
+        res = self.scaffold("--force")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.oracle.read_bytes(), MINE)
+
+    def test_ac6_required_policy_refusal(self):
+        self.mine()
+        (self.target / ".servo" / "required-policy.json").write_text("{}")
+        self.assertEqual(self.scaffold("--force").returncode, 1)
+        self.assertFalse(self.backups.exists())
+
+=== acceptance/test_042_04.py
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run, issue  # noqa: E402
+
+
+class DailyCeiling(HeartbeatCase):
+    def setUp(self):
+        super().setUp()
+        self.gh(issues=[issue(1)])
+
+    def ceilings(self):
+        return [float(c[c.index("--cost-ceiling") + 1]) for c in self.calls()]
+
+    def daily(self, *args, **kw):
+        return self.hb("run", "--daily-cost-ceiling", "2", *args, **kw)
+
+    def test_ac1_recent_spend_counts(self):
+        self.spent(1.5, 23)
+        self.daily()
+        self.assertEqual(self.ceilings(), [0.5])
+
+    def test_ac1_old_spend_does_not(self):
+        self.spent(1.5, 25)
+        self.daily()
+        self.assertEqual(self.ceilings(), [2.0])
+
+    def test_ac2_smaller_of_both(self):
+        self.daily("--cost-ceiling", "1")
+        self.assertEqual(self.ceilings(), [1.0])
+
+    def test_ac3_adds_up_across_commands(self):
+        self.loop(cost=1.0)
+        self.hb("discover")
+        self.hb("dispatch")
+        self.gh(issues=[issue(1), issue(2)])
+        self.daily()
+        self.gh(issues=[issue(1), issue(2), issue(3)])
+        res = self.daily()
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("daily cost ceiling", res.stderr)
+        self.assertIn("open", [r["status"] for r in self.records("issue")])
+
+    def test_ac4_floor_allows(self):
+        self.spent(1.99, 1)
+        self.daily()
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ac4_floor_refuses(self):
+        self.spent(1.995, 1)
+        self.daily()
+        self.assertEqual(self.calls(), [])
+
+    def test_ac5_bad_values(self):
+        for value in ("0", "-1", "nan", "inf", "x", ""):
+            res = self.hb("run", "--daily-cost-ceiling=" + value, code=2)
+            self.assertNotIn("unrecognized", res.stderr)
+        res = self.daily("--host", "copilot", "--credit-ceiling", "100", code=2)
+        self.assertNotIn("unrecognized", res.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_ac6_unreadable_line_refuses(self):
+        self.triage.mkdir(parents=True)
+        (self.triage / "spend.jsonl").write_text("{{{\n")
+        res = self.daily(code=2)
+        self.assertNotIn("unrecognized", res.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_ac6_bad_values_in_a_line_refuse(self):
+        self.triage.mkdir(parents=True)
+        for line in ('{"dispatched_at": "2000-01-01T00:00:00+00:00", "cost_usd": -1}',
+                     '{"dispatched_at": "2000-01-01T00:00:00", "cost_usd": 1}'):
+            (self.triage / "spend.jsonl").write_text(line + "\n")
+            res = self.daily(code=2)
+            self.assertNotIn("unrecognized", res.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_ac8_unwritable_ledger_stops_the_pass(self):
+        self.gh(issues=[issue(1), issue(2)])
+        (self.triage / "spend.jsonl").mkdir(parents=True)
+        self.hb("run", code=2)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ac7_no_flag_no_limit(self):
+        self.spent(50, 1)
+        self.hb("run")
+        self.assertEqual(self.ceilings(), [2.0])
+        self.assertEqual(len((self.triage / "spend.jsonl").read_text().splitlines()), 2)
+
+=== acceptance/test_042_05.py
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run, issue  # noqa: E402
+
+
+class BrokeAgain(HeartbeatCase):
+    def first(self, **kw):
+        self.gh(runs=[ci_run()])
+        self.loop(**kw)
+        self.hb("run")
+
+    def again(self, created):
+        self.gh(runs=[ci_run(created), ci_run()])
+        self.hb("run")
+
+    def status(self, source="ci"):
+        return [r["status"] for r in self.records(source)]
+
+    def test_ac1_newer_failure_redispatches(self):
+        self.first()
+        self.again("2999-01-01T00:00:00Z")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.records("ci")[0]["attempts"], 2)
+
+    def test_ac2_older_or_equal_stays_passed(self):
+        self.first()
+        self.again(self.records("ci")[0]["outcome"]["dispatched_at"])
+        self.again("2001-01-01T00:00:00Z")
+        self.assertEqual((self.status(), len(self.calls())), (["passed"], 1))
+
+    def test_ac3_unreadable_date(self):
+        self.first()
+        self.again("soon")
+        self.assertEqual((self.status(), len(self.calls())), (["passed"], 1))
+
+    def test_ac5_reopened_is_not_evicted(self):
+        self.first()
+        self.gh(runs=[ci_run("2999-01-01T00:00:00Z")])
+        self.hb("run", "--max-candidates", "0")
+        self.gh(runs=[])
+        self.hb("discover")
+        self.assertEqual(
+            [(r["status"], r["attempts"]) for r in self.records("ci")], [("open", 1)])
+
+    def test_ac4_tried_stays(self):
+        self.first(status="fail")
+        self.again("2999-01-01T00:00:00Z")
+        self.assertEqual((self.status(), len(self.calls())), (["tried"], 1))
+
+    def test_ac4_passed_issue_and_skipped_ci_stay(self):
+        self.gh(issues=[issue(1)])
+        self.first()
+        records = self.records()
+        for record in records:
+            if record["source"] == "ci":
+                record["status"] = "skipped"
+        (self.triage / "inbox.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in records))
+        self.again("2999-01-01T00:00:00Z")
+        self.assertEqual((self.status(), self.status("issue")), (["skipped"], ["passed"]))
+
+=== acceptance/test_042_06.py
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hb_fixture import HeartbeatCase, ci_run  # noqa: E402
+
+NEW = "2002-01-01T00:00:00Z"
+
+
+class OneFindingPerBranch(HeartbeatCase):
+    def test_ac1_latest_run_wins(self):
+        old, new = ci_run(), dict(ci_run(NEW), url="new")
+        for runs in ([old, new], [new, old]):
+            self.gh(runs=runs)
+            self.hb("discover")
+            self.assertEqual([r["evidence"]["run_url"] for r in self.records("ci")], ["new"])
+
+    def test_ac1_pull_request_run_does_not_hide_a_push(self):
+        self.gh(runs=[dict(ci_run(NEW), event="pull_request", url="pr"), ci_run()])
+        self.hb("discover")
+        record = self.records("ci")[0]
+        self.assertEqual((record["evidence"]["run_url"], record["actionable"]), ("u", True))
+
+    def test_ac2_dispatched_once(self):
+        self.gh(runs=[ci_run(), ci_run(NEW)])
+        self.hb("run")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([r["status"] for r in self.records("ci")], ["passed"])
+
+    def test_ac3_existing_duplicates_heal(self):
+        self.gh(runs=[ci_run()])
+        self.hb("run")
+        done = self.records("ci")[0]
+        stale = dict(done, status="open", attempts=0, outcome=None)
+        for pair in ([stale, done], [done, stale]):
+            (self.triage / "inbox.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in pair))
+            self.hb("run")
+            records = self.records("ci")
+            self.assertEqual(
+                [(r["status"], r["attempts"], r["outcome"]) for r in records],
+                [("passed", 1, done["outcome"])])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ac4_two_handled_copies(self):
+        self.gh(runs=[ci_run()])
+        self.hb("run")
+        done = self.records("ci")[0]
+        older = dict(done, status="tried", attempts=3, outcome=dict(
+            done["outcome"], dispatched_at="2000-01-01T00:00:00+00:00"))
+        for pair in ([older, done], [done, older]):
+            (self.triage / "inbox.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in pair))
+            self.hb("discover")
+            self.assertEqual(
+                [(r["status"], r["attempts"]) for r in self.records("ci")], [("passed", 3)])
+
+    def test_ac4_dispatch_alone_on_duplicates(self):
+        self.gh(runs=[ci_run()])
+        self.hb("discover")
+        record = self.records("ci")[0]
+        (self.triage / "inbox.jsonl").write_text((json.dumps(record) + "\n") * 2)
+        self.hb("dispatch")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ac5_others_stay_separate(self):
+        self.gh(runs=[ci_run(), dict(ci_run(), workflowName="lint"),
+                      dict(ci_run(), headBranch="dev")])
+        self.hb("discover")
+        self.assertEqual(len(self.records("ci")), 3)
+
+=== docs/decisions/adr-0049-reopen-passed-ci-findings.md
+---
+status: proposed
+date: 2026-12-28
+deciders:
+supersedes:
+superseded-by:
+---
+
+# ADR-0049: A passed CI finding reopens when a newer run fails
+
+## Context
+
+ADR-0010 identifies a CI finding by workflow and branch and never re-dispatches `tried`/`passed`/`skipped`, so that
+an unfixable failure does not burn budget every heartbeat. A side effect: after servo fixes `main`'s build once,
+any later breakage of that workflow is the same, already `passed`, finding and is ignored for good.
+
+## Decision
+
+A `passed` CI finding returns to `open` when discovery sees a failed run of that workflow and branch created after
+`outcome.dispatched_at`. `attempts` keeps counting.
+
+This replaces, for `passed` CI findings only, ADR-0010's "never auto-re-dispatched". The rest stands. On acceptance, ADR-0010 gets an amendment pointing here.
+
+## Consequences
+
+`passed` means the loop's retained worktree passed the oracle, not that the fix was merged. While it is unmerged,
+each new failing run reopens the finding and costs another loop. Spec 042-04's daily ceiling bounds the spend.
+
+## Options rejected
+
+- Put the commit SHA in the identity: every push becomes a new finding, also for `tried` ones.
+- Reopen `tried` findings too: brings back the burn that ADR-0010 prevents.
+- Reopen only after a successful run in between: proves the fix landed, but needs a second `gh` query and misses
+  successes outside its window.
+- Keep a manual reset: what happens today.
+
+=== docs/specs/042-heartbeat-grievances/slice-01-unread-source.md
+---
+status: ready
+tests: acceptance/test_042_01.py
+---
+
+# 042-01: Fix: an unreadable source keeps its open findings
+
+## Acceptance Criteria
+
+1. When `gh issue list` fails, the open issue findings stay in `inbox.jsonl` and `inbox.md`.
+2. The same holds for CI findings when `gh run list` fails, and commit findings when `git log` fails.
+3. Unparseable output from a source counts as a failure.
+4. A finding kept this way is not dispatched, by `run` or by a later `dispatch`, and stays `open`.
+5. Once the source answers again and still lists it, it can be dispatched.
+6. A successful answer that no longer lists an open finding evicts it, also a successful empty list, and also
+   while another source is failing.
+
+=== docs/specs/042-heartbeat-grievances/slice-02-inbox-view.md
+---
+status: ready
+tests: acceptance/test_042_02.py
+---
+
+# 042-02: Fix: `inbox.md` follows dispatch
+
+## Acceptance Criteria
+
+1. After `dispatch`, `inbox.md` shows each handled finding's new status (`[passed]`, `[tried]`) and no `[open]` for it.
+2. Its lifecycle counts match `inbox.jsonl`.
+3. Its "Source status" section still says what the last discovery found, including a skipped source.
+4. A finding that was not dispatched (`--max-candidates`) still shows `[open]`.
+
+=== docs/specs/042-heartbeat-grievances/slice-03-oracle-backup.md
+---
+status: ready
+tests: acceptance/test_042_03.py
+---
+
+# 042-03: Fix: `--force` keeps a copy of the old `oracle.sh`
+
+## Acceptance Criteria
+
+1. `scaffold.py <target> --force` over an existing `oracle.sh` first copies it, byte for byte and with its mode, to
+   `.servo/backups/oracle.sh.1`, then writes the new one.
+2. It prints the backup's path.
+3. Later runs write `.2`, `.3`, …: one past the highest number there. No backup is ever overwritten.
+4. With no `oracle.sh`, no backup is made. Without `--force` the refusal is unchanged and makes none.
+5. If the backup cannot be written, the command exits non-zero and `oracle.sh` is unchanged.
+6. The required-policy refusal is unchanged and makes no backup.
+
+=== docs/specs/042-heartbeat-grievances/slice-04-daily-ceiling.md
+---
+status: ready
+tests: acceptance/test_042_04.py
+---
+
+# 042-04: A daily spend ceiling across wake-ups
+
+Every dispatched loop, from `run` or `dispatch`, appends a line to `.servo/triage/spend.jsonl`:
+`{"dispatched_at": "<ISO-8601 with offset>", "cost_usd": <number>}`, whether or not a ceiling is set.
+A Copilot loop writes no line: it has no USD cost, and none is made up (ADR-0048).
+
+## Acceptance Criteria
+
+1. `run --daily-cost-ceiling 2` counts the lines of the last 24 hours: with 1.50 spent 23 hours ago the loop gets
+   `--cost-ceiling 0.5`; spent 25 hours ago it gets `2`.
+2. A loop gets the smaller of what is left of `--cost-ceiling` and of the daily ceiling.
+3. Spend from earlier wake-ups and from `dispatch` adds up. Once used, `run` dispatches nothing, exits 0, leaves
+   candidates `open` and says `daily cost ceiling` on stderr.
+4. With 1.99 of 2 spent a loop is dispatched; with 1.995 none is.
+5. `0`, a negative, `nan`, `inf` or a non-number is a usage error (exit 2). So is the flag with `--host copilot`.
+6. A missing `spend.jsonl` counts as 0. A line that is not JSON, lacks a time with offset, or has a cost that is not a
+   finite number of 0 or more makes a `run` with the flag exit 2 and dispatch nothing.
+7. Without the flag, earlier spend does not limit a pass (ADR-0012).
+8. If the line cannot be written, the pass stops after that loop and exits 2. A time in the future counts.
+
+=== docs/specs/042-heartbeat-grievances/slice-05-broke-again.md
+---
+status: draft
+tests: acceptance/test_042_05.py
+needs: 042-06
+---
+
+# 042-05: A passed CI finding comes back when it breaks again
+
+Waits for ADR-0049 to be accepted.
+
+## Acceptance Criteria
+
+1. A `passed` CI finding with a failed `push` or `schedule` run created after its `outcome.dispatched_at` becomes `open`, and `run`
+   dispatches it again.
+2. With only runs created before or at that time it stays `passed`.
+3. A run with no readable `createdAt` does not reopen it.
+4. `tried` and `skipped` CI findings, and `passed` issue findings, stay as they are.
+5. A reopened finding that was not yet dispatched is never evicted: it keeps `attempts` and `outcome`, also when
+   `gh` no longer lists its run.
+
+=== docs/specs/042-heartbeat-grievances/slice-06-duplicate-ci.md
+---
+status: ready
+tests: acceptance/test_042_06.py
+---
+
+# 042-06: Fix: one finding per workflow and branch
+
+## Acceptance Criteria
+
+1. Several failed runs of one workflow on one branch make one record in `inbox.jsonl`, holding the evidence of
+   the latest `push` or `schedule` run by `createdAt`, whatever order `gh` lists them in. A newer run of another event
+   does not hide it. With no `push` or `schedule` run, the latest run is used. A missing `createdAt` counts as oldest.
+2. `run` dispatches it once.
+3. An inbox that already holds two records for one finding, one handled and one `open`, has one after `discover`,
+   with the handled status, `attempts` and `outcome`, and it is not dispatched again.
+4. Of two handled records for one finding, the one with the later `outcome.dispatched_at` survives, with the higher
+   `attempts`. `dispatch` on a duplicated inbox, without a `discover` first, also dispatches a finding at most once.
+5. Different workflows or branches stay separate findings.
+
+=== docs/specs/042-heartbeat-grievances/spec.md
+---
+status: draft
+---
+
+# 042: Heartbeat grievances
+
+## Why
+
+A month of hourly heartbeats on a real project: open issues vanished when GitHub was unreachable, `inbox.md`
+showed `open` for handled findings, `--force` destroyed a tuned `oracle.sh`, a $2 limit became nearly $8 overnight,
+and a second CI breakage was ignored. Planning also found that several failed runs of one workflow are dispatched
+once each, leaving a copy `open`.
+
+## Slices, in order
+
+0. `042-06` Fix: one finding per workflow and branch (build first).
+1. `042-01` Fix: a source that cannot be read keeps its open findings.
+2. `042-02` Fix: `inbox.md` follows dispatch.
+3. `042-03` Fix: `--force` keeps a copy of the old `oracle.sh`.
+4. `042-04` A daily spend ceiling across wake-ups.
+5. `042-05` A passed CI finding comes back when it breaks again (**draft**: needs ADR-0049).
+
+## Choices made
+
+- ADR-0012 stays: `--cost-ceiling` still bounds one pass. The cross-wake limit is a new, opt-in `--daily-cost-ceiling`
+  over a rolling 24 hours. A scheduler has to pass it.
+  Its `spend.jsonl` is separate from the inbox because a re-dispatch overwrites `outcome.cost_usd` and eviction can
+  drop records. The pass ceiling still reads the inbox, as ADR-0012 says.
+- ADR-0010's eviction rule is read as being about signals that disappeared. A source that could not be read says
+  nothing about its signals. Kept findings are not dispatched until seen again, as its candidate set requires.
+- `--force` still replaces `oracle.sh`; it saves a copy first. Edits are not merged into the new file.
+
+## Where it ends (not included)
+
+| Case | What happens |
+|---|---|
+| Copilot AI credits across wake-ups | `--daily-cost-ceiling` is refused with `--host copilot` |
+| A fresh checkout on every wake-up (e.g. GitHub Actions without persisted `.servo/`) | the daily ceiling sees no earlier spend |
+| Two checkouts of one repository | each has its own ceiling |
+| The last loop overshoots by its final turn | as today (ADR-0012) |
+| A loop that dies without reporting its cost | counts as 0, as today |
+| The heartbeat is killed between a loop and writing its spend | that spend is not counted |
+| A source that answers successfully but truncated (over 50 issues, 20 runs) | unlisted findings are evicted, as today |
+| Recovering an `oracle.sh` already overwritten | not possible from servo; try `git log -- oracle.sh` |
+| Hand edits to `.servo/refinement-todo.md` or `install.json` under `--force` | overwritten, as today |
+
+## For the builder
+
+`pyproject.toml` does not collect `acceptance/`; run `python3 -m pytest acceptance` as well. Whoever builds the last of
+the six slices adds `"acceptance"` to `testpaths`. Update the heartbeat and scaffold-init `SKILL.md` to match, and
+regenerate committed host packages if the repository's checks ask for it (ADR-0028).
+
