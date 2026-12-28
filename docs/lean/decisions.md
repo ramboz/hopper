@@ -1,6 +1,6 @@
 # Decisions, and which of them hold
 
-Every decision, one line each. The files are in [docs/decisions/](../decisions/) and are not edited. Where a file's
+Every decision, one line each. The files are in [docs/decisions/](../decisions/) and keep their text. Where a file's
 status says something else, this list counts.
 
 New decisions continue the numbering from 0008.

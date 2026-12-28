@@ -27,7 +27,7 @@ plan), a local git worktree as the sandbox.
   [ADR-0003](../../decisions/adr-0003-publish-passed-runs-as-drafts.md)).
 - Scheduling: a host schedule calls hopper (a recipe comes in a later spec).
 - Reclaiming stale claims, budget allocation, several workers, other hosts, sandbox
-  backends (see the release plan of that time cutline).
+  backends (see the cutline of the release plan of that time).
 
 ## Depends on
 
