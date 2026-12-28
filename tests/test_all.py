@@ -349,8 +349,8 @@ def test_the_status(busy):
     assert out.splitlines() == [
         "001-01: stuck. tries: 2, $0.50. changes servo.json, which no worker may",
         "  next: to have it tried again, delete the branch hopper/001-01",
-        "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1",
-        "  next: merge it; to have it tried again, delete the branch hopper/001-02",
+        "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1. GitHub doesn't say how the other checks are",
+        "  next: look at the checks on GitHub; to have it tried again, delete the branch hopper/001-02",
         "001-03: not started. waits for 001-01",
         "001-04: claimed by another computer",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",

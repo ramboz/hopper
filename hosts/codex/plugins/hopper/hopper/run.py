@@ -18,7 +18,8 @@ from urllib.parse import quote
 from hopper import walls, worker
 from hopper.description import beginning, harmless, hidden, readable
 from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
-from hopper.project import CLAIMS, GitHub, Project, check_limit, gh_command, last_line, run, tries
+from hopper.project import (CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
+                            tries)
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
@@ -517,15 +518,22 @@ class Hopper:
     def finish(self, piece, state):
         """Both are green. The owner merges, or GitHub if main says so now and there was a review."""
         self.project.read()
+        other = None
         for n in range(5):  # GitHub may need a moment to see the status
             sleep(PAUSE * bool(n))
             try:
                 self.github.gh("pr", "ready", state.pr)
                 if state.reason or self.project.settings["merge"] == "owner":
+                    for again in range(5):  # one that still runs may end in a moment
+                        sleep(PAUSE * bool(again))
+                        if not (self.github.others(state.pr) or "").startswith((RUNNING, SILENT)):
+                            break
                     return self.log.add("ready", piece.id, state.tries, reason=state.reason)
                 seen = self.github.pull(state.pull)[1]
                 if seen == "behind" and self.update(piece.id, state):
                     return None
+                if seen != "dirty" and (other := self.all_green(state)):
+                    break
                 why = TROUBLE.get(seen, f"it says `{seen}`")
                 if seen in ("clean", "has_hooks", "unstable"):  # asked first, as GitHub lets some admins merge what is blocked
                     if self.github.check(state.heads[-1])[1] != "success":
@@ -539,8 +547,22 @@ class Hopper:
                 why = e
         else:
             raise Stop(f"GitHub refuses it: {why}")
+        if other:
+            raise Stop(other)
         self.done("merged", piece, state.tries, "merged")
         self.project.push("", piece.id, f"--force-with-lease={CLAIMS}{piece.id}:{state.heads[-1]}")  # GitHub may have been faster
+
+    def all_green(self, state):
+        """None once all checks are green in two looks, as GitHub may list a job only when the one before it has ended. Or what is wrong."""
+        patient = not (state.waits or "").startswith((RUNNING, SILENT))  # else an earlier run has waited long enough
+        green = 0
+        for n in range(POLLS):
+            sleep(PAUSE * bool(n))
+            other = self.github.others(state.pr)
+            green = 0 if other else green + 1
+            if green == 2 or (other and (other.startswith(FAILED) or not patient)):
+                break
+        return other
 
     def stuck(self, piece, state):
         if state.pull:
@@ -563,8 +585,15 @@ class Hopper:
             tip, (how, trouble) = project.claims.get(slice_id), asked.get(slice_id, (None, None))
             costs = [(e["counts"], e["cost"]) for e in self.log.runs(events) if e["slice"] == slice_id]
             why, then = state and (state.waits or state.reason), f"to have it tried again, delete the branch hopper/{slice_id}"
+            if why and why.startswith(CHECKS):  # that was then: GitHub is asked again
+                why = state.reason
+            other = None
+            if state and state.step in ("reviewed", "ready") and not how and tip in state.heads and slice_id not in project.done:
+                other = self.github.others(state.pr)
             if trouble in TROUBLE and not how and state.step not in ("stopped", "stuck") and not any(x in (why or "") for x in (TROUBLE[trouble], TROUBLE["dirty"])):
                 why = f"{why}; {TROUBLE[trouble]}" if why else TROUBLE[trouble]
+            if other:
+                why = f"{why}; {other}" if why else other
             if state and ("merged" in (state.step, how) or slice_id in project.done):
                 what, why, then = "merged", None, None
             elif not tip or slice_id in project.done:
@@ -575,7 +604,7 @@ class Hopper:
             elif how or state.step in OVER:
                 what = OVER[how or state.step]
                 if not how and state.step == "ready":
-                    then = f"{self.advice(state, trouble, slice_id in due[:1])}; {then}"
+                    then = f"{self.advice(state, trouble, slice_id in due[:1], other)}; {then}"
             elif slice_id not in ready:
                 what, then = "not finished", f"hopper goes on when it is `ready` on {project.branch} again; {then}"
             else:
@@ -583,18 +612,21 @@ class Hopper:
                     first = "brings it up to date, and " * (trouble == "behind" and not state.reason)
                     what, then = ("not finished", f"the next `hopper run` {first}goes on") if free else ("being built or reviewed", None)
                     then = f"{then} when that is done" if then and AGAIN in (why or "") else then
+                    if free and (other or "").startswith(FAILED) and trouble not in TROUBLE and not state.reason and project.settings["merge"] == "auto":
+                        then = "look at that check: the next `hopper run` goes on once it has passed"
             row = {"slice": slice_id, "state": what, "reason": why, "next": then, "tries": state.tries if state else 0,
                    "pr": state and state.pr, "cost_usd": round(sum(x for x, _ in costs), 4),
                    "cost_known": None not in {x for _, x in costs}}
             rows += [row] if what != "not started" or why else []
         return rows
 
-    def advice(self, state, trouble, first):
+    def advice(self, state, trouble, first, other):
         """What comes next for a pull request that waits for the owner."""
         if trouble == "dirty" or TROUBLE["dirty"] in (state.waits or ""):
             return "solve the conflict"
         if trouble != "behind":
-            return "merge it"
+            looks = {FAILED: "look at that check", RUNNING: "wait for that check", SILENT: "look at the checks on GitHub"}
+            return next((then for begin, then in looks.items() if (other or "").startswith(begin)), "merge it")
         if state.reason:
             return "bring it up to date yourself, as it has passed without a review"
         return "the next `hopper run` brings it up to date, and has it checked and reviewed again" if first else (

@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_06.py
 needs: [007-03, 007-08]
 ---
@@ -49,3 +49,15 @@ with 171 checks. gauge judges the same answer by the same rules (gauge's slice 0
 - `test_the_status` in `tests/test_all.py` has a slice that waits for the owner, and a `gh` that isn't there. It gets the third reason and its advice. No other test of today has to change, but `test_the_size`: see "Size" in the [spec](spec.md#size).
 - `acceptance/test_007_01.py` allows for this slice already: `hopper status` without a `gh` that works keeps what the log knows of a slice, but its reason and its advice may be those of 2 and 4.
 - README.md says it where it explains `merge`, and under "Honest limits" where it says that hopper merges nothing whose check isn't green. `docs/architecture.md` says it in step 8.
+
+## Notes
+
+Where the slice was silent:
+
+- A reason about checks that the log has from an earlier run is left out of `status`, which gives what GitHub says now.
+- The checks aren't asked for where somebody else has pushed to the branch: servo's results aren't for that commit.
+- Of two runs of a check with the same start time, the worse one counts.
+- With a conflict, `auto` doesn't wait for the checks: nothing could be merged.
+- "An earlier run has waited" means that it ended on a check that ran or on no answer. After a failed check, a later run waits again if one runs.
+- What GitHub says of merging is asked before the wait. If it refuses the merge, hopper asks again. It isn't asked once more in between, as that is one more call in every merge.
+- With `"merge": "owner"`, a pull request with a failed check still counts as one that can be merged, so hopper brings no other one up to date meanwhile.
