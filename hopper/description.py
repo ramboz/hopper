@@ -3,11 +3,12 @@
 import re
 
 # After each of these goes a space: GitHub, release-please or Git would take it, with what follows, for more than words.
-ACTIVE = re.compile(
+# One pattern after the other: what one match takes, the same pattern doesn't look at again.
+ACTIVE = [re.compile(pattern) for pattern in (
     r"<(?=[^\W\d_]|[/!?])|&(?=#[0-9]|#[xX][0-9a-fA-F]|[a-zA-Z][a-zA-Z0-9]*;)|!(?=\[)|\](?=[(:])|#(?=[0-9])"  # tags, entities, links, issues
-    r"|(?i:GH-|/issues/|/pull/|/discussions/)(?=[0-9])|\[(?=(?i:skip ci|ci skip|no ci|skip actions|actions skip)\])|BEGIN_|END_"
-    r"|(?:(?<=\w)-\w+|(?<=[A-Z]) [A-Z]+)(?=:| #)"  # a trailer
-    r"|(?:\A|\n[ \t]*\n)[ \t]*[a-z]+(?:\([^()\n]*\))?!?(?=:)")  # a conventional commit
+    r"|(?i:GH-|/issues/|/pull/|/discussions/)(?=[0-9])|\[(?=(?i:skip ci|ci skip|no ci|skip actions|actions skip)\])|BEGIN_|END_",
+    r"(?:(?<=\w)-\w+|(?<=[A-Z]) [A-Z]+)(?=:| #)",  # a trailer
+    r"(?:\A|\n[ \t]*\n)[ \t]*[a-z]+(?:\([^()\n]*\))?!?(?=:)")]  # a conventional commit
 
 
 def hidden(text):
@@ -29,7 +30,10 @@ def readable(text):
 
 def harmless(text):
     """`readable` text, as it may stand in a pull request and in a commit."""
-    return ACTIVE.sub(r"\g<0> ", hidden(text))
+    text = hidden(text)
+    for pattern in ACTIVE:
+        text = pattern.sub(r"\g<0> ", text)
+    return text
 
 
 def beginning(text):

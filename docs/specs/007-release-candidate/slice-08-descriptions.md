@@ -112,3 +112,5 @@ A reviewer that believes it all the same can't be ruled out. With `"merge": "own
 - **The size** is 1311 lines, so the limit is 1400 now, as the spec says.
 - **The decision's file** is the changed one named `adr-<number>-…`, with the number as servo's check gives it. This was tried with the stand-in for servo only.
 - `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` failed where this was built: `prove.py` may not write to `/tmp` there.
+- **The patterns of 5 run in three passes**: the signs, then a trailer, then a conventional commit. In one pass, what one had taken, such as a scope, was not looked at again.
+- **A second try.** The first was refused for that. Nobody has reviewed this one here: no agent could be started. servo reviews it after the push.
