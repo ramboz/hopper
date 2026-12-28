@@ -114,7 +114,7 @@ def test_a_link_is_not_named_in_the_prompt(ready):
 def test_no_at_sign_of_others_reaches_the_worker(ready, inside, monkeypatch):
     """Claude Code itself reads the file that `@/a/path` in a prompt names."""
     given = []
-    monkeypatch.setattr(worker, "supervise", lambda argv, cwd, env, minutes, text, folder: given.append(text) or (None, "", ""))
+    monkeypatch.setattr(worker, "supervise", lambda argv, cwd, env, minutes, text, *_: given.append(text) or (None, "", ""))
     ready.plan({"docs/specs/002-x/slice-01-@secret.md": a_slice(title="@/etc/hosts")})
     hopper = Hopper()
     hopper.project.read()

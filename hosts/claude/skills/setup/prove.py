@@ -28,7 +28,7 @@ from types import SimpleNamespace
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from hopper import project, walls, worker  # noqa: E402
+from hopper import browser, project, walls, worker  # noqa: E402
 from hopper.log import NotStarted, Stop  # noqa: E402
 from hopper.run import servo  # noqa: E402
 
@@ -160,11 +160,15 @@ def rehearse(copy, place, wanted, rules, name):
     commands["the acceptance test"] = rules["run_tests"].replace("{report}", str(out / "report.xml")).replace("{files}", name)
     for n, command in enumerate(commands.values()):
         (out / f"{n}.sh").write_text(command + "\n")
+    if wanted["test_environment"].get("browser"):
+        print(f"{'':<7}they get the browser of `test_environment`")
     started = {}
     server = stand_in({what: f"/bin/sh {out}/{n}.sh > {out}/{n}.out 2>&1; echo $? > {out}/{n}.code" for n, what in enumerate(commands)}, started)
     argv, env = walls.command(clone, temp, wanted["model"], 0.01, wanted["hosts"], worker.find_plugin(), wanted["tools"], wanted["local_servers"])
-    env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", ANTHROPIC_API_KEY="stand-in")
-    code, said, errors = worker.supervise(argv, clone, env, wanted["minutes"], "Run the checks.", clone)
+    found = browser.program(wanted)
+    helper, more = browser.start(found, wanted, place, temp)
+    env.update(more, ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}", ANTHROPIC_API_KEY="stand-in")
+    code, said, errors = worker.supervise(argv, clone, env, wanted["minutes"], "Run the checks.", place, helper)
     server.shutdown()
     for n, what in enumerate(commands):
         last = out / f"{n}.code"

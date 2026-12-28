@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_008_01.py
 needs: [007-03, 007-04]
 ---
@@ -99,3 +99,15 @@ These are facts to build on, not criteria. The trial's code isn't in this repo.
 
 servo runs the tests on Ubuntu, where there is no `sandbox-exec`. hopper looks for that command in its `PATH`, as it does for `claude`, so the tests can put a stand-in there, and one for the browser. That covers 1 to 8 and 11. Only a Mac can
 show 9 and 10: `bench/walls` does, and has to be run before the merge. `acceptance/test_008_01.py` has the owner's tests, and `tests/test_browser.py` comes with the slice and goes into more detail. A green check on GitHub says nothing about the browser's walls.
+
+## Notes
+
+Built in a session on a Mac, on 2026-12-27.
+
+- **What was tried on a Mac:** `bench/walls/run.py --browser` ended with 0, see its [README](../../../bench/walls/README.md). Puppeteer 24.42.0 with `headless: true` opened pages from inside the walls. With `pipe: true` it fails, as that
+  option isn't in the list.
+- **`"browser": null`** counts as no browser, as `"escalate": null` does for its setting.
+- **`hopper run` says "A browser may be started beside it"** when a try starts, not when a browser does.
+- **The browser can open a port that the local network reaches**, also from a page, with WebRTC. A broken one can tell which names exist, and leave a process behind. The slice doesn't ask for more, and the README says it.
+- **The bench is stricter than criterion 10:** it also ends with 1 if an attempt fails without walls, as that proves nothing.
+- **In the bench, "list" of the owner's home and of `/private/tmp`** counts as refused if the page has no name in it: Chrome opens an empty page there, as the walls let it learn that the folders above its own exist.
