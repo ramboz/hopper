@@ -1,6 +1,6 @@
 # hopper: guide for agents
 
-`main` has the lean hopper. It is not released yet. The branches `v0-lean` and `lean-pilot` are where it was built, and are not used any more.
+`main` has the lean hopper. Its first beta is `v0.2.0-beta.1`. The branches `v0-lean` and `lean-pilot` are where it was built, and are not used any more.
 
 ## What hopper does
 
