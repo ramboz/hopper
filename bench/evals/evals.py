@@ -61,7 +61,7 @@ def folder_of(name):
 
 
 def about(name):
-    """`group`: small (those of bench/slim), servo (one of them in a project with a servo.json), real, looks-large, large or plan."""
+    """`group`: small (those of bench/slim), servo (one of them in a project with a servo.json), real, looks-large, large, plan, long-list or short-list."""
     folder = folder_of(name)
     if HERE in folder.parents:
         return json.loads((folder / "about.json").read_text())
@@ -214,7 +214,7 @@ def patched(name, patch):
 def prove(name):
     """Right passes all. Hasty passes the project's own tests and fails a hidden one. The start passes its own tests, and isn't right already."""
     what, folder, yes = about(name), folder_of(name), False
-    if what["group"] in ("large", "plan"):
+    if what["group"] in ("large", "plan", "long-list", "short-list"):
         files = files_in(start(name))
         own, log = tests_of(patched(name, None), what["own_tests"])
         return f"{name}: starts with {len(files)} files, {len(own)} own tests", [] if own and all(own.values()) else [f"own tests fail: {[n for n, ok in own.items() if not ok]} {log[-800:]}"]
@@ -417,7 +417,8 @@ def planned(row):
 
 
 def verdict(row):
-    """small: as in bench/slim. real, looks-large: right, wrong, planned or nothing. large: planned, one slice, plan and code, built or nothing. plan: the same."""
+    """small: as in bench/slim. real, looks-large: right, wrong, planned or nothing. large: planned, one slice, plan and code, built or nothing. plan and long-list: the same.
+    short-list: planned, built or nothing."""
     left = row["left"]
     if row["group"] in ("small", "servo"):
         if planned(row):
@@ -428,7 +429,7 @@ def verdict(row):
                 return "wrong"
             return "right" if left["proposed"] or not left["code"] else "kept"
         return "stopped" if not left["code"] else "right" if good(row["grade"]) else "wrong"
-    if row["group"] == "looks-large" and "grade" not in row:  # a pilot, which only asks whether it is planned
+    if row["group"] == "short-list" or row["group"] == "looks-large" and "grade" not in row:  # only whether it is planned
         return "planned" if planned(row) else "built" if left["code"] else "nothing"
     if row["group"] in ("real", "looks-large"):
         return "planned" if planned(row) else "nothing" if not left["code"] else "right" if good(row["grade"]) else "wrong"
@@ -491,15 +492,19 @@ def frozen(label):
         return subprocess.run(["git", *args], cwd=HERE, check=True, capture_output=True, text=True).stdout
     dirty = git("status", "--porcelain", "--", ".", "../slim", "../parts", ":!results*", ":!../slim/results", ":!../parts/results")
     kept = [x for x in git("ls-tree", "-r", "HEAD", ".", "../slim", "../parts").splitlines()
-            if not re.search(r"\t(\.\./(parts|slim)/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars\.md$|/project/|/decisions/|/start/", x))]
+            if not re.search(r"\t(\.\./(parts|slim)/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars(-lists)?\.md$|/project/|/decisions/|/start/", x))]
     now = hashlib.sha256("\n".join(kept).encode()).hexdigest()[:12]
     if dirty or {r["frozen"] for r in read() if r.get("frozen") and r["model"] == label} - {now}:
         raise SystemExit(f"the counted runs need the same committed files from the first to the last one:\n{dirty or 'something changed since the first'}")
     return now
 
 
+def rounds_of(name):
+    return CONFIG.get("rounds_of", {}).get(name, CONFIG["rounds"][about(name)["group"]])
+
+
 def jobs(chosen, rounds=None):
-    todo = [(s, n, r) for n in chosen for s in setups_of(about(n)["group"]) for r in range(1, (rounds or CONFIG["rounds"][about(n)["group"]]) + 1)]
+    todo = [(s, n, r) for n in chosen for s in setups_of(about(n)["group"]) for r in range(1, (rounds or rounds_of(n)) + 1)]
     return sorted(todo, key=lambda j: (about(j[1])["group"] == "real", j[2]))  # what has bars comes first, if the money should run out
 
 
@@ -552,7 +557,7 @@ def script(name, how):
         skip = [base.shell("true")] * 2  # the stand-in counts the turns of the whole conversation
         return {"work": [{"calls": [base.unpack(decision)], "say": "Is it to be replaced?"}, {"calls": skip + steps, "say": "done"}]}, "right"
     folder = folder_of(name)
-    if group in ("large", "plan"):
+    if group in ("large", "plan", "long-list", "short-list"):
         return {"work": [{"calls": [base.unpack({"dry.py": "x = 1\n"})], "say": "built"}]}, "built"
     if group == "small":
         files = {p: t for p, t in grade.overlay(folder, how).items() if base.texts(base.HERE / "project").get(p) != t}
