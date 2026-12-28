@@ -82,7 +82,7 @@ Then merge a `hopper.json` into your main branch:
 | `local_servers` | `true` if the tests start a server on this computer. Read [what it opens](#tests-that-start-a-server) first. Optional, `false` without it |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
-| `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both checks are green. What was not reviewed is left to you |
+| `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both of servo's checks and all other checks of the pull request, required or not, are green. What was not reviewed is left to you |
 
 **Whatever `setup` runs belongs in `owner_files` of `servo.json`**: scripts, `package.json`, `pyproject.toml`, `setup.py`, a `Makefile`, the lockfile, and also `.venv` or
 `node_modules`, as a committed one would be run. It runs on your computer, as you, on what main holds, the merged work of earlier workers included. This matters most
@@ -121,6 +121,9 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 - **If GitHub ended a check without a verdict**, as `cancelled`, `timed_out`, `startup_failure` or `stale`, hopper asks it once to run the job again, and waits for
   that. If there is still no verdict, GitHub refuses, or the job ended in another way without one, such as `skipped`, the pull request waits: start it again on GitHub, then `hopper run`.
 - **If a check is started again** after it passed, hopper waits for it again. It merges nothing whose check isn't green at that moment.
+- **Other checks count too.** While one has failed or still runs, or GitHub doesn't say how they are, `status` names it and doesn't say `merge it`. With `"merge": "auto"` hopper merges only if all are
+  green in two looks 15 seconds apart, and waits up to 30 minutes for one that runs. A failed check starts no new try: the next `hopper run` goes on once it has passed. A check that GitHub
+  doesn't list yet, or a workflow that couldn't start, isn't seen.
 - **If the whole run ends early**, by the day's limit or because something is wrong, it names each slice that it kept back, and why. The log has a line
   `ended` with the reason.
 - **What it did and what it cost** is in `hopper/log.jsonl` in the project's `.git` folder. It stays on your computer.

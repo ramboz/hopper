@@ -221,6 +221,28 @@ def gh_command():
         raise Stop(f"$HOPPER_GH can't be read: {e}") from None
 
 
+# Why a pull request with both of servo's results isn't to be merged yet. Each of the three begins a reason.
+FAILED, RUNNING, SILENT = "a check has failed: ", "a check hasn't ended: ", "GitHub doesn't say how the other checks are"
+CHECKS = (FAILED, RUNNING, SILENT)
+GREEN = ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
+def one_check(x, n):
+    """Its name, which others it replaces, how new it is, and how it is: 0 green, 1 still runs, 2 has failed."""
+    if x["__typename"] == "CheckRun":
+        name, ended, start = x["name"], x["status"] == "COMPLETED", x.get("startedAt") or ""
+        group, when = x.get("workflowName") or "", (not ended and start in ("", "0001-01-01T00:00:00Z"), start)
+        how = 1 if not ended else 0 if x["conclusion"] in GREEN else 2
+    elif x["__typename"] == "StatusContext":
+        name, group, when = x["context"], n, ()  # a status replaces none
+        how = 0 if x["state"] in GREEN else 1 if x["state"] in ("PENDING", "EXPECTED") else 2
+    else:
+        raise ValueError(x["__typename"])
+    if not isinstance(name, str):
+        raise ValueError(name)
+    return (name, group), (when, how)
+
+
 class GitHub:
     """Pull requests, through the REST API with the owner's `gh`."""
     def __init__(self, url):
@@ -242,6 +264,23 @@ class GitHub:
         pull = self.api("GET", f"/pulls/{number}")
         how = None if pull["state"] == "open" else "merged" if pull.get("merged") else "closed"
         return how, "dirty" if pull.get("mergeable") is False else pull.get("mergeable_state")
+
+    def others(self, pr):
+        """What stands in the way among all checks of a pull request, or None if all are green. What isn't known is no pass."""
+        newest, unread = {}, True
+        with suppress(Stop, ValueError, KeyError, TypeError):
+            found = json.loads(self.gh("pr", "view", pr, "--json", "statusCheckRollup"))["statusCheckRollup"]
+            unread = not found
+            for n, x in enumerate(found):
+                try:
+                    key, new = one_check(x, n)
+                    newest[key] = max(newest.get(key, new), new)  # of two that started together, the worse one
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    unread = True
+        for how, begin in ((2, FAILED), (1, RUNNING)):
+            if names := sorted({key[0] for key, new in newest.items() if new[1] == how}):
+                return begin + ", ".join(f"`{x}`" for x in names)
+        return SILENT if unread else None
 
     def closed(self, branch, commit):  # the numbers of its closed pull requests from this commit
         found = self.api("GET", f"/pulls?head={self.owner}:{branch}&state=closed")

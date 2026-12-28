@@ -15,7 +15,7 @@ has the picture of all four. What has been tried for real is in
 | 5 | Take the commits over. Refuse secrets, changes to the owner's files, and changes to `.claude/`, `.mcp.json`, `.github/`, `servo.json` or `hopper.json`. Then push, and open a draft pull request. Its text is the worker's last message, marked as unchecked, with what could hide, load, close or order something taken out of effect. Without a usable message it shows how the slice or the decision begins | hopper |
 | 6 | Run the check `servo` on GitHub. When it passes, hopper calls `servo review`, which sets `servo-review` | servo |
 | 7 | If either fails, start a second worker with the reasons. If that fails too and `hopper.json` has `escalate`, that stronger model gets two more tries. After the last one, label the pull request `stuck` and go on | hopper |
-| 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green | owner |
+| 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green, and so are all other checks of the pull request, required or not, in two looks at least 15 seconds apart. `status` and the end of `run` ask for those checks too, and don't say `merge it` unless all are green | owner |
 
 [Spec 004](specs/004-unattended-run/spec.md) has the exact rules: what counts as the next slice, what is refused, and what happens when hopper is killed halfway.
 

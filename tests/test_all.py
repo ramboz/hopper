@@ -121,13 +121,13 @@ def test_one_that_does_not_come_through_does_not_end_the_run(ready, act, state):
 
 # 3. hopper is killed.
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("n", range(3, 16))
+@pytest.mark.parametrize("n", range(3, 17))
 def test_killed_as_it_talks_to_github(ready, n, when):
     ready.setting(merge="auto")
     (ready.bin / "kill-at").write_text(f"{n} {when}")
     first = ready.start("run")
     first.communicate(timeout=60)
-    assert first.returncode == (-signal.SIGKILL if n < 15 else 0)  # 15 is one more than it needs
+    assert first.returncode == (-signal.SIGKILL if n < 16 else 0)  # 16 is one more than it needs
     (ready.bin / "kill-at").unlink()
     ready.run()
     assert git("show", "main:code.py", cwd=ready.bare) == "x = 1"
@@ -349,8 +349,8 @@ def test_the_status(busy):
     assert out.splitlines() == [
         "001-01: stuck. tries: 2, $0.50. changes servo.json, which no worker may",
         "  next: to have it tried again, delete the branch hopper/001-01",
-        "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1",
-        "  next: merge it; to have it tried again, delete the branch hopper/001-02",
+        "001-02: waiting for the owner. tries: 1, $0.35. https://github.example/pull/1. GitHub doesn't say how the other checks are",
+        "  next: look at the checks on GitHub; to have it tried again, delete the branch hopper/001-02",
         "001-03: not started. waits for 001-01",
         "001-04: claimed by another computer",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
