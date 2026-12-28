@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_07.py
 needs: 007-08
 ---
@@ -25,3 +25,8 @@ takes care of that. For a heading that begins with a code word, a quote, a digit
 
 - **This is a fix**, so servo wants a changed test in `tests/` that fails on main's code. `test_the_title_of_a_pull_request` in `tests/test_try.py` has four titles that begin with `JSON`, `GitHub`, `S3` or a code word: they get `slice: `.
   No other test of today has to change.
+
+## Notes
+
+- `slice: ` doesn't count as part of the heading when a long title is cut. Otherwise a long first word would be dropped whole, and the title would be `slice:…`.
+- A first letter is made small as before, and then looked at: `Über uns` becomes `slice: über uns`.

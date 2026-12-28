@@ -437,8 +437,8 @@ def test_the_draft(ready):
 @pytest.mark.parametrize("title,wanted", [
     ("Fix the total", "fix(x): the total"), ("fix: the total", "fix(x): the total"), ("Fix: Paths of the owner", "fix(x): paths of the owner"),
     ("Fixed prices", "feat(x): fixed prices"), ("Fix-ups are kept", "fix(x): fix-ups are kept"), ("Fix", "fix(x): fix"),
-    ("A discount", "feat(x): a discount"), ("Fix JSON as output", "fix(x): JSON as output"), ("GitHub is asked once", "feat(x): GitHub is asked once"),
-    ("S3 as a store", "feat(x): S3 as a store"), ("`Total` is a number", "feat(x): `Total` is a number"), ("Read JSON", "feat(x): read JSON"),
+    ("A discount", "feat(x): a discount"), ("Fix JSON as output", "fix(x): slice: JSON as output"), ("GitHub is asked once", "feat(x): slice: GitHub is asked once"),
+    ("S3 as a store", "feat(x): slice: S3 as a store"), ("`Total` is a number", "feat(x): slice: `Total` is a number"), ("Read JSON", "feat(x): read JSON"),
     ("feat: add a total", "feat(x): add a total"), ("Fix!: The total", "fix(x): the total"), ("fix(core): fix the total", "fix(x): the total"),
     ("Docs(readme)!: Explain it", "feat(x): explain it"), ("feat:", "feat(x): feat:"), ("Fix :", "fix(x): fix :"), ("Test::Unit is found", "feat(x): test::Unit is found")])
 def test_the_title_of_a_pull_request(inside, title, wanted):
@@ -456,6 +456,11 @@ def test_a_title_is_no_longer_than_github_takes(inside, stopped):
     for text, folder in (("many words " * 40, "x"), ("b" * 400, "x"), ("many words " * 40, "z" * 230)):
         long = title(text, folder)
         assert 200 < len(long) <= 256 and long.endswith("… (001-01)")
+
+
+def test_a_long_first_word_is_cut_behind_slice(inside):
+    title = Hopper().title(read_slice("docs/specs/001-x/slice-01-y.md", a_slice(title="`" + "b" * 400)))
+    assert title.startswith("feat(x): slice: `bbb") and title.endswith("b… (001-01)") and len(title) == 256
 
 
 def test_the_scope_of_a_title_is_the_specs_folder(world):
