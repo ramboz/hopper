@@ -18,7 +18,7 @@ from urllib.parse import quote
 from hopper import browser, walls, worker
 from hopper.description import beginning, harmless, hidden, readable
 from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
-from hopper.project import (CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
+from hopper.project import (CHECK, CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
                             tries)
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
@@ -456,12 +456,13 @@ class Hopper:
 
     def check(self, piece, state):
         job = ended = trouble = None
+        name = CHECK[0]
         head = state.heads[-1]
         old = state.reruns.get(head)  # the job that hopper asked GitHub to run again
         for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
             sleep(PAUSE * bool(n))
             with suppress(Stop):  # GitHub may be back in a moment
-                job, ended = self.github.check(head)
+                job, ended, name = self.github.check(head)
                 ended = None if job == old else ended  # for a moment GitHub shows only the old run
                 trouble = None if job else self.github.pull(state.pull)[1]
             if ended or trouble == "dirty":
@@ -470,31 +471,31 @@ class Hopper:
                 return
         if not ended and old and job == old:
             self.rerun(piece, state, 0)
-            raise Stop(f"GitHub hasn't started the job `servo` again: {AGAIN}")
+            raise Stop(f"GitHub hasn't started the job `{name}` again: {AGAIN}")
         if not ended:
             why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
-            raise Stop(f"the job `servo` hasn't ended, or there is none: {why}")
+            raise Stop(f"the job `{name}` hasn't ended, or there is none: {why}")
         if ended in NO_VERDICT and old is None:
-            return self.restart(piece, state, job, ended)
+            return self.restart(piece, state, job, ended, name)
         if ended not in ("success", "failure"):  # again, or skipped, say. GitHub does nothing more by itself
-            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict: {AGAIN}")
+            raise Stop(f"the job `{name}` ended as `{ended}`, which is no verdict: {AGAIN}")
         if ended == "success":
             return state.step == "reviewed" or self.done("checked", piece, state.tries, "the check has passed")
         reasons = None
         with suppress(Stop):
             reasons = self.github.refusals(job)
-        self.failed(piece, state.tries, reasons or "the check `servo` has failed, and its reasons can't be read. Run all that servo.json "
+        self.failed(piece, state.tries, reasons or f"the check `{name}` has failed, and its reasons can't be read. Run all that servo.json "
                     "names, and compare the work with the slice again")
 
-    def restart(self, piece, state, job, ended):
+    def restart(self, piece, state, job, ended, name):
         """Ask GitHub to run the job again, once for a commit. `drive` then waits for the new run."""
         self.rerun(piece, state, job)  # first: a hopper that is killed here mustn't ask a second time
         try:
             self.github.gh("api", "-X", "POST", f"{self.github.root}/actions/jobs/{job}/rerun")
         except Stop as e:
             self.rerun(piece, state, 0)
-            raise Stop(f"the job `servo` ended as `{ended}`, which is no verdict, and it can't be run again ({e}): {AGAIN}") from None
-        say(f"{piece.id}: the job `servo` ended as `{ended}`, which is no verdict: GitHub is asked to run it again")
+            raise Stop(f"the job `{name}` ended as `{ended}`, which is no verdict, and it can't be run again ({e}): {AGAIN}") from None
+        say(f"{piece.id}: the job `{name}` ended as `{ended}`, which is no verdict: GitHub is asked to run it again")
 
     def rerun(self, piece, state, job):
         """In the log as the last line once more, so that it stays the step, for gauge too."""

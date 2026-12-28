@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_009_01.py
 ---
 
@@ -13,3 +13,7 @@ tests: acceptance/test_009_01.py
 4. **Only a run of GitHub Actions counts,** under the new name as under the old.
 5. A project with the old name sees no change.
 6. **hopper's messages name the job as GitHub does,** such as ``the job `servo-tests-and-rules` hasn't ended``. If there is none, they say `servo`, as before.
+
+## Notes
+
+- hopper now asks GitHub for all checks of the commit, 100 at a time, and takes servo's from them. With one question for each name, it would ask twice as often.
