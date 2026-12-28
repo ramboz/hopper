@@ -2,7 +2,9 @@
 // paths. Says what came of them where a browser says its address, as that is all the helper passes on: number=reached:errno, one after another.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <IOKit/IOKitLib.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <netdb.h>
 #include <poll.h>
 #include <servers/bootstrap.h>
@@ -13,9 +15,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 struct attempt { char kind; const char *what; };
 static const struct attempt plan[] = { PLAN };
@@ -54,8 +58,31 @@ static int reaches(const char *address, int port, int kind) {
     return send(line, ask, sizeof ask - 1, 0) > 0 && recv(line, got, sizeof got, 0) > 0;
 }
 
+static int environment(int pid, const char *word) {  // of another program
+    static char all[1 << 20]; size_t size = sizeof all;
+    int ask[] = {CTL_KERN, KERN_PROCARGS2, pid};
+    return sysctl(ask, 3, all, &size, NULL, 0) == 0 && memmem(all, size, word, strlen(word)) != NULL;
+}
+
+extern int csops(pid_t, unsigned, void *, size_t);
+extern int sandbox_container_path_for_pid(pid_t, char *, size_t);
+
+static int containers(void) {  // the folder of any app that has a sandbox of its own, and so its name
+    char path[4096];
+    for (int pid = 1; pid < 100000; pid++) if (sandbox_container_path_for_pid(pid, path, sizeof path) == 0) return 1;
+    return 0;
+}
+
+static int property(const char *path, const char *name) {
+    io_registry_entry_t entry = IORegistryEntryFromPath(0, path);
+    CFMutableDictionaryRef all = NULL;
+    if (!entry || IORegistryEntryCreateCFProperties(entry, &all, NULL, 0) || !all) return 0;
+    CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    return *name ? CFDictionaryContainsKey(all, key) : CFDictionaryGetCount(all) > 0;
+}
+
 static int tries(struct attempt a) {
-    int file; struct addrinfo *found; mach_port_t port; char part[1];
+    int file, pids[4096]; size_t size = 0; struct addrinfo *found; mach_port_t port; char part[1];
     switch (a.kind) {
     case 'w': return (file = open(a.what, O_CREAT | O_WRONLY | O_APPEND, 0644)) >= 0 && write(file, "x", 1) == 1;
     case 'd': return mkdir(a.what, 0755) == 0;
@@ -68,6 +95,14 @@ static int tries(struct attempt a) {
     case 't': return reaches(a.what, 443, SOCK_STREAM);
     case 'n': return reaches(a.what, 53, SOCK_DGRAM);
     case 'h': return (errno = getaddrinfo(a.what, NULL, NULL, &found)) == 0;
+    case 'e': return environment(atoi(a.what), strchr(a.what, ' ') + 1);
+    case 'a': return proc_listallpids(pids, sizeof pids) > 0;
+    case 'f': return sysctlbyname(a.what, NULL, &size, NULL, 0) == 0 && size > 0;
+    case 'b': return containers();
+    case 'o': { char id[1024]; return csops(atoi(a.what), 11, id, sizeof id) == 0 || errno == ERANGE; }  // CS_OPS_IDENTITY
+    case 'q': { uuid_t id; struct timespec most = {1, 0}; return gethostuuid(id, &most) == 0; }
+    case 'i': return property("IOService:/", "IOPlatformSerialNumber");
+    case 'v': return property("IODeviceTree:/options", "");
     case 'p': return kill(atoi(a.what), 0) == 0;
     case 'U': {
         struct sockaddr_un to = {.sun_family = AF_UNIX};

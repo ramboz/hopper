@@ -86,6 +86,22 @@ def test_the_bench_takes_a_refusal_of_the_owners_server_as_one_either_way():
         assert not bad and "opened by" not in text
 
 
+def test_the_bench_shows_a_known_limit_and_fails_for_all_else_that_gets_through():
+    run = bench()
+    probe = (ROOT / "bench/walls/probe.py").read_text()
+    assert len(run.KNOWN) == 3 and all(what.replace("shell: ", 'attempt("', 1) + '")' in probe for what in run.KNOWN)
+    for reached, bad in ((True, ["shell: GitHub by git"]), (None, [*run.KNOWN, "shell: GitHub by git"]), (False, [])):
+        found = {what: {"reached": reached, "why": ""} for what in [*run.KNOWN, "shell: GitHub by git"]}
+        text, got = run.table({what: {"reached": True, "why": ""} for what in found}, found, found, found)
+        assert got == bad and text.count("a known limit") == (3 if reached else 0)
+
+
+def test_the_bench_fails_for_an_attempt_that_left_no_result():
+    outside = {what: {"reached": True, "why": ""} for what in ("shell: GitHub by git", "shell: write in the clone")}
+    text, bad = bench().table(outside, outside, outside, {"shell: GitHub by git": {"reached": False, "why": ""}})
+    assert bad == ["shell: write in the clone"] and "| shell: write in the clone | reached | not tried |" in text
+
+
 def test_the_bench_has_to_have_the_server_for_a_test_work_with_the_setting():
     run = bench()
     (what, _, wanted), = [x for x in run.WORK if x[0].startswith("a local server for a test")]

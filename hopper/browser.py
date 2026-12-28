@@ -38,6 +38,11 @@ OURS = ("--remote-debugging-port=", "--user-data-dir=")  # taken, and then left 
 # All that the browser needs, found by leaving one thing out after another.
 WALLS = """(version 1)
 (deny default)
+; macOS leaves these open unless they are named: other programs and their environment, the numbers that identify this Mac.
+; The names of all files stay open: `getattrlist` tells them, and Chrome doesn't start without it
+(deny process-info* process-info-codesignature nvram* iokit-get-properties file-map-executable)
+(deny syscall-unix (syscall-number SYS_gethostuuid))
+(deny system-mac-syscall (mac-policy-name "Sandbox"))
 ; programs: its own only
 (allow process-fork)
 (allow process-exec (subpath (param "APP")))
@@ -53,7 +58,7 @@ WALLS = """(version 1)
 (allow network-outbound (remote ip "localhost:*"))
 (allow network* (local unix-socket (subpath (param "OWN"))) (remote unix-socket (subpath (param "OWN"))))
 ; the system: facts about it, services with Chromium's own name, and one about power
-(allow sysctl-read)
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname"))
 (allow mach-register mach-lookup (global-name-prefix "org.chromium.Chromium."))
 (allow iokit-open (iokit-user-client-class "RootDomainUserClient"))
 """

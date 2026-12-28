@@ -538,8 +538,10 @@ def test_where_things_lie_and_what_the_browser_gets(beside, home):
 def test_the_walls_are_closed_unless_something_is_named(beside):
     beside.works()
     text = re.sub(r"^\s*;.*$", "", beside.calls()[0]["walls"], flags=re.M)
-    assert text.split("(")[1:3] == ["version 1)\n", "deny default)\n\n"]
-    for word in ("/Users", "/private/etc", "/Applications", "(subpath \"/System\")", "/usr/local", "/opt", "/Volumes", "(allow default)", "(allow mach-lookup)", "(allow file-read-metadata)"):
+    assert text.split("(")[1:8] == ["version 1)\n", "deny default)\n\n\n", "deny process-info* process-info-codesignature nvram* iokit-get-properties file-map-executable)\n",
+                                      "deny syscall-unix ", "syscall-number SYS_gethostuuid))\n",
+                                      "deny system-mac-syscall ", "mac-policy-name \"Sandbox\"))\n\n"]
+    for word in ("/Users", "/private/etc", "/Applications", "(subpath \"/System\")", "/usr/local", "/opt", "/Volumes", "(allow default)", "(allow mach-lookup)", "(allow sysctl-read)", "(allow file-read-metadata)"):
         assert word not in text
     rules = re.findall(r"^\(allow (.*)\)$", text, re.M)
     assert rules == WALLS and text.count("(allow ") == len(WALLS)
@@ -554,7 +556,8 @@ WALLS = [
     'file-read* (subpath "/usr/share") (subpath (param "OWN"))', 'file-write* (subpath (param "OWN")) (literal "/dev/null")',
     'network-bind network-inbound (local ip "localhost:*")', 'network-outbound (remote ip "localhost:*")',
     'network* (local unix-socket (subpath (param "OWN"))) (remote unix-socket (subpath (param "OWN")))',
-    'sysctl-read', 'mach-register mach-lookup (global-name-prefix "org.chromium.Chromium.")', 'iokit-open (iokit-user-client-class "RootDomainUserClient")']
+    'sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname")',
+    'mach-register mach-lookup (global-name-prefix "org.chromium.Chromium.")', 'iokit-open (iokit-user-client-class "RootDomainUserClient")']
 
 
 # 10. The bench. What it finds in the real walls is in its README.
