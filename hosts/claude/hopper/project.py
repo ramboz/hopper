@@ -13,6 +13,7 @@ from hopper import walls
 from hopper.log import Stop, is_amount, locked
 
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
+CHECK = ("servo", "servo-tests-and-rules")  # what the job of servo's check can be called: servo's decision 0057
 CLAIMS = "refs/heads/hopper/"
 CLOSED = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
 QUIET = [x for setting in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "gc.auto=0", "maintenance.auto=0")
@@ -304,10 +305,13 @@ class GitHub:
         return [x["number"] for x in found if x["head"]["sha"] == commit]
 
     def check(self, commit):
-        """The last run of the job `servo` for this commit, and how it ended, in GitHub's words: None if it hasn't."""
-        found = self.api("GET", f"/commits/{commit}/check-runs?check_name=servo&per_page=100")["check_runs"]
-        last = max((x for x in found if x["app"]["slug"] == "github-actions"), key=lambda x: x["id"], default={})
-        return last.get("id"), last.get("conclusion")
+        """The last run of servo's job for this commit, how it ended in GitHub's words, or None if it hasn't, and the name of the job."""
+        page, found = 0, []
+        while len(found) == page * 100:  # GitHub gives 100 at a time
+            page += 1
+            found += self.api("GET", f"/commits/{commit}/check-runs?per_page=100&page={page}")["check_runs"]
+        last = max((x for x in found if x["name"] in CHECK and x["app"]["slug"] == "github-actions"), key=lambda x: x["id"], default={})
+        return last.get("id"), last.get("conclusion"), last.get("name", CHECK[0])
 
     def refusals(self, job):
         """What servo refused, from the log of its job."""

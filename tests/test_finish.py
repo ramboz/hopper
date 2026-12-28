@@ -65,7 +65,7 @@ if "check-runs" in path:
     ([(1, "failure", "github-actions"), (2, "success", "github-actions")], True),
     ([(2, "success", "github-actions"), (3, "failure", "github-actions"), (9, "success", "someone")], False)])
 def test_the_last_job_of_github_itself_counts(ready, runs, passes):
-    runs = [{"id": i, "conclusion": how, "app": {"slug": who}} for i, how, who in runs]
+    runs = [{"id": i, "name": "servo", "conclusion": how, "app": {"slug": who}} for i, how, who in runs]
     ready.gh(f"if 'check-runs' in path: answer['check_runs'] = {runs}")
     ready.run()
     assert bool(ready.events("checked")) is passes is not bool(ready.events("failed"))
