@@ -36,3 +36,23 @@ def test_auto_looks_twice(ready):
     ready.setting(merge="auto")
     ready.others("if asked > 1: answer.append(check('late', 'QUEUED'))")
     assert "a check hasn't ended: `late`" in ready.run() and not merges(ready)
+
+
+def test_one_green_look_as_the_time_is_up_is_not_two(ready):
+    """The stand-in's half hour is 3 looks: green only on the last of them."""
+    ready.setting(merge="auto")
+    ready.others("if asked != 3: answer.append(check('slow', 'QUEUED'))")
+    assert "a check hasn't ended: `slow`" in ready.run() and not merges(ready)
+
+
+def test_the_last_green_look_is_looked_at_once_more(ready):
+    ready.setting(merge="auto")
+    ready.others("if asked < 3: answer.append(check('slow', 'QUEUED'))")
+    assert "001-01: merged" in ready.run() and len(merges(ready)) == 1
+
+
+def test_what_github_says_of_merging_is_asked_again_after_the_checks(ready):
+    """A review asks for changes during the wait, say. GitHub would let an admin merge all the same."""
+    ready.setting(merge="auto")
+    ready.gh("if 'mergeable_state' in answer: answer['mergeable_state'] = 'blocked' if (here / 'others.jsonl').exists() else 'unstable'")
+    assert "it says `blocked`" in ready.run() and not merges(ready)

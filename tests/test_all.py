@@ -121,13 +121,13 @@ def test_one_that_does_not_come_through_does_not_end_the_run(ready, act, state):
 
 # 3. hopper is killed.
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("n", range(3, 16))
+@pytest.mark.parametrize("n", range(3, 17))
 def test_killed_as_it_talks_to_github(ready, n, when):
     ready.setting(merge="auto")
     (ready.bin / "kill-at").write_text(f"{n} {when}")
     first = ready.start("run")
     first.communicate(timeout=60)
-    assert first.returncode == (-signal.SIGKILL if n < 15 else 0)  # 15 is one more than it needs
+    assert first.returncode == (-signal.SIGKILL if n < 16 else 0)  # 16 is one more than it needs
     (ready.bin / "kill-at").unlink()
     ready.run()
     assert git("show", "main:code.py", cwd=ready.bare) == "x = 1"

@@ -532,8 +532,12 @@ class Hopper:
                 seen = self.github.pull(state.pull)[1]
                 if seen == "behind" and self.update(piece.id, state):
                     return None
-                if seen != "dirty" and (other := self.all_green(state)):
-                    break
+                if seen != "dirty":
+                    if other := self.all_green(state):
+                        break
+                    seen = self.github.pull(state.pull)[1]  # the wait may have been long: what GitHub said before it is stale
+                    if seen == "behind" and self.update(piece.id, state):
+                        return None
                 why = TROUBLE.get(seen, f"it says `{seen}`")
                 if seen in ("clean", "has_hooks", "unstable"):  # asked first, as GitHub lets some admins merge what is blocked
                     if self.github.check(state.heads[-1])[1] != "success":
@@ -555,14 +559,13 @@ class Hopper:
     def all_green(self, state):
         """None once all checks are green in two looks, as GitHub may list a job only when the one before it has ended. Or what is wrong."""
         patient = not (state.waits or "").startswith((RUNNING, SILENT))  # else an earlier run has waited long enough
-        green = 0
-        for n in range(POLLS):
-            sleep(PAUSE * bool(n))
+        green = asked = 0
+        while True:
             other = self.github.others(state.pr)
-            green = 0 if other else green + 1
-            if green == 2 or (other and (other.startswith(FAILED) or not patient)):
-                break
-        return other
+            green, asked = 0 if other else green + 1, asked + 1
+            if green == 2 or (other and (other.startswith(FAILED) or not patient or asked >= POLLS)):
+                return other  # a green look as the time is up gets its second one
+            sleep(PAUSE)
 
     def stuck(self, piece, state):
         if state.pull:
