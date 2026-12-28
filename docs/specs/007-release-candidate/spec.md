@@ -70,9 +70,8 @@ These don't count, and a review doesn't refuse a slice for them:
 
 ## Size
 
-At most 1400 lines of Python in `hopper/`, without empty ones. The owner decided on 1300 on 26 December 2026, when this spec had five slices, and on 1400 with [spec 008](../008-a-browser/spec.md). It has 1223 with 01 built. By a trial,
-02 to 08 end with 1336: 02 to 05 need about 25, and 06 to 08 about 88. The acceptance tests of spec 005 hold 1400 already. The first slice that goes over 1300 changes the number to 1400 in `tests/test_all.py` (`test_the_size`), in
-`docs/architecture.md` and in `docs/product-vision.md` (under "Small"). Don't join unrelated lines to save some.
+At most 1550 lines of Python in `hopper/`, without empty ones. The owner decided on 1300 on 26 December 2026, when this spec had five slices, on 1400 with [spec 008](../008-a-browser/spec.md), and on 1550 on 27 December, before
+the first slice of spec 008. All of this spec ends with 1385, where a trial had said 1336. Don't join unrelated lines to save some.
 
 `hosts/` has copies of `hopper/`. After a change, `python3 scripts/build_host_packages.py` writes them again, and the check `packages` compares them.
 
@@ -87,8 +86,7 @@ At most 1400 lines of Python in `hopper/`, without empty ones. The owner decided
 - **`run` stops on Linux** before it claims anything. Recommended: the walls were tried on macOS only.
 - **A failed check beside servo's starts no new try** (06). Recommended: it can come from something that no worker may change, such as the title or an owner file, and would cost money each time.
 - **With `"merge": "auto"`, any check that has failed or runs stops the merge**, also one that GitHub doesn't require (06). Recommended: nobody else looks. A project with a check that always fails has to repair it, or merge by hand.
-- **hopper gets 88 lines more for 06 to 08.** They fit in the 1400 of spec 008. But 008-01 needs about 130 after them, which makes about 1466. So it needs a limit of 1500, or something else has to go. That is to be decided before 008-01 is built.
-  Recommended: 1500.
+- **hopper gets 88 lines more for 06 to 08.** They fitted in the limit of 1400. In fact 06 and 07 bring it to 1385, and 008-01 needs about 130 after them, which makes about 1515. So the owner raised the limit to 1550 on 27 December.
 - **The worker's own words stand in the pull request, and so in the merged commit** (08). hopper says that it hasn't checked them, and takes out what could do something there. Recommended: nobody else knows the choices that were made. The other way is a second, paid agent that writes it.
 - **How servo and hopper work in this repo.** `servo.json` runs the tests in three parts, as one command of a worker may take 10 minutes and all of them together came close to it. Its rules get the two
   files and the option of slice 05. A worker gets 60 minutes in place of 40 (`hopper.json`). Recommended.

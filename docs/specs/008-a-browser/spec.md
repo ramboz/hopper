@@ -25,13 +25,14 @@ names no `tests:`: hopper leaves such a slice alone, as it did with spec 006.
 
 ## Size
 
-When this was planned, spec 007 was to need about 1250 lines of Python in `hopper/`, and this slice needs about 130. So the limit rose to 1400. Since then spec 007 got three more slices, and by a trial it ends with about 1336. So this
-slice needs 1500, which the owner hasn't decided yet. The limit also stands in two tests in `acceptance/`, which belong to the owner, so a small pull request before the slice changes it everywhere.
+When this was planned, spec 007 was to need about 1250 lines of Python in `hopper/`, and this slice needs about 130. So the limit rose to 1400. Since then spec 007 got three more slices, and ends with 1385. With this slice that
+makes about 1515, so the owner raised the limit to 1550, before the slice is built. The two tests in `acceptance/` that belong to the owner hold 1550 already.
+This slice changes the number in `tests/test_all.py` (`test_the_size`), as a plan may not touch `tests/`.
 
 ## What the owner decided on 2026-12-27
 
 - **[ADR-0007](../../decisions/adr-0007-a-test-environment-beside-the-worker.md):** there may be a test environment beside the worker, by the rules for each kind. This spec builds the first kind, a browser.
-- **The limit of 1400 lines.**
+- **The limit of 1550 lines.** It was 1400 at first.
 
 ## Not in scope
 
