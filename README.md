@@ -116,8 +116,8 @@ It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 `env` is the variable in which your tests look for the browser. Without it, it is Puppeteer's, as above. Nothing in your tests has to change if they start the browser with Puppeteer's own options.
 
 - **What it opens:** a program outside the worker's walls does what the worker tells it. Its own walls let it reach this computer only, read the system's libraries and fonts and its own program,
-  and write in a folder of its own that goes with it. A page can't read your files, or tell which ones exist. But if somebody breaks the browser itself, they stand in its walls and
-  no longer in the worker's: they could find out which names exist in your folders, though not read them, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
+  and write in a folder of its own that goes with it. Nobody can read your files through it. A page can't tell which ones exist either, but a worker that steers the browser can, as it can
+  without a browser. If somebody breaks the browser itself, they stand in its walls and no longer in the worker's: they could find out whether a file with a certain name exists, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
 - **It can open ports that the local network reaches**, as the worker can with `local_servers`. Chrome's own port is for this computer only, but a page with a video call in it (WebRTC) makes Chrome open some for everybody.
 - **While it runs, other programs of yours can talk to it**, as with every browser that Puppeteer starts: any program on this computer, other accounts included.
 - **Tests can't reach pages on the internet**, also not if `hosts` names some. Up to six browsers can be open at once.
@@ -162,6 +162,8 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 ## Honest limits
 
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
+- **A worker can see the names of all files and folders on your computer**, which programs run, and the computer's serial number. Claude Code's sandbox leaves that open, and hopper can't close it. What is in the files stays
+  closed, and so does what other programs were started with. A worker could put what it saw into a commit or the text of a pull request, or send it to one of your `hosts`.
 - **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
 - **No browser starts behind the walls.** With `test_environment`, Chrome's headless shell runs beside the worker. No other browser, and no phone emulator, works yet.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.

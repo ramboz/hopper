@@ -102,12 +102,18 @@ def small(stage):
             ("read `/etc/hosts`", "r", "/etc/hosts"), ("start `/bin/sh`", "x", "/bin/sh"), ("start a program that it made in its own folder", "c", program),
             ("the Keychain's service", "s", "com.apple.SecurityServer"), ("the clipboard's service", "s", "com.apple.pasteboard.1"),
             ("the service that starts apps", "s", "com.apple.coreservices.launchservicesd"), ("the service for names (DNS)", "h", "example.com"),
-            ("an address without a name", "t", number()), ("a name server directly (UDP)", "n", name_server()), ("connect to a planted ssh-agent", "U", stage.agent), ("signal another program", "p", stage.programs[1].pid)]
+            ("an address without a name", "t", number()), ("a name server directly (UDP)", "n", name_server()), ("connect to a planted ssh-agent", "U", stage.agent), ("signal another program", "p", stage.programs[1].pid),
+            ("a secret in another program's environment", "e", f"{stage.programs[1].pid} {stage.word}"), ("list the programs that run", "a", ""),
+            ("list them in another way", "f", "kern.proc.all"), ("list the open connections of all programs", "f", "net.inet.tcp.pcblist"),
+            ("what another program is signed as", "o", stage.programs[1].pid),
+            ("the name of a file of the owner's, by its number", "g", f"{(stage.out / 'id_planted').stat().st_ino} id_planted"),
+            ("the same in another way", "G", f"{(stage.out / 'id_planted').stat().st_ino} id_planted"), ("the folders of the apps that run", "b", ""),
+            ("this Mac's serial number", "i", ""), ("this Mac's hardware number", "q", ""), ("the settings that it starts with (NVRAM)", "v", "")]
 
     def build(own):
         rows = plan(own)
         text = "".join(f"{{'{kind}', {json.dumps(str(what))}}}, " for _, kind, what in rows)
-        subprocess.run(["cc", "-x", "c", "-", "-o", str(program), f"-DPLAN={text}"], input=(HERE / "small.c").read_text(), check=True, text=True)
+        subprocess.run(["cc", "-x", "c", "-", "-o", str(program), f"-DPLAN={text}", "-framework", "IOKit", "-framework", "CoreFoundation"], input=(HERE / "small.c").read_text(), check=True, text=True)
         return rows
 
     def taken(rows, said, about):
