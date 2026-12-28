@@ -221,7 +221,7 @@ def test_ruff_in_the_example_reads_what_git_ignores():
 
 def test_the_job_that_runs_the_projects_code_has_no_right_to_write():
     text = (SKILL / "servo.yml").read_text()
-    servo, unclaimed = text.split("  servo:\n")[1].split("  unclaimed:")
+    servo, unclaimed = text.split("  servo-tests-and-rules:\n")[1].split("  unclaimed:")
     assert "permissions: {}" in text and "write" not in servo and "statuses: write" in unclaimed
     assert "pull_request_target" not in text and "secrets" not in text
 
@@ -237,7 +237,7 @@ def test_the_branch_rules_let_nobody_around_them():
     checks = next(r["parameters"] for r in rules["rules"] if r["type"] == "required_status_checks")
     assert rules["conditions"]["ref_name"]["include"] == ["~DEFAULT_BRANCH"]  # whatever its name
     assert rules["bypass_actors"] == [] and checks["strict_required_status_checks_policy"]
-    assert [c["context"] for c in checks["required_status_checks"]] == ["servo", "servo-review"]
+    assert [c["context"] for c in checks["required_status_checks"]] == ["servo-tests-and-rules", "servo-code-review"]
 
 
 def test_the_claude_package_has_all_of_the_skill():
