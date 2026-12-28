@@ -11,7 +11,7 @@ Proposed (2026-12-17). The owner suggested a branch push as the claim.
 ## Context
 
 Two workers on the same slice duplicate work. jig v3 dropped claims and reservations
-(jig ADR-0076) as an accepted risk, to revisit if duplicate work recurs. Once hopper
+(jig's old ADR-0076) as an accepted risk, to revisit if duplicate work recurs. Once hopper
 launches more than one run, duplicate work becomes likely rather than occasional. The
 claim has to be atomic, made before any work starts, and work with plain git.
 

@@ -93,5 +93,4 @@ ends when the script does, and all of it when the try or hopper does.
 
 Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1650 lines, without empty ones.
 
-v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
-Which earlier decisions still hold is in [decisions.md](lean/decisions.md).
+Which decisions hold is in [decisions.md](lean/decisions.md).
