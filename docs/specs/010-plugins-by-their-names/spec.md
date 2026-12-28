@@ -25,7 +25,7 @@ Neither waits for jig or servo: until their plugins are out, all goes on as toda
 
 - **`jig-lean` goes on working,** in every version. Nobody has to change on a certain day.
 - **The version and the name are read from the plugin's own `plugin.json`,** not from the list that Claude Code keeps: that is what `$HOPPER_JIG` has too.
-- **For servo, `$HOPPER_SERVO` and a `servo` in the `PATH` come before the plugin.** Who has set one of them up sees no change. The steps for changing over have to say that the line for the `PATH` goes.
+- **For servo, `$HOPPER_SERVO` and a `servo` in the `PATH` come before the plugin.** Who has set one of them up sees no change. The steps for changing over, in jig's spec, say what to take out of the `PATH`.
 - **Whether a plugin is turned on doesn't count,** nor for which project it was installed. That is so today: hopper hands the folder to the worker itself.
 
 ## What doesn't count

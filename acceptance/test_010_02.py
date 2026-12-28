@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NONE = "the command servo is not found, so install the plugin servo, put `servo` in your PATH, or name it in $HOPPER_SERVO"
+NONE = "the command servo is not found, so install the plugin servo, version 1 or later, put `servo` in your PATH, or name it in $HOPPER_SERVO"
 NEW = "1.0.0-beta.8"
 
 
@@ -17,8 +17,10 @@ def bare(ready):
     """No servo in the PATH and none named. `ready.bin/servo` moves into the plugins that `install` makes."""
     ready.stand_in = (ready.bin / "servo").read_text()
     (ready.bin / "servo").unlink()
-    assert not shutil.which("servo", path=ready.env["PATH"]), "this computer has a servo in its PATH, so these tests can't tell"
-    ready.env.update(HOPPER_SERVO="", CLAUDE_CONFIG_DIR=str(ready.tmp / "my config"))
+    folders = [x for x in ready.env["PATH"].split(":") if not shutil.which("servo", path=x)]  # this computer may have one too
+    (ready.tmp / "git-only").mkdir()
+    (ready.tmp / "git-only/git").symlink_to(shutil.which("git"))  # it may lie in the same folder as that servo
+    ready.env.update(PATH=":".join([*folders, str(ready.tmp / "git-only")]), HOPPER_SERVO="", CLAUDE_CONFIG_DIR=str(ready.tmp / "my config"))
     install(ready)
     return ready
 

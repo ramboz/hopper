@@ -23,9 +23,9 @@ servo's new plugin is called `servo`, and has the program as `bin/servo` in its 
 
 3. **If `$HOPPER_SERVO` names a command that isn't there, hopper stops** and names it, as today. It doesn't take the plugin in its place.
 4. **If there is none at all, `run` stops and `status` says so,** before anything is claimed:
-   ``the command servo is not found, so install the plugin servo, put `servo` in your PATH, or name it in $HOPPER_SERVO``
+   ``the command servo is not found, so install the plugin servo, version 1 or later, put `servo` in your PATH, or name it in $HOPPER_SERVO``
 5. `hopper status` starts no servo, as today.
 6. **The pages say it:** the README and the skill `hopper` say that servo comes as a plugin or as a command in the `PATH`. Step 1 of the skill `setup` takes either, and says that the plugin `servo` of a version before 1, and
-   `servo-v1`, are the old servo, to be turned off for the project.
+   `servo-v1`, are the old servo. `servo-v1` is turned off for the project. The other has the same name and marketplace as the new one, so the old marketplace has to be removed, which the user does.
 
 The packages in `hosts/` have the same files, as always. `hopper/` keeps its limit of 1650 lines.

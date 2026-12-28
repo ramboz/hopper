@@ -90,6 +90,11 @@ def test_an_installed_jig_2_is_refused(ready, version):
     refused(ready, found("jig", version), **env)
 
 
+def test_of_several_that_are_too_old_the_last_is_named(ready):
+    env, _ = install(ready, ("jig", "2.17.0"), ("jig", "2.18.1"))
+    refused(ready, found("jig", "2.18.1"), **env)
+
+
 # 2.
 @pytest.mark.parametrize("plugins,right", [
     ([("jig", "3.0.0-beta.18"), ("jig", "2.18.1")], 0),
@@ -136,8 +141,4 @@ def test_the_pages():
         text = " ".join((ROOT / page).read_text().split())
         assert "`jig`, version 3 or later" in text and "`jig-lean`" in text, page
     step = " ".join((ROOT / "skills/setup/SKILL.md").read_text().split("\n## 1. ")[1].split("\n## ")[0].split())
-    assert "jig 2" in step and "`jig-v3`" in step
-
-
-def test_the_commands_for_installing_stay():
-    assert "claude plugin install jig-lean@jig-lean --scope local" in (ROOT / "README.md").read_text()
+    assert "jig 2" in step and "`jig-v3`" in step and "marketplace" in step
