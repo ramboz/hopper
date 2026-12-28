@@ -126,13 +126,23 @@ def make_clone(project, place, slice_id, base, start):
     return clone, temp
 
 
-def outcome(code, out, err, cap):
-    """What a worker cost, None if it didn't say, and why it failed, or None."""
+def _events(out):
     events = []
     for line in out.split("\n"):
         with suppress(ValueError, RecursionError):
             events += [x for x in [json.loads(line)] if isinstance(x, dict) and x.get("type") in ("assistant", "result")]
-    end = events[-1] if events and events[-1]["type"] == "result" else {}
+    return events, events[-1] if events and events[-1]["type"] == "result" else {}
+
+
+def last_message(out):
+    """What the worker said at the end, or None."""
+    said = _events(out)[1].get("result")
+    return said if isinstance(said, str) else None
+
+
+def outcome(code, out, err, cap):
+    """What a worker cost, None if it didn't say, and why it failed, or None."""
+    events, end = _events(out)
     cost = end.get("total_cost_usd") if is_amount(end.get("total_cost_usd")) else None
     said = last_line(str(end.get("result") or err))
     if code is None:

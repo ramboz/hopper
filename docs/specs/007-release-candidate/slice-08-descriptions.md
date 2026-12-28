@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_007_08.py
 ---
 
@@ -104,3 +104,13 @@ A reviewer that believes it all the same can't be ruled out. With `"merge": "own
 - `test_the_draft` in `tests/test_try.py` wants "No person has looked at": it gets "hopper hasn't checked it" or the sentence for a missing text. No other test of today has to change, but `test_the_size`: see "Size" in the [spec](spec.md#size).
 - `tests/conftest.py` gives `html_url` already. Its worker says only "done", which is no usable text, unless a test sets `say`.
 - README.md says what a pull request tells, where it explains what hopper leaves you. `docs/architecture.md` says it in step 5, and the text at the top of `hopper/log.py` names what is new in `taken`.
+
+## Notes
+
+- **A line of white space only becomes an empty line**, in code blocks too. The criteria don't say so; `acceptance/test_007_08.py` wants it, and a page shows the same.
+- **What is shown of a slice or a decision** ends at the next heading of any level. A `#` line in a code block is no heading.
+- **The size** is 1315 lines, so the limit is 1400 now, as the spec says.
+- **The decision's file** is the changed one named `adr-<number>-…`, with the number as servo's check gives it. This was tried with the stand-in for servo only.
+- `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` failed where this was built: `prove.py` may not write to `/tmp` there.
+- **The patterns of 5 run in three passes**: the signs, then a trailer, then a conventional commit. In one pass, what one had taken, such as a scope, was not looked at again.
+- **A second try.** The first was refused for that. Nobody has reviewed this one here: no agent could be started. servo reviews it after the push.

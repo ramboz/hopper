@@ -12,7 +12,7 @@ has the picture of all four. What has been tried for real is in
 | 2 | Take the first ready slice that nobody has claimed, and claim it by pushing `hopper/<slice>` | hopper |
 | 3 | Make a separate clone, with main as a local branch but no remote and no login, and start the worker in it | hopper |
 | 4 | Build, commit and set the slice to `done`. Or stop, and add a proposed decision that says why | worker |
-| 5 | Take the commits over. Refuse secrets, changes to the owner's files, and changes to `.claude/`, `.mcp.json`, `.github/`, `servo.json` or `hopper.json`. Then push, and open a draft pull request | hopper |
+| 5 | Take the commits over. Refuse secrets, changes to the owner's files, and changes to `.claude/`, `.mcp.json`, `.github/`, `servo.json` or `hopper.json`. Then push, and open a draft pull request. Its text is the worker's last message, marked as unchecked, with what could hide, load, close or order something taken out of effect. Without a usable message it shows how the slice or the decision begins | hopper |
 | 6 | Run the check `servo` on GitHub. When it passes, hopper calls `servo review`, which sets `servo-review` | servo |
 | 7 | If either fails, start a second worker with the reasons. If that fails too and `hopper.json` has `escalate`, that stronger model gets two more tries. After the last one, label the pull request `stuck` and go on | hopper |
 | 8 | Merge. Only with `"merge": "auto"` on main does hopper ask GitHub to do it once both are green | owner |
@@ -73,7 +73,7 @@ holds, the merged work of earlier workers included, so whatever it runs belongs 
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1300 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1400 lines, without empty ones.
 
 v0 had the commands `next`, `claim`, `claims`, `release` and `run --once`. Spec 004 has removed them.
 Which earlier decisions still hold is in [decisions.md](lean/decisions.md).
