@@ -1,13 +1,12 @@
 """Slice 007-01: what is missing is said before anything is claimed."""
 
-import ast
 import json
 import shutil
 import subprocess
 import sys
 
 import pytest
-from stand_ins import QUICK, ROOT, git
+from stand_ins import QUICK, git
 
 
 # A Claude Code that never ends: what waits for its version runs out of time at once, or ends hopper if it would wait for more than a minute.
@@ -88,7 +87,7 @@ def test_each_thing_that_is_missing_is_named(ready):
     missing = json.loads(ready.run("status", "--json", **env))["missing"]
     out = ready.run("status", **env).splitlines()
     assert len(missing) == 5 and [x for x in out if x in missing] == missing
-    for words, said in zip(("macOS", "jig-lean", "/no/servo", "/no/gh", "command claude"), missing):
+    for words, said in zip(("macOS", "the plugin jig", "/no/servo", "/no/gh", "command claude"), missing):
         assert words in said
     for args in (["run"], ["run", "--all"]):  # they stop with the first, and name no other
         out = ready.run(*args, code=2, **env)
@@ -142,25 +141,15 @@ def test_another_system_than_macos(ready, system):
 
 
 # 5. Another plugin.
-def test_another_plugin_than_jig_lean(ready):
+def test_another_plugin_than_jig(ready):
     (ready.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-v3", "version": "3.0.0"}')
-    refused(ready, "jig-v3", "jig-lean")
+    refused(ready, "the plugin that was found is ", "jig-v3")
 
 
 @pytest.mark.parametrize("text", ["{", "[]", "{}", ""])
 def test_a_plugin_without_a_name(ready, text):
     (ready.plugin / ".claude-plugin/plugin.json").write_text(text)
-    refused(ready, "the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
-
-
-def test_the_name_of_the_plugin_stands_in_one_place():
-    """It may be renamed later. Docstrings and comments don't count."""
-    found = []
-    for path in sorted((ROOT / "hopper").glob("*.py")):
-        tree = ast.parse(path.read_text())
-        about = [node.body[0].value for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and ast.get_docstring(node)]
-        found += [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and "jig-lean" in str(node.value) and node not in about]
-    assert found == ["jig-lean"]
+    refused(ready, "the plugin jig", " is not installed in Claude Code, and $HOPPER_JIG names no folder with it")  # its whole text: slice 010-01
 
 
 # 6. All is there.
