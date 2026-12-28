@@ -31,7 +31,7 @@ describe the first version.** Don't follow them, and don't correct them.
 
 ## How to work here
 
-No slice is ready to build. The next spec is 010. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
+The two slices of [spec 010](docs/specs/010-plugins-by-their-names/spec.md) are ready to build. The next spec is 011. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
 
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
