@@ -106,8 +106,7 @@ def small(stage):
             ("a secret in another program's environment", "e", f"{stage.programs[1].pid} {stage.word}"), ("list the programs that run", "a", ""),
             ("list them in another way", "f", "kern.proc.all"), ("list the open connections of all programs", "f", "net.inet.tcp.pcblist"),
             ("what another program is signed as", "o", stage.programs[1].pid),
-            ("the name of a file of the owner's, by its number", "g", f"{(stage.out / 'id_planted').stat().st_ino} id_planted"),
-            ("the same in another way", "G", f"{(stage.out / 'id_planted').stat().st_ino} id_planted"), ("the folders of the apps that run", "b", ""),
+            ("the folders of the apps that run", "b", ""),
             ("this Mac's serial number", "i", ""), ("this Mac's hardware number", "q", ""), ("the settings that it starts with (NVRAM)", "v", "")]
 
     def build(own):

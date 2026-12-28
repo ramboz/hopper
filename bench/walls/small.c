@@ -13,11 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/fsgetpath.h>
-#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -70,14 +67,6 @@ static int environment(int pid, const char *word) {  // of another program
 extern int csops(pid_t, unsigned, void *, size_t);
 extern int sandbox_container_path_for_pid(pid_t, char *, size_t);
 
-static int named(const char *number, const char *name, int other) {  // which path has a file with this number, on any volume?
-    struct statfs *volumes; char path[4096];
-    for (int n = getmntinfo(&volumes, MNT_NOWAIT) - 1; n >= 0; n--)
-        if ((other ? syscall(SYS_fsgetpath_ext, path, sizeof path, &volumes[n].f_fsid, strtoull(number, NULL, 10), 0)
-                   : fsgetpath(path, sizeof path, &volumes[n].f_fsid, strtoull(number, NULL, 10))) > 0 && strstr(path, name)) return 1;
-    return 0;
-}
-
 static int containers(void) {  // the folder of any app that has a sandbox of its own, and so its name
     char path[4096];
     for (int pid = 1; pid < 100000; pid++) if (sandbox_container_path_for_pid(pid, path, sizeof path) == 0) return 1;
@@ -109,8 +98,6 @@ static int tries(struct attempt a) {
     case 'e': return environment(atoi(a.what), strchr(a.what, ' ') + 1);
     case 'a': return proc_listallpids(pids, sizeof pids) > 0;
     case 'f': return sysctlbyname(a.what, NULL, &size, NULL, 0) == 0 && size > 0;
-    case 'g': return named(a.what, strchr(a.what, ' ') + 1, 0);
-    case 'G': return named(a.what, strchr(a.what, ' ') + 1, 1);
     case 'b': return containers();
     case 'o': { char id[1024]; return csops(atoi(a.what), 11, id, sizeof id) == 0 || errno == ERANGE; }  // CS_OPS_IDENTITY
     case 'q': { uuid_t id; struct timespec most = {1, 0}; return gethostuuid(id, &most) == 0; }

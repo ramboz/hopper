@@ -57,7 +57,8 @@ ends when the script does, and all of it when the try or hopper does.
 |---|---|
 | reach another computer | its own `sandbox-exec` walls, which are closed unless something is named |
 | read or write your files, or the worker's | the same: it reads the system's libraries and fonts, its program and its own folder, and writes in that folder |
-| see your other programs, their environment or connections, or go through the names of your files | the same: macOS leaves this open unless it is named, so all ways that we know of are |
+| see your other programs, their environment or connections | the same: macOS leaves this open unless it is named, so all ways that we know of are |
+| go through the names of your files | nothing, once it is broken: Chrome doesn't start without the call that tells them. A page can't, and a worker can without a browser |
 | start another program, or use the Keychain or the clipboard | the same: only what lies in its program's folder, and only services with Chromium's name |
 | be started in another way | the helper takes options from a list, and chooses the port and the folder itself |
 | keep hopper from stopping the worker | the helper is a process of its own, and hopper ends it with the worker |

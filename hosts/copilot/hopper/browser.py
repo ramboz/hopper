@@ -38,9 +38,10 @@ OURS = ("--remote-debugging-port=", "--user-data-dir=")  # taken, and then left 
 # All that the browser needs, found by leaving one thing out after another.
 WALLS = """(version 1)
 (deny default)
-; macOS leaves these open unless they are named: other programs and their environment, the names of all files, the numbers that identify this Mac
+; macOS leaves these open unless they are named: other programs and their environment, the numbers that identify this Mac.
+; The names of all files stay open: `getattrlist` tells them, and Chrome doesn't start without it
 (deny process-info* process-info-codesignature nvram* iokit-get-properties file-map-executable)
-(deny syscall-unix (syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_gethostuuid))
+(deny syscall-unix (syscall-number SYS_gethostuuid))
 (deny system-mac-syscall (mac-policy-name "Sandbox"))
 ; programs: its own only
 (allow process-fork)

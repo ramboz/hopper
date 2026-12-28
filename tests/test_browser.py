@@ -538,8 +538,8 @@ def test_where_things_lie_and_what_the_browser_gets(beside, home):
 def test_the_walls_are_closed_unless_something_is_named(beside):
     beside.works()
     text = re.sub(r"^\s*;.*$", "", beside.calls()[0]["walls"], flags=re.M)
-    assert text.split("(")[1:8] == ["version 1)\n", "deny default)\n\n", "deny process-info* process-info-codesignature nvram* iokit-get-properties file-map-executable)\n",
-                                      "deny syscall-unix ", "syscall-number SYS_fsgetpath SYS_fsgetpath_ext SYS_gethostuuid))\n",
+    assert text.split("(")[1:8] == ["version 1)\n", "deny default)\n\n\n", "deny process-info* process-info-codesignature nvram* iokit-get-properties file-map-executable)\n",
+                                      "deny syscall-unix ", "syscall-number SYS_gethostuuid))\n",
                                       "deny system-mac-syscall ", "mac-policy-name \"Sandbox\"))\n\n"]
     for word in ("/Users", "/private/etc", "/Applications", "(subpath \"/System\")", "/usr/local", "/opt", "/Volumes", "(allow default)", "(allow mach-lookup)", "(allow sysctl-read)", "(allow file-read-metadata)"):
         assert word not in text

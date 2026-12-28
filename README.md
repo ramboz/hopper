@@ -117,7 +117,7 @@ It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 
 - **What it opens:** a program outside the worker's walls does what the worker tells it. Its own walls let it reach this computer only, read the system's libraries and fonts and its own program,
   and write in a folder of its own that goes with it. Nobody can read your files through it. A page can't tell which ones exist either, but a worker that steers the browser can, as it can
-  without a browser. If somebody breaks the browser itself, they stand in its walls and no longer in the worker's: they could find out whether a file with a certain name exists, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
+  without a browser. If somebody breaks the browser itself, they stand in its walls and no longer in the worker's: they could still not read your files, but see the names of all of them, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
 - **It can open ports that the local network reaches**, as the worker can with `local_servers`. Chrome's own port is for this computer only, but a page with a video call in it (WebRTC) makes Chrome open some for everybody.
 - **While it runs, other programs of yours can talk to it**, as with every browser that Puppeteer starts: any program on this computer, other accounts included.
 - **Tests can't reach pages on the internet**, also not if `hosts` names some. Up to six browsers can be open at once.
