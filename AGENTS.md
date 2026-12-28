@@ -1,6 +1,6 @@
 # hopper: guide for agents
 
-`main` has the lean hopper. It is not released yet. The branches `v0-lean` and `lean-pilot` are where it was built, and are not used any more.
+Work happens on `main`. The branches `v0-lean` and `lean-pilot` are where this version was built, and nothing is added there. Keep `v0-lean`: jig's pages link to the trials in its `bench/`.
 
 ## What hopper does
 
@@ -19,32 +19,31 @@ servo judges pull requests, hopper runs workers, gauge reports.
 
 | File | For |
 |---|---|
-| [The plan](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/plan.md), in jig | What is being built across the four tools, and what must stay. It wins over everything older |
-| [The status](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md), in jig | What is done and what is next |
+| [The plan](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/plan.md), in jig | What must stay in all four tools, and what may come next. If a page here says something else, the plan counts |
+| [The status](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md), in jig | What is released, what was shown, and what is missing |
 | [docs/architecture.md](docs/architecture.md) | The way of a slice, the walls, the folders |
 | [ADR-0004](docs/decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) | Why it works this way |
-| [docs/lean/decisions.md](docs/lean/decisions.md) | Which earlier decisions still hold |
-| [Spec 004](docs/specs/004-unattended-run/spec.md) | The exact rules, slice by slice |
+| [docs/lean/decisions.md](docs/lean/decisions.md) | Which decisions hold |
+| [Spec 004](docs/specs/004-unattended-run/spec.md) | The exact rules, slice by slice. Specs 005 to 008 add to them |
 
-These, the [README](README.md) and the [vision](docs/product-vision.md) are current. **Specs 001 to 003, `docs/releases/`, `docs/runs/` and
-`CHANGELOG.md` describe v0.** Don't follow them, and don't correct them.
+These, the [README](README.md) and the [vision](docs/product-vision.md) say what is true now. **Specs 001 to 003 and `CHANGELOG.md`
+describe the first version.** Don't follow them, and don't correct them.
 
 ## How to work here
 
-The plan replaces the old jig workflow. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
+No slice is ready to build. The next spec is 009. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
 
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
 3. Run the tests and ruff. A result that you haven't seen is not a pass, and what can't be determined is reported as unknown.
-4. A fresh agent that hasn't seen your reasoning reviews the change against the slice, at most twice. With a `servo.json` here, that is `servo review`, after the push.
+4. A fresh agent that hasn't seen your reasoning reviews the change against the slice, at most twice. That is `servo review`, after the push.
 5. Set the slice to `done`. If the slice was wrong or silent somewhere, say what you chose under `## Notes`. Never weaken a criterion quietly.
 6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
-If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it, or the coordinator within the plan. New decisions
-start at 0005; old files are not edited.
+If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it. New decisions
+start at 0008; old files are not edited.
 
-**No old workflow here:** no `Jig-*` trailers, no `jig check`, no `jig teeth`. `.claude/settings.json` still turns on the `jig-v3` plugin of
-v0. Where its messages ask for trailers or a check, this file counts. If a hook refuses something, don't work around it: tell the owner.
+`.claude/settings.json` still turns on an older jig, the `jig-v3` plugin. Where its messages ask for trailers, `jig check` or `jig teeth`, this file counts. If a hook refuses something, don't work around it: tell the owner.
 
 **Not allowed:** changing another branch, tagging, releasing, force-pushing, getting past a failed check or a branch rule, and putting a real secret or a path
 from your computer in a file. Tests that need something like a token put it together when they run.

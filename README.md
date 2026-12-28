@@ -5,8 +5,8 @@
 hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
-**`main` has the lean hopper, which is not released yet.** [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
-The last release, [0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2), works differently.
+**This is a beta.** The [releases](https://github.com/ramboz/hopper/releases) have the versions to install, and `main` may be ahead of them. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
+[0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2) and earlier work differently.
 
 ## What you get
 
@@ -30,11 +30,13 @@ For developers with a project on GitHub that has tests, who plan in small slices
 
 ## Setting up a project
 
-**[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of hopper's `main` and servo's `v1-lean`, and install the plugins `jig-lean` and `hopper` for the project:
+**[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: put
+the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo, and install the plugins `jig-lean` and `hopper` for the project. From `main`, that is:
 
 ```sh
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
+claude plugin install jig-lean@jig-lean --scope local
 claude plugin install hopper@hopper --scope local
 ```
 
@@ -186,4 +188,4 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 | [ADR-0007](docs/decisions/adr-0007-a-test-environment-beside-the-worker.md) | Why a browser runs beside the worker, and what else could |
 | [AGENTS.md](AGENTS.md) | How to work on hopper |
 
-Other pages in `docs/` describe v0. License: [MIT](LICENSE).
+License: [MIT](LICENSE).

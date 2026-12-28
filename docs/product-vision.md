@@ -46,5 +46,6 @@ It is not for exploring what to build, for work without tests, or for people who
 ## How we know it works
 
 One `hopper run --all` on a demo project, with nobody present, merges every sound slice through both checks, stops at the slice that goes against a
-decision, stays within its limits, and is right by tests that no worker saw. That is step 4 of
-[the plan](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/plan.md). It has not happened yet.
+decision, stays within its limits, and is right by tests that no worker saw.
+
+That has happened once, with one demo project of six small slices. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has the numbers. It is not shown that hopper makes real work better.

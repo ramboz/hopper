@@ -1,24 +1,28 @@
-# Earlier decisions, and what became of them
+# Decisions, and which of them hold
 
-Every decision made before the lean version, one line each. The files are in [docs/decisions/](../decisions/) and are not edited. Where a file's
-status says something else, this list counts. The released 0.1.2 still follows its own decisions.
+Every decision, one line each. The files are in [docs/decisions/](../decisions/) and are not edited. Where a file's
+status says something else, this list counts.
 
-New decisions continue the numbering from 0005.
+New decisions continue the numbering from 0008.
 
 | Decision | What became of it |
 |---|---|
 | 0001 hopper is a separate, small dispatcher (never accepted) | Replaced by [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md). It is still separate and small, but starts and pays for the worker itself |
 | 0002 A claim is a branch, created by a push (never accepted) | Replaced by 0004, which keeps the claim as it was |
 | 0003 hopper opens a draft for a run that passed | Kept in part: hopper publishes, not the worker, never by force and never uncommitted work. When it publishes, trying again, and what follows the draft are replaced by 0004 |
+| [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) hopper runs the worker behind walls | Holds, apart from what 0005 to 0007 change |
+| [0005](../decisions/adr-0005-a-stronger-model-after-two-tries.md) A stronger model after two tries | Holds |
+| [0006](../decisions/adr-0006-a-project-may-open-local-ports.md) A project may open local ports | Holds |
+| [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Holds |
 
-## Choices in the old release plan
+## Older choices of the owner
 
-[The plan for v0](../releases/hopper-v0.md) and specs 001 to 003 are history. These choices in them were the owner's:
+They were made for the first version, together with specs 001 to 003:
 
 | Choice | What became of it |
 |---|---|
-| Installs on Claude Code, Codex and Copilot CLI, released like servo | Kept for the released version. The lean version has no release yet, and its workers are Claude Code only |
-| `jig check --strict` on hopper's pull requests | Replaced by the plan: no jig check. `servo` and `servo-review` judge instead |
+| Installs on Claude Code, Codex and Copilot CLI, released like servo | Kept: packages for all three are built. Workers are Claude Code only |
+| `jig check --strict` on hopper's pull requests | Replaced: there is no jig check any more. `servo` and `servo-review` judge instead |
 | Work across several repos comes right after v0 | Parked until the path with one repo works, as in jig |
 | servo records spending and holds the ceiling | Replaced by 0004: hopper does |
 | Sandboxes are optional | Replaced by 0004: no worker without one |
