@@ -58,15 +58,16 @@ def _family(known):
     return known, [pid for pid in known if pid in table and table[pid][2][0] != "Z"]
 
 
-def stop(known, folder=None):
-    """Stop the processes in `known`, {pid: time of birth}, and all that came from them. Then what names `folder`, or works in it."""
+def stop(known, folder=None, patience=50):
+    """Stop the processes in `known`, {pid: time of birth}, and all that came from them. Then what names `folder`, or works in it.
+    It gets `patience`, in tenths of a second, to end by itself."""
     for n in range(150):
         known, alive = _family(known)
         if not alive:
             break
         for pid in alive:
             with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM if n < 50 else signal.SIGKILL)
+                os.kill(pid, signal.SIGTERM if n < patience else signal.SIGKILL)
         time.sleep(0.1)
     else:
         raise Stop(f"can't stop what the worker started: {alive}")
@@ -75,11 +76,12 @@ def stop(known, folder=None):
         with suppress(Stop):
             texts = run("lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpfn").stdout
             found += re.findall(rf"^p(\d+)\nfcwd\nn{re.escape(str(folder))}(?:/.*)?$", texts, re.M)
-        stop(dict.fromkeys(map(int, found)))
+        stop(dict.fromkeys(map(int, found)), None, patience)
 
 
-def supervise(argv, cwd, env, minutes, given="", folder=None):
+def supervise(argv, cwd, env, minutes, given="", folder=None, beside=None):
     """Run it, and then stop all that it started: also at the time limit, or when hopper itself is stopped.
+    `beside` is a process that serves it, and ends with it.
 
     Returns the exit code, None if the time ran out, and what it printed: output and errors.
     """
@@ -90,7 +92,7 @@ def supervise(argv, cwd, env, minutes, given="", folder=None):
         text.seek(0)
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=text, stdout=out, stderr=err, start_new_session=True,
                                    close_fds=folder is not None)  # a review keeps the lock of its slice, a worker gets nothing
-        known = {process.pid: None}
+        known = {x.pid: None for x in (process, beside) if x}
         try:
             while process.poll() is None and time.time() < end:
                 known, _ = _family(known)

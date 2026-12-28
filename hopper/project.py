@@ -9,6 +9,7 @@ from collections import Counter, namedtuple
 from contextlib import suppress
 from pathlib import Path
 
+from hopper import walls
 from hopper.log import Stop, is_amount, locked
 
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
@@ -71,6 +72,15 @@ RULES = {
     "local_servers": (lambda v: type(v) is bool, "true or false"),
     "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
     "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
+    "test_environment": (lambda v: isinstance(v, dict), "an object with `browser`"),
+}
+SHELL = "chrome-headless-shell"  # so nobody opens a folder with other things in it to the browser
+KINDS = {"browser": (lambda v: v is None or isinstance(v, dict), "an object with `path`")}
+BROWSER = {
+    "path": (lambda v: isinstance(v, str) and Path(v).name == SHELL and Path(v).parent.name.startswith(SHELL),
+             f"a file {SHELL}, in a folder whose name begins with that too"),
+    "env": (lambda v: isinstance(v, str) and re.fullmatch(r"[A-Z0-9_]+", v) and v not in walls.environment(Path("/")),
+            "a name in capital letters that hopper doesn't set itself"),
 }
 
 
@@ -81,12 +91,19 @@ def _wrong(found, rules, inside=""):
 
 def settings(text, branch="main"):
     try:
-        found = {**DEFAULTS, **json.loads(text)}
+        found = {**DEFAULTS, "test_environment": {}, **json.loads(text)}
     except (ValueError, TypeError, RecursionError):
         raise Stop(f"hopper.json on {branch} is not a JSON object") from None
     wrong = _wrong(found, RULES)
     if isinstance(found["escalate"], dict):
         wrong += _wrong(found["escalate"], {k: RULES[k] for k in ("model", "max_usd")}, "escalate.")
+    kinds = found["test_environment"]
+    if isinstance(kinds, dict):  # what may run beside a worker: ADR-0007
+        wrong += _wrong(kinds, KINDS, "test_environment.")
+        if isinstance(kinds.get("browser"), dict):
+            kinds["browser"].setdefault("env", "PUPPETEER_EXECUTABLE_PATH")
+            wrong += _wrong(kinds["browser"], BROWSER, "test_environment.browser.")
+            wrong += ["`test_environment.browser` needs `local_servers`: true"] * (found["local_servers"] is not True)
     if wrong:
         raise Stop(f"hopper.json on {branch}: {', '.join(wrong)}")
     return found

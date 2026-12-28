@@ -146,6 +146,11 @@ a try instead of $0.25. That is a hint from one project. Without `escalate`, a s
 **`AGENTS.md` and `CLAUDE.md`** go into the worker's prompt, so the test commands in them have to work behind the walls: `.venv/bin/…`, not `uvx` or the system's
 pytest. Offer to correct them, in a pull request of its own if `owner_files` names them.
 
+**If tests start a browser** (Puppeteer, or anything else that takes the path of one from a variable), none starts behind the walls. Ask for `test_environment` only if the tests start a browser. Without it
+the worker can't run those tests, and servo's check on GitHub is the first to see them, which is fine for a few. Have the user read what it opens, in the README of hopper under
+[Tests that need a browser](https://github.com/ramboz/hopper#tests-that-need-a-browser), and turn it on only after they say yes. It needs `"local_servers": true` as well, Chrome's headless shell in their home folder, which they
+install themselves with the command there, and tests that reach no page on the internet. Take the variable that the project's tests read for `env`. Step 3 then runs the checks with it.
+
 A worker reaches no program in the user's home folder. If the project's Python or Node is from pyenv, nvm or uv (`python3 -c 'import sys; print(sys.base_prefix)'`,
 `node -p process.execPath`), either one in `/opt/homebrew` or `/usr/local` will do, or name the folder of that version: `"tools": ["~/.pyenv/versions/3.12.4"]`,
 `["~/.nvm/versions/node/v22.11.0"]`, or a folder in `~/.local/share/uv/python`. The worker has no network, so `setup` installs everything before it starts. A

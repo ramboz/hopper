@@ -80,6 +80,7 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
 | `local_servers` | `true` if the tests start a server on this computer. Read [what it opens](#tests-that-start-a-server) first. Optional, `false` without it |
+| `test_environment` | a browser for tests that need one, see [below](#tests-that-need-a-browser). Optional, and off without it |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both of servo's checks and all other checks of the pull request, required or not, are green. What was not reviewed is left to you |
@@ -95,6 +96,36 @@ more than the tests need: the worker may then reach **everything that listens on
 internet, and it may listen on any address, also one that the local network reaches. If one of those programs reads files, runs commands or has a login, the worker can have it do so.
 There is no finer setting. Leave it off unless the tests need it ([ADR-0006](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0006-a-project-may-open-local-ports.md)).
 
+### Tests that need a browser
+
+Behind the walls, no browser starts. hopper can start one beside the worker, in walls of its own. It has to be Chrome's headless shell, not the full Chrome. Install it once, in a fixed version, in your
+home folder:
+
+```sh
+npx @puppeteer/browsers install chrome-headless-shell@147.0.7727.57 --path ~/browsers
+```
+
+It prints the path that `hopper.json` needs, beside `"local_servers": true`:
+
+```json
+"test_environment": {
+  "browser": {"path": "~/browsers/chrome-headless-shell/mac_arm-147.0.7727.57/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
+}
+```
+
+`env` is the variable in which your tests look for the browser. Without it, it is Puppeteer's, as above. Nothing in your tests has to change if they start the browser with Puppeteer's own options.
+
+- **What it opens:** a program outside the worker's walls does what the worker tells it. Its own walls let it reach this computer only, read the system's libraries and fonts and its own program,
+  and write in a folder of its own that goes with it. A page can't read your files, or tell which ones exist. But if somebody breaks the browser itself, they stand in its walls and
+  no longer in the worker's: they could find out which names exist in your folders, though not read them, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
+- **It can open ports that the local network reaches**, as the worker can with `local_servers`. Chrome's own port is for this computer only, but a page with a video call in it (WebRTC) makes Chrome open some for everybody.
+- **While it runs, other programs of yours can talk to it**, as with every browser that Puppeteer starts: any program on this computer, other accounts included.
+- **Tests can't reach pages on the internet**, also not if `hosts` names some. Up to six browsers can be open at once.
+- **hopper takes a list of options** and refuses any other by name, `--remote-debugging-pipe` (Puppeteer's `pipe: true`) among them.
+- **When you change its version, try the walls again:** `python3 bench/walls/run.py --browser PATH` in a clone of hopper. It takes a few minutes and costs nothing.
+
+[ADR-0007](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0007-a-test-environment-beside-the-worker.md) has the reasons.
+
 ## Commands
 
 Run them in your clone of the project. The command is `hosts/claude/bin/hopper` in a clone of hopper.
@@ -103,7 +134,7 @@ Run them in your clone of the project. The command is `hosts/claude/bin/hopper` 
 |---|---|
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig-lean`, `servo`, `gh`, or a Claude Code that is new enough. `--json` has the same as data |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig-lean`, `servo`, `gh`, a Claude Code that is new enough, or the browser that `hopper.json` names. `--json` has the same as data |
 | `hopper --version` | says which version of hopper this is, in any folder |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
@@ -132,6 +163,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 
 - **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
 - **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
+- **No browser starts behind the walls.** With `test_environment`, Chrome's headless shell runs beside the worker. No other browser, and no phone emulator, works yet.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.
@@ -149,6 +181,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 | [ADR-0004](docs/decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) | Why hopper starts the worker itself |
 | [ADR-0005](docs/decisions/adr-0005-a-stronger-model-after-two-tries.md) | Why a stronger model gets the later tries |
 | [ADR-0006](docs/decisions/adr-0006-a-project-may-open-local-ports.md) | What it means to let workers open local ports |
+| [ADR-0007](docs/decisions/adr-0007-a-test-environment-beside-the-worker.md) | Why a browser runs beside the worker, and what else could |
 | [AGENTS.md](AGENTS.md) | How to work on hopper |
 
 Other pages in `docs/` describe v0. License: [MIT](LICENSE).

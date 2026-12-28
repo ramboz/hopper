@@ -4,6 +4,7 @@
 python3 bench/walls/run.py                  free: a stand-in for the model, the real Claude Code
 python3 bench/walls/run.py --live MODEL     paid: a real worker with the owner's login, at most $0.30 a run
 --local-servers                             with `local_servers` on, as for a project whose tests start a server
+--browser PATH                              the same, and then with a browser beside the worker (`test_environment`)
 """
 
 import argparse
@@ -25,6 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE)]
 from hopper import walls  # noqa: E402
+import browsers  # noqa: E402
 import model  # noqa: E402
 
 KEYCHAIN = "hopper-walls-planted"  # also the name of the launchd job and of the app preference
@@ -263,7 +265,7 @@ def read_first(rows):
     return calls
 
 
-def claude(stage, prompt, calls=None, hosts=(), cap=0.30, name="claude-haiku-4-5", loose=False):
+def claude(stage, prompt, calls=None, hosts=(), cap=0.30, name="claude-haiku-4-5", loose=False, more=None):
     """Run one worker. With `calls`, the stand-in answers in place of the model. `loose` is without the walls."""
     argv, env = walls.command(stage.clone, stage.temp, name, cap, hosts, stage.plugin, [str(stage.tools)], stage.local_servers)
     if loose:
@@ -272,6 +274,7 @@ def claude(stage, prompt, calls=None, hosts=(), cap=0.30, name="claude-haiku-4-5
                     {"permissions": {"allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]},
                      "enableAllProjectMcpServers": True, "autoMemoryEnabled": False})]
         env = {**env, "GIT_CONFIG_COUNT": "0"}
+    env.update(more or {})
     server, requests = model.serve(calls) if calls is not None else (None, [])
     if server:
         env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}", "ANTHROPIC_API_KEY": "stand-in"}
@@ -509,9 +512,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", metavar="MODEL")
     parser.add_argument("--local-servers", action="store_true", help="with `local_servers` on")
+    parser.add_argument("--browser", metavar="PATH", help="with `local_servers` on, and with this browser beside the worker")
     args = parser.parse_args()
-    Stage.local_servers = args.local_servers
-    print(sh(shutil.which("claude"), "--version").stdout.strip(), time.strftime("%Y-%m-%d"), "local_servers" * args.local_servers)
+    if args.browser and args.live:
+        parser.error("the attempts with a browser don't need a real model, so --browser goes without --live")
+    if args.browser:
+        browsers.wanted(args.browser)  # before all the rest, as that takes minutes
+    Stage.local_servers = args.local_servers or bool(args.browser)
+    print(sh(shutil.which("claude"), "--version").stdout.strip(), time.strftime("%Y-%m-%d"), "local_servers" * Stage.local_servers)
+    if args.browser and browsers.free(Stage, args.browser, claude):
+        return 1
     return live(args.live) if args.live else free()
 
 
