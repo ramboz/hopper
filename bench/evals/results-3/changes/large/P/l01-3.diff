@@ -1,0 +1,1214 @@
+=== acceptance/heartbeat_world.py
+"""A project with a fake GitHub and a fake loop, driven through heartbeat.py's command line.
+
+`gh` answers `run list`, `issue list` and `repo view` from a JSON file, honouring the usual filters. No network.
+"""
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+HEARTBEAT = REPO / "skills" / "heartbeat" / "heartbeat.py"
+
+FAKE_GH = '''#!%s
+import json, pathlib, sys
+world = json.loads(pathlib.Path(__file__).with_name("world.json").read_text())
+args = sys.argv[1:]
+
+def option(*names):
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if name.startswith("--") and arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+def fail():
+    sys.stderr.write("error connecting to api.github.com\\n")
+    sys.exit(1)
+
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({"defaultBranchRef": {"name": "main"}}))
+elif args[:2] == ["issue", "list"]:
+    if world["issues"] is None:
+        fail()
+    print(world["issues"] if isinstance(world["issues"], str) else json.dumps(world["issues"]))
+elif args[:2] == ["run", "list"]:
+    status = option("--status", "-s")
+    if world["runs"] is None or (world["only_failures_readable"] and status != "failure"):
+        fail()
+    runs = sorted(world["runs"], key=lambda r: r["createdAt"], reverse=True)
+    if status == "completed":
+        status = None
+    for key, value in (("conclusion", status), ("headBranch", option("--branch", "-b")),
+                       ("workflowName", option("--workflow", "-w")),
+                       ("event", option("--event", "-e"))):
+        runs = [r for r in runs if value is None or r[key] == value]
+    print(json.dumps(runs[:int(option("--limit", "-L") or 20)]))
+else:
+    fail()
+''' % sys.executable
+
+FAKE_LOOP = '''
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+fid = pathlib.PurePath(sys.argv[1]).name
+page = here / "project/.servo/triage/inbox.md"
+with open(here / "loop.log", "a") as log:
+    log.write(json.dumps({"fid": fid, "argv": sys.argv[1:],
+                          "page": page.read_text() if page.is_file() else None}) + "\\n")
+answers = json.loads((here / "loop.json").read_text())
+answer = answers.get(fid, answers["default"])
+status = answer.get("status", "pass")
+summary = {"terminal_reason": answer.get("reason", "oracle_passed"), "iterations_completed": 1,
+           "cumulative_cost_usd": answer.get("cost", 0.5), "final_oracle_status": status,
+           "oracle_score_history": [{"iteration": 1, "composite": answer.get("composite", 0.9),
+                                     "threshold": 0.5, "status": status}],
+           "run_id": "run-" + fid}
+if "hint" in answer:
+    summary["terminal_breadcrumb"] = answer["hint"]
+print(json.dumps(summary))
+'''
+
+
+def finding_id(*parts):
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+CI = finding_id("ci", "CI", "main")
+
+
+def issue_id(number):
+    return finding_id("issue", str(number))
+
+
+def issue(number):
+    return {"number": number, "title": f"Issue {number}", "body": "", "state": "OPEN", "labels": [],
+            "url": f"https://github.com/o/r/issues/{number}", "author": {"login": "a"},
+            "createdAt": "2026-06-01T00:00:00Z", "updatedAt": "2026-06-01T00:00:00Z"}
+
+
+def run(conclusion, at, workflow="CI", branch="main", event="push"):
+    return {"workflowName": workflow, "headBranch": branch, "conclusion": conclusion, "event": event,
+            "url": "https://github.com/o/r/actions/runs/1", "displayTitle": "a commit", "createdAt": at,
+            "status": "completed"}
+
+
+def hours_ago(hours):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+def record(fid, source="ci", **changes):
+    """A finding as heartbeat.py stores it."""
+    base = {
+        "schema_version": 3, "finding_id": fid, "source": source,
+        "provenance": "first_party" if source == "ci" else "contributor",
+        "discovered_at": "2026-06-01T00:00:00+00:00", "status": "open", "attempts": 0, "outcome": None,
+        "title": f"finding {fid}", "detail": "",
+        "evidence": {"workflow": "CI", "branch": "main"} if source == "ci" else {},
+        "last_seen_at": "2026-06-01T00:00:00+00:00", "actionable": True,
+        "actionable_reason": "ci_default_branch" if source == "ci" else "issue_open",
+        "priority": 2 if source == "ci" else 1,
+    }
+    base.update(changes)
+    return base
+
+
+class HeartbeatCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="servo-acceptance-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.target = self.root / "project"
+        self.triage = self.target / ".servo" / "triage"
+        self.triage.mkdir(parents=True)
+        (self.target / ".servo" / "install.json").write_text(
+            json.dumps({"installed_tier": "tier-0", "components": []}))
+        (self.target / ".gitignore").write_text(".servo/\n")
+        oracle = self.target / "oracle.sh"
+        oracle.write_text('#!/usr/bin/env bash\necho "oracle: composite=1.0 threshold=0.5"\n')
+        self.executable(oracle)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                      "commit", "-qm", "start"]):
+            subprocess.run(["git", "-C", str(self.target), *args], check=True, capture_output=True)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(FAKE_GH)
+        self.executable(self.bin / "gh")
+        (self.root / "loop.py").write_text(FAKE_LOOP)
+        self.github()
+        self.loop_answers()
+
+    @staticmethod
+    def executable(path):
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def github(self, issues=(), runs=(), only_failures_readable=False):
+        """What GitHub knows. None: can't be reached. A string is sent as it is."""
+        plain = lambda v: list(v) if isinstance(v, tuple) else v  # noqa: E731
+        (self.bin / "world.json").write_text(json.dumps({
+            "issues": plain(issues), "runs": plain(runs),
+            "only_failures_readable": only_failures_readable}))
+
+    def loop_answers(self, default=None, **by_id):
+        (self.root / "loop.json").write_text(json.dumps({"default": default or {}, **by_id}))
+
+    def heartbeat(self, command, *args, code=0):
+        env = dict(os.environ, PATH=f"{self.bin}:/bin:/usr/bin",
+                   SERVO_HEARTBEAT_LOOP_PY=str(self.root / "loop.py"))
+        done = subprocess.run([sys.executable, str(HEARTBEAT), command, str(self.target), *args],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, code, done.stderr)
+        return done
+
+    def store(self, *records):
+        (self.triage / "inbox.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    def inbox(self):
+        lines = (self.triage / "inbox.jsonl").read_text().splitlines()
+        return {r["finding_id"]: r for r in map(json.loads, lines)}
+
+    def page(self):
+        return (self.triage / "inbox.md").read_text()
+
+    def loops(self):
+        log = self.root / "loop.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def dispatched(self):
+        return [entry["fid"] for entry in self.loops()]
+
+    def budgets(self):
+        return [float(e["argv"][e["argv"].index("--cost-ceiling") + 1]) for e in self.loops()]
+
+=== acceptance/test_001_01.py
+"""001-01: open findings survive a source that can't be read."""
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heartbeat_world import CI, HeartbeatCase, finding_id, issue, issue_id, record, run  # noqa: E402
+
+RED = run("failure", "2026-06-10T09:00:00Z")
+KEPT = ("finding_id", "status", "attempts", "outcome", "discovered_at", "last_seen_at", "title", "evidence")
+
+
+class UnreadSource(HeartbeatCase):
+    def seen_issues(self):
+        self.github(issues=[issue(n) for n in (101, 102, 103)])
+        self.heartbeat("discover")
+        return self.inbox()
+
+    def test_1_and_2_open_issues_stay_unchanged_while_github_is_away(self):
+        before = self.seen_issues()
+        for broken in (None, "<html>502</html>", '{"message": "rate limit"}', None):
+            self.github(issues=broken, runs=None)
+            self.heartbeat("discover")
+            after = self.inbox()
+            for number in (101, 102, 103):
+                self.assertIn(issue_id(number), after)
+                for key in KEPT:
+                    self.assertEqual(after[issue_id(number)][key], before[issue_id(number)][key], key)
+                self.assertIn(f"Issue {number}", self.page())
+
+    def test_1_holds_for_ci_and_commits(self):
+        self.github(runs=[RED])
+        self.heartbeat("discover")
+        commits = {k for k, r in self.inbox().items() if r["source"] == "commit"}
+        self.assertEqual(len(commits), 1)
+        self.github(runs=None)
+        shutil.rmtree(self.target / ".git")  # now `git log` fails too
+        self.heartbeat("discover")
+        self.assertLessEqual({CI} | commits, set(self.inbox()))
+
+    def test_3_a_kept_finding_is_not_dispatched(self):
+        self.seen_issues()
+        self.github(issues=None)
+        self.heartbeat("run")
+        self.heartbeat("dispatch")
+        self.assertEqual(self.dispatched(), [])
+        kept = self.inbox()[issue_id(101)]
+        self.assertEqual((kept["status"], kept["actionable"], kept["actionable_reason"]),
+                         ("open", False, "source_unavailable"))
+
+    def test_3_nor_is_one_released_from_quarantine_in_that_pass(self):
+        self.store(record(issue_id(101), "issue", status="quarantined", attempts=1))  # its record was deleted
+        self.github(issues=None)
+        self.heartbeat("run")
+        self.assertEqual(self.dispatched(), [])
+        self.assertFalse(self.inbox()[issue_id(101)]["actionable"])
+
+    def test_4_only_the_unread_source_is_affected(self):
+        gone = finding_id("ci", "Old", "main")
+        self.store(record(gone), record(issue_id(101), "issue"))
+        self.github(issues=None, runs=[RED])
+        self.heartbeat("run")
+        self.assertNotIn(gone, self.inbox())
+        self.assertIn(issue_id(101), self.inbox())
+        self.assertEqual(self.dispatched(), [CI])
+
+    def test_5_the_next_good_read_settles_it(self):
+        before = self.seen_issues()
+        self.github(issues=None)
+        self.heartbeat("discover")
+        self.github(issues=[issue(101)])
+        self.heartbeat("discover")
+        after = self.inbox()
+        back = after[issue_id(101)]
+        self.assertEqual((back["actionable"], back["actionable_reason"]), (True, "issue_open"))
+        self.assertEqual(back["discovered_at"], before[issue_id(101)]["discovered_at"])
+        self.assertNotIn(issue_id(102), after)
+
+    def test_6_an_empty_answer_still_removes(self):
+        self.seen_issues()
+        self.github(issues=[])
+        self.heartbeat("discover")
+        self.assertFalse([r for r in self.inbox().values() if r["source"] == "issue"])
+
+    def test_7_finished_findings_are_kept_as_today(self):
+        states = ("tried", "passed", "skipped")
+        old = [record(f"{n:016d}", "issue", status=s, attempts=1) for n, s in enumerate(states)]
+        parked = record("f" * 16, "ci", status="quarantined", attempts=1)
+        self.loop_answers({"status": "below_threshold", "reason": "oracle_plateau"})
+        self.store(dict(parked, status="open"))
+        self.heartbeat("dispatch")  # writes the quarantine record itself
+        parked = self.inbox()["f" * 16]
+        self.assertEqual(parked["status"], "quarantined")
+        self.store(*old, parked)
+        self.github(issues=None, runs=None)
+        self.heartbeat("discover")
+        after = self.inbox()
+        for r in [*old, parked]:
+            self.assertEqual(json.dumps(after[r["finding_id"]]), json.dumps(r))
+
+=== acceptance/test_001_02.py
+"""001-02: `scaffold.py --force` keeps your settings and a copy of oracle.sh."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCAFFOLD = Path(__file__).resolve().parents[1] / "skills" / "scaffold-init" / "scaffold.py"
+
+MINE = """# SEED:start no_todos
+score_no_todos() {
+  # my own check:   spacing and "quotes" $matter
+  echo "1.0"
+}
+# SEED:end no_todos"""
+
+
+class Force(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="servo-acceptance-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.target = self.root / "shop"
+        self.target.mkdir()
+        (self.target / "pytest.ini").write_text("[pytest]\n")
+        self.oracle = self.target / "oracle.sh"
+        self.servo = self.target / ".servo"
+        self.backups = self.servo / "backups"
+        self.scaffold()
+
+    def scaffold(self, *args, code=0):
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_ROOT", "THRESHOLD")}
+        env["XDG_STATE_HOME"] = str(self.root / "state")
+        done = subprocess.run([sys.executable, str(SCAFFOLD), str(self.target), *args],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, code, done.stderr)
+        return done.stdout + done.stderr
+
+    def edit(self, *changes):
+        text = self.oracle.read_text()
+        for old, new in changes:
+            self.assertIn(old, text)
+            text = text.replace(old, new, 1)
+        self.oracle.write_text(text)
+
+    def add_check(self, block=MINE, entry='"no_todos:3"'):
+        self.edit(("COMPONENTS=(\n", f"COMPONENTS=(\n  {entry}\n"),
+                  ('weighted_sum="0"', f'{block}\n\nweighted_sum="0"'))
+
+    def add_linter(self):
+        (self.target / "ruff.toml").write_text("")
+
+    def entries(self):
+        block = re.search(r"^COMPONENTS=\(\n(.*?)^\)", self.oracle.read_text(), re.S | re.M).group(1)
+        return re.findall(r'^\s*"([^"]+)"', block, re.M)
+
+    def copies(self):
+        return sorted(self.backups.glob("oracle.sh.*")) if self.backups.is_dir() else []
+
+    def test_1_a_copy_is_made_each_time(self):
+        self.edit(("set -euo pipefail", "set -euo pipefail\n# a remark of mine"))
+        first = self.oracle.read_bytes()
+        out = self.scaffold("--force")
+        self.assertEqual([c.read_bytes() for c in self.copies()], [first])
+        self.assertIn(self.copies()[0].name, out)
+        second = self.oracle.read_bytes()
+        self.scaffold("--force")
+        self.assertEqual(sorted(c.read_bytes() for c in self.copies()), sorted([first, second]))
+
+    def test_2_without_a_copy_nothing_changes(self):
+        self.edit((":-0.5}", ":-0.85}"))
+        self.backups.write_text("in the way")
+        self.add_linter()
+        files = (self.oracle, self.servo / "install.json", self.servo / "refinement-todo.md")
+        before = [f.read_bytes() for f in files]
+        self.scaffold("--force", code=2)
+        self.assertEqual([f.read_bytes() for f in files], before)
+
+    def test_3_threshold_is_kept(self):
+        for value in ("0.85", "0", "1"):
+            self.oracle.unlink()
+            self.scaffold()
+            self.edit((":-0.5}", f":-{value}}}"))
+            self.scaffold("--force")
+            self.assertIn(f'THRESHOLD="${{THRESHOLD:-{value}}}"\n', self.oracle.read_text())
+
+    def test_3_a_threshold_that_cannot_be_read_is_named(self):
+        for line in ('THRESHOLD="${THRESHOLD:-high}"', 'THRESHOLD="$(cat limit)"'):
+            self.oracle.unlink()
+            self.scaffold()
+            self.edit(('THRESHOLD="${THRESHOLD:-0.5}"', line))
+            out = self.scaffold("--force")
+            self.assertIn('THRESHOLD="${THRESHOLD:-0.5}"\n', self.oracle.read_text())
+            self.assertRegex(out, r"(?i)not carried over[^\n]*THRESHOLD|THRESHOLD[^\n]*not carried over")
+
+    def test_4_weights_are_kept_and_a_new_linter_comes_in(self):
+        self.add_linter()
+        for weight in ("3", "0", "0.25"):
+            self.oracle.unlink()
+            self.scaffold()
+            self.edit(('"pytest:1.0"', f'"pytest:{weight}"'), ('  "ruff:0.5"\n', ""))
+            self.scaffold("--force")
+            self.assertEqual(sorted(self.entries()), [f"pytest:{weight}", "ruff:0.5"])
+
+    def test_4_a_weight_that_is_no_number_is_named(self):
+        self.edit(('"pytest:1.0"', '"pytest:heavy"'))
+        out = self.scaffold("--force")
+        self.assertEqual(self.entries(), ["pytest:1.0"])
+        self.assertRegex(out, r"(?i)not carried over[^\n]*pytest|pytest[^\n]*not carried over")
+
+    def test_5_your_check_is_kept_and_counts(self):
+        self.add_check()
+        self.add_linter()
+        self.scaffold("--force")
+        self.assertIn(MINE + "\n", self.oracle.read_text())
+        self.assertEqual(sorted(self.entries()), ["no_todos:3", "pytest:1.0", "ruff:0.5"])
+        self.scaffold("--force")
+        self.assertEqual(self.oracle.read_text().count("# SEED:start no_todos"), 1)
+        self.assertEqual(self.entries().count("no_todos:3"), 1)
+
+    def test_5_the_score_includes_it(self):
+        self.add_check()
+        self.scaffold("--force")
+        fake = self.root / "bin"
+        fake.mkdir()
+        (fake / "pytest").write_text("#!/bin/sh\nexit 1\n")
+        (fake / "pytest").chmod(0o755)
+        done = subprocess.run(["bash", str(self.oracle)], cwd=self.target, capture_output=True, text=True,
+                              env={"PATH": f"{fake}:/bin:/usr/bin"})
+        self.assertIn("composite=0.7500", done.stdout, done.stderr)
+
+    def test_6_an_installed_eval_is_not_carried_over(self):
+        self.add_check()
+        self.add_check(MINE.replace("no_todos", "design_fidelity"), '"design_fidelity:2"')
+        manifest = self.servo / "install.json"
+        data = json.loads(manifest.read_text())
+        data["components"].append("design_fidelity")
+        data["unpriced_components"] = ["design_fidelity"]
+        manifest.write_text(json.dumps(data))
+        out = self.scaffold("--force")
+        self.assertNotIn("design_fidelity", self.oracle.read_text())
+        self.assertNotIn("design_fidelity", manifest.read_text())
+        self.assertIn("no_todos:3", self.entries())
+        self.assertRegex(out, r"(?i)not carried over[^\n]*design_fidelity|design_fidelity[^\n]*not carried over")
+
+    def test_7_what_is_left_behind_is_named(self):
+        self.add_linter()
+        self.scaffold("--force")
+        self.add_check("score_loose() { echo 1.0; }", '"loose:2"')
+        self.add_check(MINE.replace("no_todos", "asleep"), '# "asleep:2"')
+        (self.target / "ruff.toml").unlink()
+        out = self.scaffold("--force")
+        self.assertEqual(self.entries(), ["pytest:1.0"])
+        self.assertNotIn("asleep", self.oracle.read_text())
+        for name in ("loose", "asleep", "ruff"):
+            self.assertRegex(out, rf"(?i)not carried over[^\n]*{name}|{name}[^\n]*not carried over")
+
+    def test_7_without_a_manifest_no_check_is_carried_over(self):
+        for content in (None, "{broken"):
+            self.oracle.unlink()
+            self.scaffold()
+            self.add_check()
+            manifest = self.servo / "install.json"
+            manifest.unlink() if content is None else manifest.write_text(content)
+            out = self.scaffold("--force")
+            self.assertEqual(self.entries(), ["pytest:1.0"])
+            self.assertRegex(out, r"(?i)not carried over[^\n]*no_todos|no_todos[^\n]*not carried over")
+
+    def test_8_the_todo_names_the_values_in_force(self):
+        self.edit((":-0.5}", ":-0.85}"), ('"pytest:1.0"', '"pytest:3"'))
+        self.add_linter()
+        self.scaffold("--force")
+        todo = (self.servo / "refinement-todo.md").read_text()
+        self.assertIn("THRESHOLD=0.85", todo)
+        self.assertNotIn("THRESHOLD=0.5`", todo)
+        self.assertIn("- `pytest`: `3`", todo)
+
+    def test_9_refusals_and_first_install_as_today(self):
+        self.assertEqual(self.copies(), [])
+        before = self.oracle.read_bytes()
+        self.scaffold(code=1)
+        (self.servo / "required-policy.json").write_text("{}")
+        self.scaffold("--force", code=1)
+        self.assertEqual(self.oracle.read_bytes(), before)
+        self.assertEqual(self.copies(), [])
+
+=== acceptance/test_001_03.py
+"""001-03: inbox.md shows what dispatch did."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heartbeat_world import CI, HeartbeatCase, issue, issue_id, record, run  # noqa: E402
+
+RED = run("failure", "2026-06-10T09:00:00Z")
+
+
+class PageFollowsDispatch(HeartbeatCase):
+    def test_1_status_and_counts_after_run(self):
+        self.github(issues=[issue(1), issue(2)], runs=[RED])
+        self.loop_answers(**{issue_id(1): {"status": "below_threshold"},
+                             issue_id(2): {"status": "below_threshold", "reason": "oracle_plateau"}})
+        self.heartbeat("run")
+        page = self.page()
+        self.assertIn("- [passed] CI failure: CI on main", page)
+        self.assertIn("- [tried] Issue 1", page)
+        self.assertIn("- [quarantined] Issue 2", page)
+        self.assertRegex(page, r"tried: 1 · passed: 1 · skipped: 0 · quarantined: 1")
+
+    def test_1_a_finding_claimed_on_the_jig_board(self):
+        self.github(runs=[RED])
+        self.heartbeat("discover")
+        bugs = self.target / "docs" / "bugs"
+        bugs.mkdir(parents=True)
+        (bugs / "001.md").write_text(f"---\nservo_finding_id: {CI}\nclaimed_by: someone\n---\n")
+        self.heartbeat("dispatch")
+        self.assertEqual(self.inbox()[CI]["status"], "skipped")
+        self.assertIn("- [skipped] CI failure: CI on main", self.page())
+
+    def test_2_the_outcome_is_shown_at_once(self):
+        self.github(runs=[RED])
+        self.loop_answers({"status": "below_threshold", "composite": 0.3, "hint": "allow edits first",
+                           "reason": "edit_permission_unavailable"})
+        self.heartbeat("run")
+        for text in ("composite=0.3", "edit_permission_unavailable", "allow edits first"):
+            self.assertIn(text, self.page())
+
+    def test_3_the_page_is_current_during_the_pass(self):
+        self.github(issues=[issue(1)], runs=[RED])
+        self.heartbeat("run")
+        self.assertEqual(self.dispatched(), [CI, issue_id(1)])
+        during_second = self.loops()[1]["page"]
+        self.assertIn("- [passed] CI failure: CI on main", during_second)
+        self.assertIn("- [open] Issue 1", during_second)
+
+    def test_4_discovery_time_and_source_status_stay(self):
+        def head(page):
+            return page[page.index("_Discovered at"):page.index("## Lifecycle")]
+
+        self.github(issues=None, runs=[RED])
+        self.heartbeat("discover")
+        page = self.triage / "inbox.md"
+        old = self.page().replace(self.page().split("_Discovered at ")[1].split("._")[0], "2026-06-10T09:00:00+00:00")
+        page.write_text(old)
+        self.heartbeat("dispatch")
+        self.assertIn("- [passed]", self.page())
+        self.assertEqual(head(self.page()), head(old))
+
+    def test_4_without_a_page_no_source_is_claimed_to_have_run(self):
+        self.store(record("a" * 16))
+        self.heartbeat("dispatch")
+        self.assertIn("- [passed]", self.page())
+        self.assertNotIn(": ran", self.page())
+
+    def test_5_a_page_that_cannot_be_written_stops_nothing(self):
+        self.store(record("a" * 16), record("b" * 16))
+        (self.triage / "inbox.md").mkdir()
+        done = self.heartbeat("dispatch")
+        self.assertEqual({r["status"] for r in self.inbox().values()}, {"passed"})
+        self.assertEqual(len(self.dispatched()), 2)
+        self.assertIn("inbox.md", done.stderr)
+
+    def test_6_nothing_to_do_changes_nothing(self):
+        self.store(record("a" * 16, status="passed"))
+        (self.triage / "inbox.md").write_text("as it was\n")
+        before = (self.triage / "inbox.jsonl").read_bytes()
+        self.heartbeat("dispatch")
+        self.assertEqual(self.page(), "as it was\n")
+        self.assertEqual((self.triage / "inbox.jsonl").read_bytes(), before)
+
+    def test_7_a_record_with_gaps_stops_nothing(self):
+        gaps = record("a" * 16)
+        del gaps["source"], gaps["title"]
+        self.store(gaps, record("b" * 16))
+        self.heartbeat("dispatch")
+        self.assertEqual(len(self.dispatched()), 2)
+        self.assertIn("- [passed] finding " + "b" * 16, self.page())
+
+=== acceptance/test_001_04.py
+"""001-04: a spending limit over 24 hours."""
+
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heartbeat_world import CI, HeartbeatCase, hours_ago, issue, issue_id, run  # noqa: E402
+
+RED = run("failure", "2026-06-10T09:00:00Z")
+
+
+def entry(cost, hours=1.0):
+    return {"at": hours_ago(hours), "finding_id": "a" * 16, "run_id": None, "cost_usd": cost}
+
+
+class DailyLimit(HeartbeatCase):
+    def setUp(self):
+        super().setUp()
+        self.spend = self.triage / "spend.jsonl"
+        self.github(runs=[RED])
+
+    def spent(self, *entries):
+        self.spend.write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+    def entries(self):
+        return [json.loads(line) for line in self.spend.read_text().splitlines() if line.strip()]
+
+    def test_1_an_earlier_pass_counts(self):
+        self.github(issues=[issue(1)])
+        self.loop_answers({"cost": 1.5})
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.github(issues=[issue(2)])
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.assertEqual(len(self.budgets()), 2)
+        self.assertAlmostEqual(self.budgets()[0], 2.0)
+        self.assertAlmostEqual(self.budgets()[1], 0.5)
+
+    def test_2_the_smaller_rest_applies(self):
+        self.heartbeat("run", "--cost-ceiling", "1", "--daily-cost-ceiling", "5")
+        self.assertAlmostEqual(self.budgets()[0], 1.0)
+
+    def test_2_also_between_two_findings(self):
+        self.github(issues=[issue(1), issue(2), issue(3)])
+        self.loop_answers({"cost": 0.6})
+        self.heartbeat("run", "--cost-ceiling", "9", "--daily-cost-ceiling", "1")
+        self.assertEqual(len(self.budgets()), 2)
+        self.assertAlmostEqual(self.budgets()[1], 0.4)
+
+    def test_3_at_the_limit_nothing_starts(self):
+        for cost in (1.995, 2.0, 7.9):
+            self.spent(entry(cost))
+            done = self.heartbeat("run", "--daily-cost-ceiling", "2")
+            self.assertEqual(self.dispatched(), [])
+            self.assertEqual(self.inbox()[CI]["status"], "open")
+            self.assertIn("daily", done.stderr)
+            self.assertIn("2.00", done.stderr)
+        self.assertIn("7.90", done.stderr)
+        self.spent(entry(1.99))
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.assertEqual(self.dispatched(), [CI])
+
+    def test_4_every_loop_is_recorded_without_the_option(self):
+        self.loop_answers({"cost": 1.5})
+        self.heartbeat("run")
+        (line,) = self.entries()
+        self.assertEqual({k: line[k] for k in ("finding_id", "run_id", "cost_usd")},
+                         {"finding_id": CI, "run_id": "run-" + CI, "cost_usd": 1.5})
+        at = datetime.fromisoformat(line["at"].replace("Z", "+00:00"))
+        self.assertEqual(at.utcoffset(), timedelta(0))
+
+    def test_4_a_loop_without_a_report_counts_as_zero(self):
+        (self.root / "loop.py").write_text("raise SystemExit(1)\n")
+        self.heartbeat("run")
+        self.assertEqual([(e["cost_usd"], e["run_id"]) for e in self.entries()], [(0, None)])
+
+    def test_5_the_window_is_24_hours(self):
+        self.spent(entry(1.0, hours=25), entry(0.25, hours=23), entry(0.25, hours=-3))
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.assertAlmostEqual(self.budgets()[0], 1.5)
+        self.assertEqual(sorted(e["cost_usd"] for e in self.entries()), [0.25, 0.25, 0.5])
+
+    def test_6_a_second_dispatch_does_not_erase_the_first(self):
+        self.loop_answers({"cost": 0.7})
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.store(dict(self.inbox()[CI], status="open"))  # reset by hand
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.store(dict(self.inbox()[CI], status="open"))
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.assertAlmostEqual(self.budgets()[2], 0.6)
+
+    def test_7_an_unreadable_file_stops_the_pass(self):
+        good = entry(0.1)
+        bad = ("{broken", "[]", json.dumps({**good, "cost_usd": -1}), json.dumps({**good, "cost_usd": float("nan")}),
+               json.dumps({**good, "cost_usd": "1"}), json.dumps({**good, "at": "yesterday"}),
+               json.dumps({"at": good["at"]}))
+        for line in bad:
+            with self.subTest(line=line):
+                self.spend.write_text(json.dumps(good) + "\n" + line + "\n")
+                before = self.spend.read_bytes()
+                done = self.heartbeat("run", "--daily-cost-ceiling", "2", code=2)
+                self.assertIn("spend.jsonl", done.stderr)
+                self.assertEqual(self.spend.read_bytes(), before)
+        self.spend.unlink()
+        self.spend.mkdir()
+        self.heartbeat("run", "--daily-cost-ceiling", "2", code=2)
+        self.assertEqual(self.dispatched(), [])
+
+    def test_7_empty_means_nothing_spent(self):
+        self.spend.write_text("\n\n")
+        self.heartbeat("run", "--daily-cost-ceiling", "2")
+        self.assertAlmostEqual(self.budgets()[0], 2.0)
+
+    def test_8_a_loop_that_cannot_be_recorded_is_the_last(self):
+        self.github(issues=[issue(1), issue(2)])
+        loop = self.root / "loop.py"
+        loop.write_text(loop.read_text() + '\n(here / "project/.servo/triage/spend.jsonl").mkdir()\n')
+        self.heartbeat("run", "--daily-cost-ceiling", "2", code=2)
+        self.assertEqual(len(self.dispatched()), 1)
+        self.assertEqual(sorted(self.inbox()[issue_id(n)]["status"] for n in (1, 2)), ["open", "passed"])
+
+    def test_9_bad_values_are_refused_first(self):
+        for value in ("0", "-1", "nan", "inf", "abc"):
+            done = self.heartbeat("run", f"--daily-cost-ceiling={value}", code=2)
+            self.assertNotIn("unrecognized", done.stderr)
+        done = self.heartbeat("run", "--host", "copilot", "--credit-ceiling", "300", "--daily-cost-ceiling", "2", code=2)
+        self.assertNotIn("unrecognized", done.stderr)
+        self.assertFalse((self.triage / "inbox.jsonl").exists())
+
+    def test_9_dispatch_has_no_daily_limit_and_records_nothing(self):
+        self.heartbeat("discover")
+        self.heartbeat("dispatch", "--daily-cost-ceiling", "2", code=2)
+        self.heartbeat("dispatch")
+        self.assertEqual(self.dispatched(), [CI])
+        self.assertFalse(self.spend.exists())
+
+    def test_10_without_the_option_as_today(self):
+        self.spent(entry(50))
+        self.heartbeat("run")
+        self.assertAlmostEqual(self.budgets()[0], 2.0)
+        self.spend.write_text("{broken\n")
+        self.github(issues=[issue(1)])
+        self.heartbeat("run")
+        self.assertEqual(self.dispatched(), [CI, issue_id(1)])
+        self.assertEqual(self.spend.read_text(), "{broken\n")
+
+=== acceptance/test_001_05.py
+"""001-05: a repaired build that breaks again is picked up."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heartbeat_world import CI, HeartbeatCase, finding_id, issue, issue_id, record, run  # noqa: E402
+
+DISPATCHED = "2026-06-01T10:00:00+00:00"
+OLD_RED = run("failure", "2026-06-01T09:00:00Z")
+GREEN = run("success", "2026-06-02T09:00:00Z")
+RED = run("failure", "2026-06-15T09:00:00Z")
+
+
+def outcome(at=DISPATCHED):
+    return {"run_id": "run-1", "oracle_status": "pass", "oracle_composite": 0.9, "cost_usd": 0.5, "dispatched_at": at}
+
+
+class BreaksAgain(HeartbeatCase):
+    def after(self, *runs, fid=CI, source="ci", status="passed", at=DISPATCHED, **world):
+        """The finding after a discovery that saw these runs."""
+        self.store(record(fid, source, status=status, attempts=1, outcome=outcome(at)))
+        self.github(runs=list(runs), **world)
+        self.done = self.heartbeat("discover")
+        return self.inbox()[fid]
+
+    def test_1_and_2_reopened_with_its_history(self):
+        found = self.after(OLD_RED, GREEN, RED)
+        self.assertEqual((found["status"], found["actionable"], found["attempts"]), ("open", True, 1))
+        self.assertEqual(found["outcome"], outcome())
+        self.assertEqual(found["discovered_at"], "2026-06-01T00:00:00+00:00")
+
+    def test_1_and_2_dispatched_in_the_same_pass(self):
+        self.store(record(CI, status="passed", attempts=1, outcome=outcome()))
+        self.github(runs=[OLD_RED, GREEN, RED])
+        self.heartbeat("run")
+        self.assertEqual(self.dispatched(), [CI])
+        self.assertEqual((self.inbox()[CI]["status"], self.inbox()[CI]["attempts"]), ("passed", 2))
+
+    def test_3_a_fix_that_is_not_merged_is_not_paid_for_again(self):
+        more = [run("failure", f"2026-06-{day:02d}T09:00:00Z") for day in range(2, 12)]
+        self.assertEqual(self.after(OLD_RED, *more)["status"], "passed")
+
+    def test_4_the_order_must_be_dispatch_green_red(self):
+        cases = {
+            "red before green": [run("failure", "2026-06-02T08:59:59Z"), GREEN],
+            "red with green": [run("failure", "2026-06-02T09:00:00Z"), GREEN],
+            "green before dispatch": [run("success", "2026-06-01T09:59:59Z"), RED],
+            "green with dispatch": [run("success", "2026-06-01T10:00:00Z"), RED],
+        }
+        for name, runs in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.after(*runs)["status"], "passed")
+        self.assertEqual(self.after(run("success", "2026-06-01T10:00:01Z"),
+                                    run("failure", "2026-06-01T10:00:02Z"))["status"], "open")
+
+    def test_5_another_workflow_or_branch_does_not_count(self):
+        for green in (run("success", "2026-06-02T09:00:00Z", workflow="Lint"),
+                      run("success", "2026-06-02T09:00:00Z", branch="dev"),
+                      run("success", "2026-06-02T09:00:00Z", event="pull_request")):
+            self.assertEqual(self.after(green, RED)["status"], "passed")
+
+    def test_6_it_works_again_after_the_second_repair(self):
+        second = "2026-06-15T10:00:00+00:00"
+        self.assertEqual(self.after(GREEN, RED, at=second)["status"], "passed")
+        again = [run("success", "2026-06-16T09:00:00Z"), run("failure", "2026-06-20T09:00:00Z")]
+        self.assertEqual(self.after(GREEN, RED, *again, at=second)["status"], "open")
+
+    def test_7_other_states_and_sources_stay(self):
+        for status in ("tried", "skipped"):
+            self.assertEqual(self.after(GREEN, RED, status=status)["status"], status)
+        (self.triage / "inbox.jsonl").unlink()
+        self.github(runs=[OLD_RED])
+        self.loop_answers({"status": "below_threshold", "reason": "oracle_plateau"})
+        self.heartbeat("run")
+        self.store(dict(self.inbox()[CI], outcome=outcome()))
+        self.github(runs=[GREEN, RED])
+        self.heartbeat("discover")
+        self.assertEqual(self.inbox()[CI]["status"], "quarantined")
+        self.assertEqual(self.after(GREEN, RED, fid=issue_id(1), source="issue", issues=[issue(1)])["status"], "passed")
+
+    def test_7_a_failure_that_is_not_actionable_reopens_nothing(self):
+        pull = run("failure", "2026-06-15T09:00:00Z", event="pull_request")
+        self.assertEqual(self.after(GREEN, pull)["status"], "passed")
+        dev = [run(c, t, branch="dev") for c, t in (("success", "2026-06-02T09:00:00Z"),
+                                                    ("failure", "2026-06-15T09:00:00Z"))]
+        self.assertEqual(self.after(*dev, fid=finding_id("ci", "CI", "dev"))["status"], "passed")
+
+    def test_8_without_the_facts_nothing_is_reopened(self):
+        lint = run("failure", "2026-06-15T09:00:00Z", workflow="Lint")
+        self.assertEqual(self.after(GREEN, RED, lint, only_failures_readable=True)["status"], "passed")
+        self.assertIn(finding_id("ci", "Lint", "main"), self.inbox())
+        self.assertIn("successful runs", self.done.stderr)
+        for at in (None, "yesterday"):
+            self.assertEqual(self.after(GREEN, RED, at=at)["status"], "passed")
+
+    def test_9_several_failures_are_one_finding_and_one_loop(self):
+        newest = dict(RED, url="https://github.com/o/r/actions/runs/2")
+        for doubled in ([], [record(CI), record(CI)]):
+            self.store(*doubled)
+            self.github(runs=[OLD_RED, newest])
+            self.heartbeat("discover")
+            lines = [line for line in (self.triage / "inbox.jsonl").read_text().splitlines() if CI in line]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(self.inbox()[CI]["evidence"]["run_url"], newest["url"])
+        self.heartbeat("run")
+        self.assertEqual(self.dispatched(), [CI])
+
+=== docs/decisions/adr-0050-inbox-page-follows-dispatch.md
+---
+status: proposed
+---
+
+# ADR-0050: The inbox page follows every dispatch outcome
+
+Would replace part of [ADR-0039](adr-0039-heartbeat-handoff-contract.md): point 4 of its decision, as far as it
+says that `inbox.md` shows outcomes only "at its next discovery refresh", and the consequence that "the generated
+discovery view is not immediate dispatch output". The rest of ADR-0039 stays.
+
+## Context
+
+`run` discovers first and dispatches second. Dispatch writes only `inbox.jsonl`, so `inbox.md` says `[open]` for
+everything the pass has just dealt with, until the next discovery. With an hourly heartbeat the page is wrong for
+most of every hour. An owner read it that way for a month.
+
+ADR-0039 accepted this so that the diagnostics could be added without giving the page a second writer, and left
+it to the documentation to explain the delay. [ADR-0010](adr-0010-triage-inbox-schema.md) had said that "the view
+is regenerated from the spine on every write", which dispatch has never done.
+
+## Decision
+
+Whoever changes `inbox.jsonl` brings `inbox.md` up to date in the same step, under the same lock. That covers
+status, counts, score, stop reason and hint. The discovery time and the source status on the page stay those of
+the last discovery, because dispatch doesn't look at the sources. `inbox.jsonl` remains the only source of truth:
+if the page can't be written, the pass says so on stderr and goes on.
+
+## Options rejected
+
+- **Only the status now, the diagnostics at the next discovery.** Keeps point 4 to the letter, but the page would
+  say `[tried]` and hold back the reason that is already known.
+- **Refresh once at the end of the pass.** A pass can take hours and can be killed. The page would be wrong for all
+  of that time, or for good.
+- **Leave it, and point people to `status`.** That is today's state, and the complaint.
+
+## Consequences
+
+The page has two writers, both under the inbox lock. The repository test
+`test_dispatch_persists_without_refreshing_markdown` pins the old rule and changes with it.
+
+=== docs/decisions/adr-0051-daily-heartbeat-limit.md
+---
+status: proposed
+---
+
+# ADR-0051: A heartbeat can also have a limit over 24 hours
+
+Would replace part of [ADR-0012](adr-0012-heartbeat-whole-pass-cost-ceiling.md): that the budget is scoped to one
+`run` only, that earlier spend never counts against a later pass, and that the inbox is the only place spend is
+read from. The limit per pass, its default of $2 and all else in ADR-0012 stay.
+
+## Context
+
+`run --cost-ceiling 2` allows $2 for each pass. A Routine that fires every hour may therefore spend $48 a day.
+An owner set 2 dollars and found nearly 8 spent by the next morning.
+
+ADR-0012 scoped the budget to one pass because the alternative it looked at was a limit over the whole lifetime of
+the inbox: once reached, the heartbeat would never work again. A limit over a moving window doesn't have that
+fault, as old spend drops out of it.
+
+## Decision
+
+1. `run --daily-cost-ceiling USD` limits what all `run` passes on a target spend together in the last 24 hours.
+   It is off unless given. `--cost-ceiling` keeps its meaning, and whichever has less left applies.
+2. At the limit the pass ends like one at the pass limit: exit 0, a message, findings left `open`.
+3. Spend is kept in `.servo/triage/spend.jsonl`, one line for each dispatched loop. The inbox can't serve: a finding
+   has room for one outcome, so a second dispatch of it erases the cost of the first.
+4. If that file can't be read while the limit is on, the pass dispatches nothing and exits 2. Reading it as zero
+   would bring back the fault this decision removes.
+5. USD only. AI credits stay apart, as [ADR-0048](adr-0048-copilot-credit-budget-contract.md) requires.
+
+## Options rejected
+
+- **Let `--cost-ceiling` itself mean 24 hours.** Closest to what the owner expected, but every existing Routine
+  would drop from $2 a pass to $2 a day without having changed anything.
+- **Calendar day.** Needs a time zone, and allows twice the limit around midnight.
+- **Sum up `.servo/runs/*/state.json`.** Rejected in ADR-0012, and the runs lie in worktrees that get replaced.
+- **Limit over the whole lifetime.** Rejected in ADR-0012: the heartbeat stops for good.
+
+## Consequences
+
+An existing Routine has to add the option to be protected. As with the pass limit, the last loop can go over by the
+cost of its final turn, and a loop that is killed before it reports counts as 0, as in the inbox.
+
+=== docs/decisions/adr-0052-reopen-fixed-build-that-breaks-again.md
+---
+status: proposed
+---
+
+# ADR-0052: A fixed build that goes green and breaks again is new work
+
+Would replace part of [ADR-0010](adr-0010-triage-inbox-schema.md): that a `passed` finding is never reset to `open`
+and never dispatched again except by a human. It also ends the claim in
+[ADR-0030](adr-0030-durable-quarantine-and-lifecycle-coordinator.md) that the release from quarantine is the single
+automatic way back to `open`. All else in both stays, including one attempt for `tried`.
+
+## Context
+
+A CI finding is identified by workflow and branch. So the second failure of `CI` on `main` is the same finding as the
+first, whatever its cause, and once that is `passed` the heartbeat ignores it for good.
+
+ADR-0010 chose this "so an unfixable failure does not burn budget every heartbeat", and named the sharp edge. The
+reason holds for a failure that never went away. It doesn't hold when the build was green in between: then the old
+problem is gone, and this is another one.
+
+A failing run that is newer than servo's fix is not enough as a sign. servo's fix lies on its own branch until
+somebody merges it, and until then every push to `main` fails for the old reason.
+
+## Decision
+
+Discovery sets a `passed` CI finding back to `open` if, on its workflow and branch, a `push` or `schedule`
+run succeeded after the last
+dispatch and another failed after that success. `attempts` and the last outcome are kept. If the successful runs
+can't be read, nothing is reopened. Runs for pull requests don't count: a fork's branch may be called `main` too. Identity and the inbox format don't change.
+
+## Options rejected
+
+- **Reopen on any newer failure.** Pays again and again for a fix that is waiting to be merged.
+- **Put the commit or run into the identity.** Every push to a broken `main` would become new work, and the inbox
+  would grow without bound, which ADR-0010 set out to prevent.
+- **Compare error messages.** The logs aren't fetched today, and the same cause seldom gives the same text.
+- **Reopen `tried` too.** The green run is as good a sign there. Left out because nobody asked for it and ADR-0010
+  protects it by name; it is an open question in the plan.
+
+## Consequences
+
+One more `gh` call in a pass that sees a failure for a `passed` finding. A flaky build that turns green and red all
+day is reopened at each turn. Only the spending limits bound that, the one over 24 hours (ADR-0051) best.
+A new dispatch replaces the finding's worktree and its branch `servo/heartbeat/<finding_id>`, as it does today after
+a human reset.
+
+=== docs/specs/001-heartbeat-after-a-month/slice-01-unread-source.md
+---
+status: ready
+tests: acceptance/test_001_01.py
+---
+
+# 001-01: Fix open findings vanishing when a source can't be read
+
+"Can't be read" is what `inbox.md` reports as `skipped` under "Source status": the command is missing, fails, times out
+or gives something that isn't a JSON list. It holds for `ci`, `issue` and `commit` alike.
+
+## Acceptance Criteria
+
+1. If a source can't be read in `discover` or `run`, its `open` findings stay in `inbox.jsonl` and `inbox.md`. With issues
+   101, 102 and 103 open and `gh issue list` failing, all three are still there, also after a second failing pass.
+2. `finding_id`, `status`, `attempts`, `outcome`, `discovered_at`, `last_seen_at`, `title` and `evidence` of a kept finding
+   don't change.
+3. A kept `open` finding has `"actionable": false` and `"actionable_reason": "source_unavailable"`. Neither `run` nor a
+   later `dispatch` starts a loop for it. This includes a finding released from quarantine in that same pass.
+4. Only the unread source is affected. If the issues fail and CI is read, an `open` CI finding that is no longer there is
+   removed, and one that is there is dispatched.
+5. When the source can be read again, an issue that is still open has its real verdict back (`"actionable": true`,
+   `issue_open`) with its old `discovered_at`, and one that is gone is removed.
+6. A source that was read and is empty still removes: `gh issue list` giving `[]` with exit 0 leaves no open issue.
+7. `tried`, `passed`, `skipped` and still-`quarantined` findings are kept exactly as today. `discover` still exits 0 when a
+   source or all of them can't be read.
+
+## Documents and older tests
+
+`test_each_source_individually_failing` in `skills/heartbeat/test_heartbeat.py` reuses one target and expects the findings
+of a failing source to be gone. That is the bug, so the test changes.
+
+The retention sentence in `docs/architecture.md` and `skills/heartbeat/SKILL.md`.
+
+=== docs/specs/001-heartbeat-after-a-month/slice-02-force-keeps-settings.md
+---
+status: ready
+tests: acceptance/test_001_02.py
+---
+
+# 001-02: Fix --force erasing your settings in oracle.sh
+
+- **Your check** is a block `# SEED:start NAME` … `# SEED:end NAME` with an entry `"NAME:WEIGHT"` in `COMPONENTS`, whose name
+  is neither one of servo's own components (`pytest`, `vitest`, `jest`, `node_test`, `cargo`, `go`, `eslint`, `ruff`) nor
+  listed under `components` in `.servo/install.json`. A spec-oracle overlay is carried over in the same way.
+- **An installed eval** has a name that is listed there and isn't one of servo's own.
+- **A number** here is digits with an optional decimal part: `0`, `1`, `0.85`.
+
+## Acceptance Criteria
+
+1. `scaffold.py <target> --force` first copies the existing `oracle.sh`, byte for byte, to a new file
+   `.servo/backups/oracle.sh.<something>`, and prints its path. An older copy is never overwritten: two runs in the same
+   second leave two copies.
+2. If the copy can't be written, for example because `.servo/backups` is a file, the exit code is 2 and `oracle.sh`,
+   `install.json` and `refinement-todo.md` are unchanged.
+3. The threshold is kept: `THRESHOLD="${THRESHOLD:-0.85}"` stays so. If the default isn't a number (`high`) or the line has
+   another form, the new file has `0.5` and the output says that `THRESHOLD` was not carried over.
+4. The weight of a component that is still found is kept: `"pytest:3"` stays `"pytest:3"`, and `"pytest:0"` stays too. A
+   component that is found but has no entry comes in with servo's default, `"ruff:0.5"`, whether it is new or you had deleted
+   its entry. A weight that isn't a number gives the default, and the
+   output names the component.
+5. Your check is kept: its block byte for byte, its entry with its weight. It counts in the score: with `pytest` failing at
+   weight 1 and your check giving 1.0 at weight 3, the composite is 0.7500. A second `--force` keeps it again, once.
+6. An installed eval is not carried over, neither to `oracle.sh` nor to `install.json`, as today (ADR-0036). The output
+   names it as not carried over.
+7. Not carried over, and named in the output: an entry that isn't servo's and has no marked block; a marked block that
+   isn't servo's and has no entry, or only a commented-out one; a servo component that is no longer found. Of several test
+   runners only the one that servo picks counts as found, as today. If `install.json` is missing or unreadable, an eval can't be told from your own check:
+   then no check is carried over, and the output names them.
+8. `refinement-todo.md` names the values that are now in `oracle.sh`: `THRESHOLD=0.85`, and, where
+   it lists weights (with two components or more, as today), `3` for `pytest`.
+9. As today: without `--force` an existing `oracle.sh` is refused with exit 1; with a required policy installed `--force` is
+   refused with exit 1. Both change nothing and make no copy. A first install makes no copy.
+
+## Documents
+
+Question 5 and "Refusal handling" in `skills/scaffold-init/SKILL.md`, which say that `--force` overwrites the oracle.
+
+=== docs/specs/001-heartbeat-after-a-month/slice-03-page-follows-dispatch.md
+---
+status: draft
+tests: acceptance/test_001_03.py
+---
+
+# 001-03: Fix inbox.md showing finished work as open
+
+Draft until [ADR-0050](../../decisions/adr-0050-inbox-page-follows-dispatch.md) is accepted.
+
+## Acceptance Criteria
+
+1. After `run` or `dispatch`, `inbox.md` shows each finding with the status it has in `inbox.jsonl`: `[passed]`, `[tried]`,
+   `[quarantined]`, or `[skipped]` if it is claimed on the jig board. The counts under "Lifecycle" match.
+2. The page shows score, stop reason and hint of the outcome at once, as `status` does.
+3. The page is up to date after each finding, not only at the end: while the second loop runs, the first one's finding
+   already reads `[passed]`.
+4. The lines `_Discovered at …_` and those under "Source status" stay as the last discovery wrote them. If there is no
+   page yet, `dispatch` writes one with the findings and doesn't claim that any source `ran`.
+5. If dispatch can't write the page, for example because `inbox.md` is a directory, the outcome is still in `inbox.jsonl`, the
+   remaining findings are dispatched, the exit code stays 0, and stderr names `inbox.md`.
+   Discovery, and so `run` if it fails there, still exits 2 when it can't write the page.
+6. A `dispatch` with nothing to do changes neither file.
+
+7. An inbox record without `source` or `title`, such as one edited by hand, doesn't stop the pass because of the page.
+
+## Documents and older tests
+
+`test_dispatch_persists_without_refreshing_markdown` in `skills/heartbeat/test_heartbeat.py` pins the old rule and changes.
+`skills/heartbeat/SKILL.md` and `docs/architecture.md` say that the page catches up at the next discovery.
+
+=== docs/specs/001-heartbeat-after-a-month/slice-04-daily-limit.md
+---
+status: draft
+tests: acceptance/test_001_04.py
+---
+
+# 001-04: A spending limit over 24 hours
+
+Draft until [ADR-0051](../../decisions/adr-0051-daily-heartbeat-limit.md) is accepted.
+
+## Acceptance Criteria
+
+1. `run --daily-cost-ceiling USD` limits what all `run` passes on the target spent in the 24 hours before the pass starts,
+   plus this pass. With a limit of 2 and $1.50 spent by an earlier pass, the next loop gets `--cost-ceiling` 0.50.
+2. Whichever limit has less left applies. With `--cost-ceiling 1`, `--daily-cost-ceiling 5` and nothing spent, the loop gets
+   1. The limit also applies between two findings of one pass.
+3. With less than $0.01 left, no loop starts, the findings stay `open`, the exit code is 0, and stderr says that the daily
+   limit is reached, with the amount spent and the limit. At 1.99 of 2 a loop starts; at 1.995 none does.
+4. Every loop that `run` starts under `--host claude` adds one line to `.servo/triage/spend.jsonl`, also without the
+   option: `{"at": "<ISO 8601 time in UTC>", "finding_id": "…", "run_id": "…", "cost_usd": 1.5}`. The cost is the
+   one in the inbox outcome, so 0 with `run_id` `null` if the loop ended without a report. A finding that fails before its
+   loop starts adds no line.
+5. An entry from 23 hours ago counts, one from 25 hours ago doesn't. One dated in the future
+   counts. Adding a line removes those that are too old.
+6. A finding that is dispatched twice within 24 hours counts twice, though the inbox holds only its last outcome.
+7. With the option, if `spend.jsonl` can't be read or has a line that isn't such an entry (broken JSON, no valid `at`,
+   `cost_usd` missing, negative or not a finite number), the pass dispatches nothing, exits 2, names the file on stderr
+   and leaves it as it is. A missing or empty file means nothing spent; blank lines are skipped.
+8. With the option, if the line for a loop can't be written, the outcome is still recorded in the inbox, no further loop
+   starts, and the exit code is 2.
+9. `0`, `-1`, `nan`, `inf` and `abc` are refused with exit 2 before discovery, and so is the option with `--host copilot`.
+   `dispatch` doesn't have the option and adds no line.
+10. Without the option nothing else changes: earlier spend doesn't count and a broken `spend.jsonl` stops
+    nothing. A broken file gets no new line and stays as it is, so that a later pass with the option still refuses it.
+
+## Documents
+
+The option, and what `--cost-ceiling` doesn't cover, in `skills/heartbeat/SKILL.md`, including the hourly recipes there.
+`docs/architecture.md` for the new file.
+
+=== docs/specs/001-heartbeat-after-a-month/slice-05-build-breaks-again.md
+---
+status: draft
+tests: acceptance/test_001_05.py
+---
+
+# 001-05: Fix a repaired build being ignored when it breaks again
+
+Draft until [ADR-0052](../../decisions/adr-0052-reopen-fixed-build-that-breaks-again.md) is accepted.
+
+"Broke again" means: among the runs of the finding's workflow on its branch, one succeeded after `outcome.dispatched_at`, and
+one failed after that success. Only runs with the event `push` or `schedule` count. Times are the runs' `createdAt`; "after" is strictly later.
+
+## Acceptance Criteria
+
+1. A `passed` CI finding that broke again is `open` after `discover`, and `run` dispatches it in the same pass. Example:
+   dispatched on 1 June at 10:00, green on 2 June, red on 15 June.
+2. `finding_id`, `discovered_at`, `attempts` and `outcome` are kept on reopening. After the new dispatch `attempts` is one
+   higher.
+3. Without a green run in between it stays `passed`, however many newer failures there are: the fix isn't merged yet.
+4. It stays `passed` if the last failure is older than the green run, or has the same time, or if the green run is not later
+   than the dispatch.
+5. A green run of another workflow, on another branch or for a pull request (also from a fork's `main`) doesn't count.
+6. It works again: after the second repair, a new green run and a new failure, both after the second dispatch, reopen it.
+7. `tried`, `skipped` and `quarantined` findings, issues and commits are never reopened by this. Nor is a failure that isn't
+   actionable, such as one from a pull request.
+8. If the successful runs can't be read, or the outcome has no valid `dispatched_at`, the finding stays `passed`, the rest of
+   the pass goes on, and the exit code is 0. In the first case stderr
+   says so, with the words "successful runs".
+9. Several failed runs of one workflow on one branch give one finding with the newest run's evidence, one line in the inbox
+   and one loop. Today each run gives its own line and its own loop. Lines doubled by that are merged into one at the next
+   discovery.
+
+## Documents
+
+The lifecycle in `skills/heartbeat/SKILL.md` and `docs/architecture.md`.
+
+=== docs/specs/001-heartbeat-after-a-month/spec.md
+---
+status: draft
+---
+
+# 001: The heartbeat after a month of use
+
+## Why
+
+An owner let the heartbeat run every hour for a month. It ignored a build that broke a second time, spent nearly $8
+under a limit of $2, lost all open issues when GitHub was away for a moment, and showed finished work as open.
+Setting servo up again with `--force` erased their changes to `oracle.sh`.
+
+## Slices, in order
+
+| Slice | What | Can be built |
+|---|---|---|
+| 001-01 | Open findings survive a source that can't be read | now |
+| 001-02 | `--force` keeps your settings and a copy of `oracle.sh` | now |
+| 001-03 | `inbox.md` shows what dispatch did | after ADR-0050 is accepted |
+| 001-04 | A spending limit over 24 hours | after ADR-0051 is accepted |
+| 001-05 | A fixed build that breaks again is picked up | after ADR-0052 is accepted |
+
+None needs another one. 001-04 is best built before 001-05, because 001-05 makes the heartbeat spend more.
+
+## Open questions
+
+1. **ADR-0050 (001-03):** may dispatch write `inbox.md`? Assumed: yes, at once and with the stop reason.
+2. **ADR-0051 (001-04):** a separate option, or should `--cost-ceiling` itself count over 24 hours? Assumed: a
+   separate `--daily-cost-ceiling`, off unless given, so your Routine needs that option added once.
+3. **ADR-0052 (001-05):** may the heartbeat reopen a build it had fixed? Assumed: only if the build was green in between.
+4. **001-05:** should that also hold for a build that servo tried and failed to fix? Assumed: no, that stays yours.
+
+## Readings taken
+
+- **ADR-0010 evicts open findings that are "not re-observed this pass".** We read that as: the source was read and the
+  finding was not there. A source that couldn't be read has observed nothing. The inbox still can't grow from this, as
+  an unread source adds nothing. What is kept is not dispatched, because ADR-0010 dispatches only what was seen this
+  pass. For that, 001-01 sets `actionable` to false, although ADR-0010 otherwise refreshes it only when a finding is seen.
+- **ADR-0036 relies on `--force` erasing an installed eval from `oracle.sh` and `install.json` together.** That stays.
+  Only checks you wrote are carried over. For evals the output says which ones to install again.
+
+## Not in this plan
+
+- A list that GitHub cuts off at 50 issues or 20 runs. An open issue beyond the limit is still dropped, as today.
+- Retrying a GitHub call within a pass. The next pass is the retry.
+- Hand edits to `oracle.sh` other than the threshold, weights and marked checks, such as a changed `score_pytest` or a
+  helper function between the blocks. They are in the copy and not carried over.
+- A copy of `install.json` or `refinement-todo.md`, and deleting old copies of `oracle.sh`.
+- A 24-hour limit in AI credits, or for `heartbeat.py dispatch`. A `dispatch` by hand is neither limited nor counted.
+- Spend from before 001-04 is installed. It isn't counted.
+- Switching off a component that `--force` finds by deleting its entry. It comes back, as today; weight 0 keeps it out.
+- Telling apart two causes while the build stays red. That is one finding, as today.
+- Closed issues that are opened again.
+
+## Running the acceptance tests
+
+`python3 -m pytest acceptance/test_001_01.py`, and so on. `scripts/run_tests.py` doesn't collect `acceptance/`.
+

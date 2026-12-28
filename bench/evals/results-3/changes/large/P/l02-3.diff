@@ -1,0 +1,887 @@
+=== acceptance/hopper_world.py
+"""A clone with a remote, and stand-ins for jig, servo, gh, ssh and the agent host. No network."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+       "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+
+# Like the real one: reads the slice files of the clone it is run in, and says nothing of `needs:`.
+JIG = r'''
+import json, re
+from pathlib import Path
+rows = []
+for f in sorted(Path("docs/specs").glob("*/slice-*.md")):
+    status = re.search(r"^status: *(\S+)", f.read_text(), re.M)
+    rows.append({"id": f.parent.name[:3] + "-" + f.name[6:8], "path": f.as_posix(),
+                 "status": status.group(1) if status else "?"})
+print(json.dumps({"version": 1, "specs": [{"id": "x", "slices": rows}]}))
+'''
+SERVO = r'''
+import json, sys
+from pathlib import Path
+home, args = Path(HOME), sys.argv[1:]
+with open(home / "servo.log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+if args[0] == "launch":
+    print(f"env PEGBOARD_RUN_ID=run-{args[args.index('--goal') + 1]} claude -p go")
+elif args[:2] == ["spend", "status"]:
+    end = (home / "end").read_text() if (home / "end").exists() else "pass"
+    ids = [json.loads(x) for x in (home / "servo.log").read_text().splitlines()]
+    print(json.dumps({"runs": [{"run_id": "run-" + a[a.index("--goal") + 1], "end": end}
+                               for a in ids if a[0] == "launch"]}))
+'''
+WORKER = r'''
+import os, subprocess, sys
+from pathlib import Path
+home = Path(HOME)
+if sys.argv[1:3] == ["plugin", "list"]:
+    print("[]"); sys.exit()
+with open(home / "workers.log", "a") as f:
+    f.write(Path.cwd().name + "\n")
+if (home / "worker.sh").exists():
+    subprocess.run(["sh", "-e", str(home / "worker.sh")], check=True)
+'''
+GH = r'''
+import json, sys
+from pathlib import Path
+home, args = Path(HOME), sys.argv[1:]
+with open(home / "gh.log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+if (home / "gh-fails").exists():
+    sys.exit("gh: not logged in")
+if "POST" in args:
+    print("https://github.com/acme/calc/pull/7")
+'''
+# Runs what git asks of the "server" here: the last word is `git-upload-pack 'acme/calc.git'`.
+SSH = r'''
+import shlex, subprocess, sys
+words = shlex.split(sys.argv[-1])
+sys.exit(subprocess.run([words[0], BARE]).returncode)
+'''
+
+
+class World:
+    def __init__(self, tmp):
+        self.home, self.bin = tmp / "fakes", tmp / "fakes" / "bin"
+        self.bare, self.seed, self.work = tmp / "remote.git", tmp / "seed", tmp / "work"
+        self.bin.mkdir(parents=True)
+        for name, body in (("jig", JIG), ("ready.py", SERVO), ("claude", WORKER), ("gh", GH),
+                           ("fakessh", SSH)):
+            head = f"#!{sys.executable}\nHOME, BARE = {str(self.home)!r}, {str(self.bare)!r}\n"
+            (self.bin / name).write_text(head + body)
+            (self.bin / name).chmod(0o755)
+        self.env = {**{k: v for k, v in os.environ.items()
+                       if k not in ("GH_HOST",) and not k.startswith("HOPPER_")},
+                    **GIT, "PYTHONPATH": str(ROOT), "HOPPER_PASS_ENV": " ".join(GIT),
+                    "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                    "GIT_SSH_COMMAND": str(self.bin / "fakessh"), "GIT_SSH_VARIANT": "ssh"}
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare), cwd=tmp)
+        self.git("clone", "-q", str(self.bare), str(self.seed), cwd=tmp)
+        self.git("checkout", "-q", "-B", "main", cwd=self.seed)
+        self.git("commit", "-q", "--allow-empty", "-m", "start", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+        self.git("clone", "-q", str(self.bare), str(self.work), cwd=tmp)
+
+    def git(self, *args, cwd):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    @staticmethod
+    def path(sid):
+        return f"docs/specs/{sid[:3]}-x/slice-{sid[4:]}-y.md"
+
+    def slices(self, pull=True, **files):
+        """Merge slice files into the remote's default branch: s001_01="status: ready"."""
+        for key, text in files.items():
+            sid = key[1:].replace("_", "-")
+            f = self.seed / self.path(sid)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text if text.startswith("---") else f"---\n{text}\n---\n\n# {sid}: Thing\n")
+        self.git("add", "docs", cwd=self.seed)
+        self.git("commit", "-q", "-m", "plan", cwd=self.seed)
+        self.git("push", "-q", "origin", "main", cwd=self.seed)
+        if pull:
+            self.git("pull", "-q", "origin", "main", cwd=self.work)
+
+    def claim(self, sid, commits=0):
+        self.git("checkout", "-q", "-B", "tmp", "main", cwd=self.seed)
+        for i in range(commits):
+            self.git("commit", "-q", "--allow-empty", "-m", f"w{i}", cwd=self.seed)
+        self.git("push", "-q", "origin", f"tmp:refs/heads/hopper/{sid}", cwd=self.seed)
+        self.git("checkout", "-q", "main", cwd=self.seed)
+
+    def url(self, url):
+        self.git("remote", "set-url", "origin", url, cwd=self.work)
+
+    def worker(self, script):
+        (self.home / "worker.sh").write_text(script)
+
+    def command(self, *args):
+        return [sys.executable, "-m", "hopper", *args]
+
+    def hopper(self, *args, **env):
+        return subprocess.run(self.command(*args), cwd=self.work, env={**self.env, **env},
+                              capture_output=True, text=True, timeout=60)
+
+    def run(self, *caps, **env):
+        return self.hopper("run", "--once", "--host", "claude", *(caps or ("--budget-usd", "5")),
+                           **env)
+
+    def start(self):
+        """A pass in the background, returned once its worker runs."""
+        before = len(self.workers())
+        p = subprocess.Popen(self.command("run", "--once", "--host", "claude", "--budget-usd", "5"),
+                             cwd=self.work, env=self.env, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        until(lambda: len(self.workers()) > before)
+        return p
+
+    def lines(self, name):
+        f = self.home / name
+        return f.read_text().splitlines() if f.exists() else []
+
+    def workers(self):
+        return self.lines("workers.log")
+
+    def gh(self):
+        return [json.loads(x) for x in self.lines("gh.log")]
+
+    def servo(self, what="launch"):
+        return [a for a in map(json.loads, self.lines("servo.log")) if a[0] == what]
+
+    def records(self):
+        f = self.work / ".hopper" / "passes.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def remote(self, sid):
+        return self.git("for-each-ref", "--format=%(objectname)", f"refs/heads/hopper/{sid}",
+                        cwd=self.bare)
+
+    def claims(self):
+        return self.git("for-each-ref", "--format=%(refname:lstrip=3)", "refs/heads/hopper",
+                        cwd=self.bare).split()
+
+
+def until(true, seconds=30):
+    for _ in range(seconds * 20):
+        if true():
+            return
+        time.sleep(0.05)
+    raise AssertionError("waited in vain")
+
+
+COMMIT = 'echo x > work.txt; git add work.txt; git commit -q -m "test: add a failing test"\n'
+
+
+@pytest.fixture
+def w(tmp_path):
+    return World(tmp_path)
+
+=== acceptance/test_004_01.py
+"""004-01: a slice waits until what it needs is merged."""
+import pytest
+
+from hopper_world import w  # noqa: F401
+
+NOTHING = "hopper: nothing ready\n"
+
+
+def offered(w):
+    r = w.hopper("next")
+    assert r.returncode == 0, r
+    return None if r.stdout == NOTHING else r.stdout.split()[0]
+
+
+@pytest.mark.parametrize("commits", [None, 0, 1])  # not claimed, claimed, with work
+def test_1_waits_while_the_need_is_not_done(w, commits):
+    # Not claimed: the need is a draft, or it would be offered itself.
+    w.slices(s001_01=f"status: {'draft' if commits is None else 'ready'}",
+             s001_02="status: ready\nneeds: 001-01")
+    if commits is not None:
+        w.claim("001-01", commits)
+    before = w.claims()
+    assert offered(w) is None
+    r = w.run()
+    assert r.returncode == 0 and r.stdout == "hopper: nothing-ready\n", r
+    assert w.servo() == [] and w.workers() == [] and w.claims() == before
+
+
+def test_2_starts_once_the_need_is_done(w):
+    w.slices(s001_01="status: done", s001_02="status: ready\nneeds: 001-01")
+    w.claim("001-01")
+    assert offered(w) == "001-02"
+    assert w.run().returncode == 0
+    assert w.workers() == ["001-02"]
+
+
+def test_3_done_only_in_this_clone_does_not_count(w):
+    w.slices(s001_01="status: ready", s001_02="status: ready\nneeds: 001-01")
+    w.claim("001-01")
+    f = w.work / w.path("001-01")
+    f.write_text(f.read_text().replace("ready", "done"))
+    assert offered(w) is None
+
+
+def test_3_an_old_clone_sees_the_merge(w):
+    w.slices(s001_01="status: ready", s001_02="status: ready\nneeds: 001-01")
+    w.claim("001-01")
+    assert offered(w) is None
+    w.slices(pull=False, s001_01="status: done")
+    assert offered(w) == "001-02"
+
+
+def test_3_the_needs_line_is_the_remotes(w):
+    w.slices(s001_01="status: draft", s001_02="status: ready")
+    assert offered(w) == "001-02"
+    w.slices(pull=False, s001_02="status: ready\nneeds: 001-01")
+    assert offered(w) is None
+
+
+@pytest.mark.parametrize("needs,second,expected", [
+    ("[001-01, 001-02]", "draft", None),
+    ("[001-01, 001-02]", "done", "001-03"),
+    ("\n  - 001-01\n  - 001-02", "draft", None),
+    ("\n- 001-01\n- 001-02", "done", "001-03"),
+    ("", "draft", "001-03"),
+    ("[]", "draft", "001-03"),
+])
+def test_4_lists(w, needs, second, expected):
+    w.slices(s001_01="status: done", s001_02=f"status: {second}",
+             s001_03=f"status: ready\nneeds: {needs}")
+    assert offered(w) == expected
+
+
+@pytest.mark.parametrize("needs", ["009-09", "001-01"])
+def test_5_unknown_or_itself_waits(w, needs):
+    w.slices(s001_01=f"status: ready\nneeds: {needs}")
+    assert offered(w) is None
+
+
+def test_6_others_are_not_held_up(w):
+    w.slices(s001_01="status: draft", s001_02="status: ready\nneeds: 001-01",
+             s002_01="status: ready")
+    assert offered(w) == "002-01"
+    assert w.run().returncode == 0
+    assert w.workers() == ["002-01"]
+
+
+@pytest.mark.parametrize("needs,said", [
+    ("001-01", "001-01"), ("[001-01, 001-03]", "001-01, 001-03"), ("[001-01, 001-04]", "001-01")])
+def test_7_verbose_names_what_is_missing(w, needs, said):
+    w.slices(s001_01="status: draft", s001_02=f"status: ready\nneeds: {needs}",
+             s001_03="status: draft", s001_04="status: done")
+    r = w.hopper("next", "--verbose")
+    assert f"hopper: skipped 001-02 needs {said}" in r.stderr.splitlines()
+
+
+def test_8_an_old_clone_does_not_offer_merged_work(w):
+    w.slices(s001_01="status: ready", s001_02="status: ready\nneeds: 001-01")
+    w.slices(pull=False, s001_01="status: done")
+    assert offered(w) == "001-02"
+    assert "hopper: skipped 001-01 done" in w.hopper("next", "--verbose").stderr.splitlines()
+
+
+def test_9_next_changes_nothing(w):
+    w.slices(s001_01="status: draft", s001_02="status: ready\nneeds: 001-01")
+    w.slices(pull=False, s001_01="status: done")
+
+    def state():
+        return (w.git("for-each-ref", cwd=w.work), w.git("for-each-ref", cwd=w.bare),
+                w.git("status", "--porcelain", "--ignored", cwd=w.work))
+    before = state()
+    assert w.hopper("next").returncode == 0
+    assert state() == before
+
+=== acceptance/test_004_02.py
+"""004-02: one pass at a time in a clone."""
+import os
+import signal
+import subprocess
+
+import pytest
+
+from hopper_world import COMMIT, until, w  # noqa: F401
+
+NULL = ("slice", "branch", "run_id", "command", "exit", "publish", "pr")
+
+
+@pytest.fixture
+def busy(w):
+    """Two ready slices, and a worker on 001-01 that runs until `go` is called."""
+    w.slices(s001_01="status: ready", s001_02="status: ready")
+    go = w.home / "go"
+    # Gives up after 15 seconds, so that a failing test leaves nothing behind.
+    w.worker(f"n=0; while [ ! -e '{go}' ] && [ $n -lt 150 ]; do sleep 0.1; n=$((n+1)); done\n"
+             + COMMIT)
+    w.go = go.touch
+    yield w
+    w.go()
+
+
+def second(w):
+    calls = len(w.servo())
+    r = w.run()
+    assert r.returncode == 0, r
+    assert r.stdout == "hopper: already-running\n"
+    assert w.workers() == ["001-01"] and w.claims() == ["001-01"]
+    assert len(w.servo()) == calls
+
+
+def test_1_2_3_a_second_pass_ends_at_once(busy):
+    first = busy.start()
+    second(busy)
+    line = busy.records()[-1]
+    assert line["outcome"] == "already-running" and line["host"] == "claude"
+    assert all(line[k] is None for k in NULL)
+    assert len(busy.records()) == 2  # `started`, and this one
+    busy.go()
+    assert first.wait(timeout=60) == 0
+    end = busy.records()[-1]
+    assert end["slice"] == "001-01" and end["publish"] == "draft-opened"
+
+
+def test_3_two_at_the_same_moment(busy):
+    args = busy.command("run", "--once", "--host", "claude", "--budget-usd", "5")
+    both = [subprocess.Popen(args, cwd=busy.work, env=busy.env, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True) for _ in range(2)]
+    until(lambda: any(p.poll() is not None for p in both))
+    until(busy.workers)
+    busy.go()
+    said = [p.communicate(timeout=60)[0] for p in both]
+    assert said.count("hopper: already-running\n") == 1, said
+    assert busy.workers() == ["001-01"] and len(busy.servo()) == 1
+
+
+@pytest.mark.parametrize("ends", ["", "exit 3\n"])
+def test_4_the_next_pass_starts_once_it_ended(w, ends):
+    w.slices(s001_01="status: ready", s001_02="status: ready")
+    w.worker(ends or COMMIT)
+    assert w.run().returncode == 0
+    assert w.run().returncode == 0
+    assert w.workers() == ["001-01", "001-02"]
+
+
+def test_4_a_leftover_process_does_not_block(w):
+    w.slices(s001_01="status: ready", s001_02="status: ready")
+    pid = w.home / "pid"
+    w.worker(f"sleep 40 </dev/null >/dev/null 2>&1 &\necho $! >> '{pid}'\n")
+    try:
+        assert w.run().returncode == 0
+        assert w.run().returncode == 0
+        assert w.workers() == ["001-01", "001-02"]
+    finally:
+        for p in pid.read_text().split():
+            os.kill(int(p), signal.SIGTERM)
+
+
+def test_5_a_killed_pass_counts_while_its_worker_runs(busy):
+    first = busy.start()
+    first.kill()  # hopper alone: the worker lives on
+    first.wait(timeout=10)
+    second(busy)
+    busy.go()
+
+    def started():
+        assert busy.run().returncode == 0
+        return busy.workers() == ["001-01", "001-02"]
+    until(started, seconds=2)  # 40 tries
+
+
+def test_6_the_other_commands_still_work(busy):
+    first = busy.start()
+    assert busy.hopper("next").stdout.split()[0] == "001-02"
+    assert busy.hopper("claim", "001-02").returncode == 0
+    assert len(busy.hopper("claims").stdout.splitlines()) == 2
+    assert busy.hopper("release", "001-02").returncode == 0
+    busy.go()
+    assert first.wait(timeout=60) == 0
+
+=== acceptance/test_004_03.py
+"""004-03: an empty budget stops the pass."""
+import pytest
+
+from hopper_world import w  # noqa: F401
+
+
+@pytest.mark.parametrize("option", ["--budget-usd", "--credits"])
+@pytest.mark.parametrize("form", ["{} ''", "{}=", "{} '  '"])
+def test_1_2_an_empty_limit_stops_the_pass(w, option, form):
+    import shlex
+    w.slices(s001_01="status: ready")
+    r = w.run(*shlex.split(form.format(option)))
+    assert r.returncode == 2, r
+    assert option in r.stderr and "empty" in r.stderr and "Traceback" not in r.stderr
+    assert w.servo() == [] and w.claims() == [] and w.workers() == []
+
+
+@pytest.mark.parametrize("option", ["--budget-usd", "--credits"])
+@pytest.mark.parametrize("value", ["5", "0"])
+def test_3_a_value_reaches_servo_unchanged(w, option, value):
+    w.slices(s001_01="status: ready")
+    assert w.run(option, value).returncode == 0
+    assert w.servo()[0][-2:] == [option, value]
+
+
+def test_4_no_option_is_still_no_limit(w):
+    w.slices(s001_01="status: ready")
+    assert w.hopper("run", "--once", "--host", "claude").returncode == 0
+    assert not {"--budget-usd", "--credits"} & set(w.servo()[0])
+    assert w.workers() == ["001-01"]
+
+=== acceptance/test_004_04.py
+"""004-04: claims and release for a remote that isn't on GitHub."""
+import pytest
+
+from hopper_world import w  # noqa: F401
+
+OFF = ["git@gitlab.example.com:acme/calc.git", "ssh://git@git.acme.com:2222/acme/calc.git",
+       "git@gitlab.example.com:github.com/calc.git", "github@gitlab.example.com:acme/calc.git"]
+ON = [("git@github.com:acme/calc.git", {}), ("git@github-work:acme/calc.git", {}),
+      ("git@GitHub.com:acme/calc.git", {}), ("git@acme.ghe.com:acme/calc.git", {}),
+      ("ssh://git@git.acme.com:2222/acme/calc.git", {"GH_HOST": "git.acme.com"}),
+      ("git@git.acme.com:acme/calc.git", {"GH_HOST": "Git.Acme.com"})]
+
+
+@pytest.fixture
+def two(w):
+    w.slices(s001_01="status: ready", s001_02="status: ready")
+    w.claim("001-01")
+    w.claim("001-02", commits=2)
+    return w
+
+
+@pytest.mark.parametrize("url", OFF)
+def test_1_3_claims_lists_them(two, url):
+    two.url(url)
+    r = two.hopper("claims")
+    assert r.returncode == 0, r
+    one, other = r.stdout.splitlines()
+    assert one.split()[0] == "001-01" and one.split()[2] == "empty"
+    assert other.split()[0] == "001-02" and "work (2 commits)" in other
+    assert two.gh() == []
+
+
+def test_2_3_release(two):
+    two.url(OFF[0])
+    r = two.hopper("release", "001-01")
+    assert r.returncode == 0, r
+    r = two.hopper("release", "001-02")
+    assert r.returncode == 1, r
+    assert "2 commits" in r.stderr
+    assert two.claims() == ["001-02"] and two.gh() == []
+
+
+def test_3_without_gh(two):
+    two.url(OFF[0])
+    env = {"HOPPER_GH": str(two.home / "no-gh")}
+    assert two.hopper("claims", **env).returncode == 0
+    assert two.hopper("release", "001-01", **env).returncode == 0
+
+
+@pytest.mark.parametrize("url,env", ON)
+def test_4_github_is_asked_as_before(two, url, env):
+    two.url(url)
+    assert two.hopper("claims", **env).returncode == 0
+    assert len(two.gh()) == 2
+    (two.home / "gh-fails").touch()
+    assert two.hopper("claims", **env).returncode == 2
+    assert two.hopper("release", "001-01", **env).returncode == 2
+    assert two.claims() == ["001-01", "001-02"]
+
+=== acceptance/test_004_05.py
+"""004-05: a good run off GitHub ends as `pushed`."""
+import pytest
+
+from hopper_world import COMMIT, w  # noqa: F401
+
+
+@pytest.fixture
+def lab(w):
+    w.slices(s001_01="status: ready")
+    w.url("git@gitlab.example.com:acme/calc.git")
+    w.worker(COMMIT)
+    return w
+
+
+def head(w):
+    return w.git("rev-parse", "HEAD", cwd=w.work / ".hopper" / "worktrees" / "001-01")
+
+
+@pytest.mark.parametrize("gh", ["there", "missing"])
+def test_1_2_a_good_run_is_pushed(lab, gh):
+    env = {"HOPPER_GH": str(lab.home / "no-gh")} if gh == "missing" else {}
+    r = lab.run(**env)
+    assert r.returncode == 0, r
+    end = lab.records()[-1]
+    assert end["publish"] == "pushed" and end["pr"] is None
+    assert any("gitlab.example.com" in x for x in end["reasons"])
+    assert lab.remote("001-01") == head(lab)
+    assert lab.gh() == []
+
+
+def test_3_a_run_that_did_not_pass_is_not_pushed(lab):
+    (lab.home / "end").write_text("plateau")
+    assert lab.run().returncode == 0
+    assert lab.records()[-1]["publish"] == "not-passed"
+    assert lab.remote("001-01") != head(lab)
+
+
+def test_3_uncommitted_files_are_not_pushed(lab):
+    lab.worker(COMMIT + "echo x > stray.txt\n")
+    assert lab.run().returncode == 0
+    assert lab.records()[-1]["publish"] == "unclean"
+    assert lab.remote("001-01") != head(lab)
+
+
+def test_3_a_refused_push_is_a_failure(lab):
+    hook = lab.bare / "hooks" / "update"
+    hook.write_text('#!/bin/sh\ncase "$2" in *[!0]*) exit 1;; esac\n')  # creating is fine
+    hook.chmod(0o755)
+    assert lab.run().returncode == 2
+    assert lab.records()[-1]["publish"] == "push-failed"
+
+
+def test_4_on_github_a_failed_draft_is_still_one(lab):
+    lab.url("git@github.com:acme/calc.git")
+    (lab.home / "gh-fails").touch()
+    assert lab.run().returncode == 2
+    assert lab.records()[-1]["publish"] == "draft-failed"
+
+=== acceptance/test_004_06.py
+"""004-06: drafts are titled after the slice."""
+import pytest
+
+from hopper_world import COMMIT, w  # noqa: F401
+
+
+def draft(w):
+    r = w.run()
+    assert r.returncode == 0, r
+    (call,) = [c for c in w.gh() if "POST" in c]
+    return dict(v.split("=", 1) for f, v in zip(call, call[1:]) if f in ("-f", "-F"))
+
+
+def title(w, body, worker=COMMIT):
+    w.slices(s001_01=f"---\nstatus: ready\n---\n\n{body}\n")
+    w.worker(worker)
+    return draft(w)["title"]
+
+
+@pytest.mark.parametrize("heading,expected", [
+    ("# 001-01: Subtract two numbers", "001-01: Subtract two numbers"),
+    ("# Subtract two numbers", "001-01: Subtract two numbers"),
+    ("# 001-01: Fix refunds that lose cents", "fix: 001-01, refunds that lose cents"),
+    ("# 001-01: FIX refunds", "fix: 001-01, refunds"),
+    ("# Fix refunds", "fix: 001-01, refunds"),
+    ("# 001-01: Fixtures for refunds", "001-01: Fixtures for refunds"),
+])
+def test_1_2_the_heading_is_the_title(w, heading, expected):
+    assert title(w, f"{heading}\n\n## Acceptance Criteria\n\n1. x\n\n# Another") == expected
+
+
+def test_1_a_comment_in_the_frontmatter_is_no_heading(w):
+    w.slices(s001_01="---\n# reviewed by Ann\nstatus: ready\n---\n\n# 001-01: Subtract\n")
+    w.worker(COMMIT)
+    assert draft(w)["title"] == "001-01: Subtract"
+
+
+def test_1_the_worker_does_not_change_it(w):
+    edit = f"echo '# 001-01: Mine' > {w.path('001-01')}; git commit -qam mine\n"
+    assert title(w, "# 001-01: Subtract", edit) == "001-01: Subtract"
+
+
+@pytest.mark.parametrize("body", ["No heading.", "# ", "# 001-01:", "## Acceptance Criteria"])
+def test_3_no_heading(w, body):
+    assert title(w, body) == "001-01"
+
+
+def test_3_no_file(w):
+    # In this clone only: jig sees it, the claimed commit doesn't have it.
+    f = w.work / w.path("001-01")
+    f.parent.mkdir(parents=True)
+    f.write_text("---\nstatus: ready\n---\n\n# 001-01: Not pushed\n")
+    w.worker(COMMIT)
+    assert draft(w)["title"] == "001-01"
+
+
+def test_4_github_takes_256_characters(w):
+    text = "x" * 248  # with `001-01: ` 256
+    assert title(w, f"# 001-01: {text}") == f"001-01: {text}"
+
+
+def test_4_a_longer_title_is_cut(w):
+    assert title(w, f"# 001-01: {'x' * 249}") == f"001-01: {'x' * 247}…"
+
+
+def test_5_the_rest_stays(w):
+    w.slices(s001_01="status: ready")
+    w.worker(COMMIT)
+    got = draft(w)
+    assert got["head"] == "hopper/001-01" and got["base"] == "main" and got["draft"] == "true"
+    assert "Slice 001-01, servo run run-001-01." in got["body"]
+
+=== docs/decisions/adr-0004-no-draft-off-github.md
+---
+status: proposed
+---
+
+# ADR-0004: Off GitHub, a passed run ends with the push
+
+## Context
+
+ADR-0003 assumes that the target repo is on GitHub, and lets the draft step fail elsewhere.
+hopper now also serves a repo that isn't. There every good run is recorded as `draft-failed`
+with exit 2, so a real failure can't be told from a success.
+
+## Decision
+
+- If the remote isn't on GitHub, hopper pushes a passed run's claim branch, tries no draft, and
+  records `pushed` with exit 0. A person opens the merge request.
+- All else in ADR-0003 holds on: what counts as passed, a clean worktree, a normal push,
+  one draft on GitHub, `draft-failed` when that can't be opened, no retry, and hopper never
+  approves, merges or pushes to the default branch.
+
+## Options rejected
+
+- Keep `draft-failed`: a schedule then reports each good run as an error.
+- Open merge requests through each host's API: a client and a login per host.
+- Treat every failing `gh` as "not GitHub": it would hide an expired login.
+
+## Replaces
+
+ADR-0003, whose last assumption no longer holds. Its other rules carry over, as said above.
+
+=== docs/specs/004-on-a-schedule/slice-01-needs.md
+---
+status: ready
+tests: acceptance/test_004_01.py
+---
+
+# 004-01: Fix slices that start before what they need is merged
+
+`needs:` is a line in a slice's frontmatter: `needs: 001-01` or `needs: [001-01, 001-02]`.
+`jig status --json` doesn't report it.
+
+## Acceptance Criteria
+
+1. 001-02 is ready and has `needs: 001-01`. While 001-01 isn't `done` on the remote's default
+   branch, `hopper next` doesn't offer 001-02 and `hopper run --once` neither asks servo
+   about it nor claims it. That holds whether 001-01 is claimed, has an open draft or
+   neither, and with only waiting slices left `next` prints `hopper: nothing ready`, `run` prints
+   `hopper: nothing-ready`, and both exit 0.
+2. Once 001-01 is `done` there, 001-02 is offered, also if 001-01's claim branch still exists.
+3. The remote's default branch decides, both for the `needs:` line and for the status. A clone
+   whose own copy says `done` for 001-01 doesn't start 001-02; one whose copy is old and still
+   says `ready` does.
+4. With `needs: [001-01, 001-02]` both must be done. A list on the lines below `needs:`, such
+   as `  - 001-01`, means the same. `needs:` with nothing after or below it and `needs: []` need nothing.
+5. A slice that needs an id that doesn't exist, such as `009-09`, or itself, waits.
+6. A waiting slice doesn't hold up others: a later ready slice that needs nothing is offered.
+7. `hopper next --verbose` says what a slice waits for, naming each need that isn't done:
+   `hopper: skipped 001-02 needs 001-01`, or `needs 001-01, 001-03` for two.
+8. A slice that is `done` on the remote's default branch isn't offered, also if this clone's old
+   copy says `ready` and the claim branch is gone. `next --verbose` says `skipped 001-01 done`.
+9. `hopper next` still changes no file and no ref.
+
+=== docs/specs/004-on-a-schedule/slice-02-one-pass.md
+---
+status: ready
+tests: acceptance/test_004_02.py
+---
+
+# 004-02: Fix a second worker starting beside a running one
+
+## Acceptance Criteria
+
+1. While a `hopper run --once` runs in a clone, from its start until it ends, another `hopper run --once` in
+   that clone starts no worker, claims nothing and doesn't call servo. It prints
+   `hopper: already-running` and exits 0.
+2. That second pass adds one line to `.hopper/passes.jsonl`, with `outcome` `already-running`,
+   the `host` it was given, and `slice`, `branch`, `run_id`, `command`, `exit`, `publish` and `pr` all null.
+3. Of two passes that start at the same moment, exactly one starts a worker. The first pass isn't disturbed: it ends and publishes as if it were alone.
+4. Once the first pass has ended, however it ended, the next one starts a worker again. A
+   process that the worker left running in the background doesn't prevent that.
+5. If hopper was killed (`kill -9`) but its worker still runs, that counts as running: criterion
+   1 holds. Once that worker has ended too, the next pass starts a worker, and nobody has to
+   delete a file first.
+6. `hopper next`, `claim`, `claims` and `release` work as before while a pass runs.
+
+=== docs/specs/004-on-a-schedule/slice-03-empty-budget.md
+---
+status: ready
+tests: acceptance/test_004_03.py
+---
+
+# 004-03: Fix an empty budget that drops the limit
+
+`hopper run --once --host claude --budget-usd "$BUDGET"` runs without a limit when `BUDGET`
+is empty.
+
+## Acceptance Criteria
+
+1. `--budget-usd ""`, `--budget-usd=` and `--budget-usd "  "` (only white space) exit 2. The
+   message on stderr names `--budget-usd` and says that it is empty. The same goes for
+   `--credits`.
+2. In that case nothing happens: no servo call, no claim, no worker.
+3. Any other value reaches servo unchanged: `5` as `5`, `0` as `0`.
+4. A pass with neither option still runs, and hands servo no limit.
+
+=== docs/specs/004-on-a-schedule/slice-04-claims-off-github.md
+---
+status: ready
+tests: acceptance/test_004_04.py
+---
+
+# 004-04: Fix claims and release for a remote that isn't on GitHub
+
+A remote is on GitHub if the host in its URL contains `github`, ends in `.ghe.com`, or is the
+one in `$GH_HOST`; in any letter case. Any other host isn't. Only the host counts, not the
+user or the path:
+
+| URL | on GitHub |
+| --- | --- |
+| `git@github.com:acme/calc.git` | yes |
+| `git@github-work:acme/calc.git` (an ssh alias) | yes |
+| `ssh://git@git.acme.com:2222/acme/calc.git` with `GH_HOST=git.acme.com` | yes |
+| `ssh://git@git.acme.com:2222/acme/calc.git` | no |
+| `git@gitlab.example.com:acme/calc.git` | no |
+| `git@gitlab.example.com:github.com/calc.git` | no |
+
+## Acceptance Criteria
+
+1. For a remote that isn't on GitHub, `hopper claims` lists each claim as `empty` or
+   `work (N commits)` and exits 0.
+2. There, `hopper release` deletes an empty claim (exit 0) and refuses one with work (exit 1),
+   which stays.
+3. Neither calls `gh` there, so both work where `gh` isn't installed.
+4. For a remote on GitHub, as in the table, nothing changes: `gh` is asked for open pull requests, and if it
+   fails both commands exit 2 and delete nothing.
+
+=== docs/specs/004-on-a-schedule/slice-05-publish-off-github.md
+---
+status: draft
+tests: acceptance/test_004_05.py
+needs: 004-04
+---
+
+# 004-05: Fix good runs off GitHub that end as draft-failed
+
+**Open question for the owner:** is ADR-0004 accepted? ADR-0003 is in force and says that on
+another host the draft step fails and is recorded so. Until then this slice stays `draft`.
+
+Which remotes are on GitHub: see 004-04.
+
+## Acceptance Criteria
+
+1. For a remote that isn't on GitHub, a run that servo passed is pushed to its claim branch
+   and ends with exit 0. Its line in `.hopper/passes.jsonl` has `publish` `pushed` and `pr`
+   null, and one of its `reasons` names the host.
+2. `gh` isn't called for it, so it works where `gh` isn't installed.
+3. The conditions for a push stay: a run that servo didn't pass ends as `not-passed` and isn't
+   pushed, and a refused push ends as `push-failed` with exit 2.
+4. For a remote on GitHub nothing changes: a draft that can't be opened is `draft-failed`,
+   exit 2.
+
+=== docs/specs/004-on-a-schedule/slice-06-draft-title.md
+---
+status: ready
+tests: acceptance/test_004_06.py
+---
+
+# 004-06: Fix draft titles taken from the first commit
+
+The heading is the first line that starts with `# ` after the frontmatter of the slice's file,
+as that file is in the commit that was claimed. What the worker does to the file doesn't count.
+
+## Acceptance Criteria
+
+1. The draft's title is the slice's id and its heading, whatever the commits are called:
+
+   | heading | title |
+   | --- | --- |
+   | `# 001-01: Subtract two numbers` | `001-01: Subtract two numbers` |
+   | `# Subtract two numbers` | `001-01: Subtract two numbers` |
+
+2. For a bug, a heading whose text starts with the word "Fix" in any letter case, the title
+   starts with `fix:`, as jig asks of a bug fix's pull request:
+
+   | heading | title |
+   | --- | --- |
+   | `# 001-01: Fix refunds that lose cents` | `fix: 001-01, refunds that lose cents` |
+   | `# 001-01: Fixtures for refunds` | `001-01: Fixtures for refunds` |
+
+3. With no such file, no heading or an empty one, the title is `001-01`.
+4. GitHub takes 256 characters. A title of 256 stays whole; a longer one is cut to its first
+   255 and `…`.
+5. The rest of the draft stays as it is: body, base, head, and that it is a draft.
+
+=== docs/specs/004-on-a-schedule/spec.md
+---
+status: ready
+---
+
+# 004: hopper holds up on a schedule
+
+## Why
+
+Run by hand, one pass at a time, hopper works. Woken by a schedule it builds on code that
+isn't merged, runs two workers at once, loses its spending limit without a word, reports
+good runs off GitHub as failures, and names drafts after a stray commit.
+
+## Slices, in order
+
+1. 004-01: a slice waits until what it needs is merged
+2. 004-02: one pass at a time in a clone
+3. 004-03: an empty budget stops the pass
+4. 004-04: `claims` and `release` work off GitHub
+5. 004-05: a good run off GitHub ends as `pushed` (draft: waits for ADR-0004)
+6. 004-06: drafts are titled after the slice
+
+Only 004-05 builds on another one (004-04). The rest can be built in any order.
+
+## Choices made here
+
+- hopper goes by the `needs:` line of a slice, and by nothing else: 001-02 without one
+  doesn't wait for 001-01. A lower number alone means nothing, as many slices are independent.
+- "Merged" means: `status: done` on the remote's default branch, which is where the worker
+  starts. This clone's own copy doesn't count, as it may be old or on an unmerged branch.
+- A pass that finds another one running ends at once, with exit 0. It doesn't wait or queue.
+- Whether a remote is on GitHub is read from the host in its URL, without a network call.
+
+## Not in this plan
+
+- **Passes in different clones** (another machine, another worktree, a cloud session that
+  clones afresh each time) still run side by side. Claims keep them off the same slice.
+- **Building 001-02 on top of 001-01's open draft.** It waits for the merge instead.
+- **Opening merge requests on GitLab or elsewhere.** `hopper claims` can't see them either:
+  such a claim shows as `work (N commits)`, which `release` refuses.
+- **What an odd `needs:` line means.** Anything but ids separated by commas, with or without
+  `[ ]`, or a list below it, such as `needs: "001-01"` or `needs: 001-01 # why`, matches no slice. So the slice waits, and
+  `next --verbose` shows the text.
+- **A slice file that isn't on the default branch**, such as an unpushed plan: treated as
+  needing nothing, as today. Also when hopper is run from a folder below the clone's top
+  that has a `docs/specs` of its own.
+- **A killed pass whose worker left a background process**, such as a dev server: that may
+  count as running until the process ends.
+- **Judging the budget's value.** `0`, `-1` or `abc` goes to servo unchanged, as today.
+- **A remote that is a folder** (`/srv/git/calc.git`), or a URL given to `--remote` in place
+  of a name: hopper asks `gh`, as today.
+- **A worker that hangs.** hopper doesn't watch its worker (ADR-0003), so each later pass says
+  `already-running` until someone stops it. The `started` line in `.hopper/passes.jsonl`
+  tells since when.
+- **An ssh alias for GitHub without `github` in it**, such as `git@work:acme/calc.git`: counts
+  as not on GitHub. Rename the alias, or use the full host name in the URL.
+- **GitHub Enterprise under a host name without `github` in it**, such as `git.acme.com`:
+  counts as GitHub only with `GH_HOST=git.acme.com`, the variable `gh` itself uses.
+- **Markdown in a slice's heading**: goes into the title as it is written.
+- Drafts that are already open keep their titles.
+

@@ -1,0 +1,764 @@
+=== acceptance/hopper_shop.py
+"""What the acceptance tests of spec 026 share: an invented project, hopper's log, a stand-in for
+`gh` and one for `cost.py`. No network, and nothing of the home folder is read."""
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "https://github.com/acme/shop/pull/"
+T0 = datetime(2026, 3, 1, 22, 0, tzinfo=timezone.utc)
+RECORD = json.loads(
+    (ROOT / "test/fixtures/pegboard/cost-records.jsonl").read_text().split("\n")[0])
+
+
+def at(minutes):
+    return (T0 + timedelta(minutes=minutes)).isoformat()
+
+
+def ev(minutes, slice_id, what, **more):
+    return {"time": at(minutes), "slice": slice_id, "what": what, **more}
+
+
+def run(minutes, slice_id, cost, job="worker"):
+    key = {"try": 1, "run": f"{slice_id}-{job}-{minutes}", "cap": 1.5}
+    until = (T0 + timedelta(minutes=minutes + 30)).timestamp()
+    return [ev(minutes, slice_id, "start", job=job, until=until, place="/tmp/secret-place", **key),
+            ev(minutes + 1, slice_id, "end", cost=cost, **key)]
+
+
+def built(slice_id="001-01", pull=7, last="ready"):
+    """Built at the first try for $1.00, and reviewed for $0.25."""
+    return [ev(0, slice_id, "claim"), *run(0, slice_id, 1.0),
+            ev(12, slice_id, "pr", pr=f"{URL}{pull}", pull=pull), ev(13, slice_id, "checked"),
+            *run(14, slice_id, 0.25, "review"), ev(25, slice_id, "reviewed"),
+            ev(26, slice_id, last)]
+
+
+def check(name, conclusion, workflow="CI", start="2026-03-01T22:20:00Z", **more):
+    return {"__typename": "CheckRun", "name": name, "workflowName": workflow, "startedAt": start,
+            "status": "COMPLETED" if conclusion else "IN_PROGRESS", "conclusion": conclusion,
+            **more}
+
+
+def context(name, state, start="2026-03-01T22:21:00Z"):
+    return {"__typename": "StatusContext", "context": name, "state": state, "startedAt": start}
+
+
+def pr(number=7, slice_id="001-01", others=(), servo="SUCCESS", state="OPEN", **more):
+    ended = "2026-03-01T23:00:00Z" if state != "OPEN" else None
+    return {"number": number, "url": f"{URL}{number}", "title": f"feat: A thing ({slice_id})",
+            "state": state, "isDraft": False, "isCrossRepository": False,
+            "headRefName": f"hopper/{slice_id}", "labels": [], "createdAt": "2026-03-01T22:12:00Z",
+            "closedAt": ended, "mergedAt": ended if state == "MERGED" else None,
+            "mergedBy": {"login": "owner"} if state == "MERGED" else None,
+            "statusCheckRollup": [check("servo", servo, "servo"),
+                                  context("servo-review", "SUCCESS"), *others], **more}
+
+
+class Shop:
+    def __init__(self, base):
+        self.base, self.path, self.calls = base, base / "shop", base / "gh-calls"
+        for name in ("home", "cache", "bin"):
+            (base / name).mkdir()
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GAUGE_", "GH_"))},
+            "HOME": str(base / "home"), "XDG_CACHE_HOME": str(base / "cache"), "TZ": "UTC",
+            "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(ROOT),
+            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "SERVO_LEDGER": str(base / "no-ledger"),
+            "GAUGE_JIG": "/nonexistent/jig", "GAUGE_CONFIG": str(base / "config.json"),
+            "GAUGE_COST_PY": str(base / "cost.py")}
+        self.repo(self.path)
+        self.gh(fails="please run: gh auth login")
+
+    def git(self, folder, *args, date="2026-02-20T12:00:00+00:00"):
+        who = {f"GIT_{x}_{k}": v for x in ("AUTHOR", "COMMITTER")
+               for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"), ("DATE", date))}
+        subprocess.run(["git", *args], cwd=folder, env={**self.env, **who}, check=True,
+                       capture_output=True)
+
+    def repo(self, path):
+        path.mkdir()
+        self.git(path, "init", "-q", "-b", "main")
+        self.git(path, "commit", "-q", "--allow-empty", "-m", "x")
+        self.git(path, "remote", "add", "origin", "git@github.com:acme/shop.git")
+
+    def log(self, *lines, repo=None):
+        path = (repo or self.path) / ".git/hopper/log.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join((x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
+        return path
+
+    def gh(self, *pulls, fails=None):
+        (self.base / "gh-out").write_text("" if fails else json.dumps(pulls))
+        (self.base / "gh-err").write_text(fails or "")
+        stub = self.base / "bin/gh"
+        stub.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\ncat '{self.base}/gh-out'\n"
+                        f"cat '{self.base}/gh-err' >&2\nexit {1 if fails else 0}\n")
+        stub.chmod(0o755)
+
+    def projects(self, *listed, amount=1.5):
+        """The list of projects, and one session of $1.50 in the first. None: cost.py fails."""
+        listed = listed or (("acme/shop", self.path),)
+        (self.base / "config.json").write_text(json.dumps(
+            {"version": 1, "projects": [{"id": i, "path": str(p)} for i, p in listed]}))
+        rec = {**RECORD, "amount": amount, "project": listed[0][0], "cwd": str(listed[0][1])}
+        (self.base / "cost.py").write_text(
+            "raise SystemExit(3)\n" if amount is None else f"print({json.dumps(rec)!r})\n")
+
+    def gauge(self, *args, cwd=None, stdin="", **env):
+        return subprocess.run([sys.executable, "-m", "gauge", *args], cwd=cwd or self.path,
+                              env={**self.env, **env}, input=stdin, capture_output=True, text=True)
+
+    def out(self, *args, **more):
+        done = self.gauge(*args, **more)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    def data(self, *args, **more):
+        return json.loads(self.out(*args, "--json", **more))
+
+
+@pytest.fixture
+def shop(tmp_path):
+    return Shop(tmp_path)
+
+=== acceptance/test_026_01.py
+"""026-01: an empty answer of GitHub isn't "Nothing from hopper"."""
+
+import pytest
+from hopper_shop import built, ev, pr, shop  # noqa: F401 - a fixture
+
+EMPTY = "GitHub shows no pull request of hopper: there is none, or gh can't see the repository"
+SURE, UNSURE = "Nothing from hopper", "gauge sees nothing from hopper"
+
+
+@pytest.mark.parametrize("log", [None, []])
+def test_an_empty_answer_is_told_as_not_known(shop, log):  # noqa: F811
+    shop.gh()
+    if log is not None:
+        shop.log(*log)
+    text = shop.out("report")
+    assert UNSURE in text and SURE not in text
+    assert EMPTY in text[text.index("Not known"):]
+    data = shop.data("report")
+    assert any(EMPTY in x for x in data["not_known"]) and data["github"] is True
+
+
+def test_with_since_too(shop):  # noqa: F811
+    shop.gh()
+    shop.log(*built(last="merged"))
+    text = shop.out("report", "--since", "2026-04-01")
+    assert f"{UNSURE} since 2026-04-01" in text and SURE not in text
+
+
+def test_no_answer_and_an_empty_log(shop):  # noqa: F811
+    shop.log()
+    text = shop.out("report")
+    assert UNSURE in text and SURE not in text and "gh auth login" in text
+
+
+def test_a_line_that_cant_be_read_makes_it_unsure(shop):  # noqa: F811
+    shop.gh(pr(state="MERGED"))
+    shop.log(*built(last="merged"), "{torn")
+    text = shop.out("report", "--since", "2026-04-01")
+    assert UNSURE in text and SURE not in text
+
+
+def test_nothing_stays_nothing_when_all_is_known(shop):  # noqa: F811
+    shop.gh(pr(state="MERGED"))
+    shop.log(*built(last="merged"))
+    text = shop.out("report", "--since", "2026-04-01")
+    assert f"{SURE} since 2026-04-01" in text and "Not known" not in text
+
+
+@pytest.mark.parametrize("other", [{"isCrossRepository": True}, {"headRefName": "hopper/notes"}])
+def test_another_pull_request_shows_that_gh_sees_the_repository(shop, other):  # noqa: F811
+    shop.gh(pr(**other))
+    shop.log()
+    text = shop.out("report")
+    assert SURE in text and EMPTY not in text
+
+
+def test_slices_of_the_log_are_shown_as_before(shop):  # noqa: F811
+    shop.gh()
+    shop.log(ev(0, "001-01", "claim"))
+    text, data = shop.out("report"), shop.data("report")
+    assert "001-01" in text and EMPTY in text and "nothing from hopper" not in text.lower()
+    assert (data["github"], data["slices"][0]["state"]) == (True, "open")
+
+
+def test_gh_is_called_once_and_only_lists(shop):  # noqa: F811
+    shop.gh()
+    shop.log()
+    shop.out("report")
+    [call] = shop.calls.read_text().splitlines()
+    assert call.startswith("pr list ")
+
+=== acceptance/test_026_02.py
+"""026-02: "merge it" only if no check stands in the way."""
+
+import pytest
+from hopper_shop import built, check, context, pr, shop  # noqa: F401 - a fixture
+
+BOTH = "servo passed, servo-review passed"
+LOOK = "look at it first: not every check has passed"
+
+
+def report(shop, *others, **more):  # noqa: F811
+    shop.log(*built())
+    shop.gh(pr(others=others, **more))
+    return shop.out("report"), shop.data("report")["slices"][0]
+
+
+@pytest.mark.parametrize("other, shown", [
+    (check("lint", "FAILURE"), "CI / lint failed"),
+    (check("lint", "CANCELLED"), "CI / lint cancelled"),
+    (check("lint", "TIMED_OUT"), "CI / lint timed out"),
+    (check("lint", "ACTION_REQUIRED"), "CI / lint action required"),
+    (check("lint", "SOMETHING_NEW"), "CI / lint something new"),
+    (check("lint", ""), "CI / lint pending"),
+    (check("lint", "FAILURE", ""), "lint failed"),
+    (context("deploy", "PENDING"), "deploy pending"),
+    (context("deploy", "FAILURE"), "deploy failed"),
+    (context("deploy", "ERROR"), "deploy no verdict"),
+])
+def test_another_check_that_hasnt_passed(shop, other, shown):  # noqa: F811
+    text, row = report(shop, other)
+    assert f"{BOTH}, {shown}\n" in text and LOOK in text and "merge it" not in text
+    assert (row["state"], row["next"]) == ("waiting", LOOK)
+    name = "deploy" if "context" in other else "CI / lint" if other["workflowName"] else "lint"
+    assert row["other_checks"] == [{"name": name, "result": shown[len(name) + 1:]}]
+    assert row["checks"] == {"servo": "passed", "servo-review": "passed"}
+
+
+def test_a_check_without_the_key_for_its_workflow(shop):  # noqa: F811
+    other = check("lint", "FAILURE")
+    del other["workflowName"]
+    assert f"{BOTH}, lint failed\n" in report(shop, other)[0]
+
+
+@pytest.mark.parametrize("word", ["SUCCESS", "SKIPPED", "NEUTRAL"])
+def test_a_check_that_isnt_in_the_way(shop, word):  # noqa: F811
+    text, row = report(shop, check("lint", word))
+    assert "merge it or close it" in text and f"{BOTH}\n" in text
+    result = {"SUCCESS": "passed"}.get(word, word.lower())
+    assert row["other_checks"] == [{"name": "CI / lint", "result": result}]
+
+
+def test_a_skipped_servo_still_hasnt_passed(shop):  # noqa: F811
+    text, row = report(shop, servo="SKIPPED")
+    assert LOOK in text and row["other_checks"] == []
+
+
+EARLY = "2026-03-01T22:00:00Z"
+
+
+@pytest.mark.parametrize("runs, green", [
+    ([check("lint", "FAILURE", start=EARLY), check("lint", "SUCCESS")], False),
+    ([check("lint", "SUCCESS"), check("lint", "FAILURE", start=EARLY)], False),
+    ([check("lint", "SUCCESS", start=EARLY), check("lint", "FAILURE")], False),
+    ([check("lint", "SUCCESS"),
+      check("lint", "", start="0001-01-01T00:00:00Z", status="QUEUED")], False),
+    ([check("lint", "SUCCESS", start=EARLY), check("lint", "SUCCESS")], True),
+    ([check("test", "SUCCESS"), check("test", "FAILURE", "Nightly", EARLY)], False),
+])
+def test_each_entry_counts(shop, runs, green):  # noqa: F811
+    text, row = report(shop, *runs)
+    assert ("merge it" in text, LOOK in text) == (green, not green)
+    assert len(row["other_checks"]) == len(runs)
+
+
+def test_a_servo_of_another_workflow_is_an_other_check(shop):  # noqa: F811
+    text, row = report(shop, check("servo", "FAILURE", start=EARLY))
+    assert f"{BOTH}, CI / servo failed\n" in text and "merge it" not in text
+    assert row["checks"]["servo"] == "passed"
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "WAITING", "PENDING"])
+def test_a_servo_that_waits_to_run_again_hasnt_passed(shop, status):  # noqa: F811
+    again = check("servo", "", "servo", "0001-01-01T00:00:00Z", status=status)
+    text, row = report(shop, again)
+    assert (row["checks"]["servo"], row["other_checks"]) == ("pending", []) and LOOK in text
+
+
+@pytest.mark.parametrize("word, merge", [("SUCCESS", True), ("FAILURE", False)])
+def test_a_repaired_draft_stays_stuck(shop, word, merge):  # noqa: F811
+    text, row = report(shop, check("lint", word), isDraft=True, labels=[{"name": "stuck"}])
+    assert row["state"] == "stuck" and ("merge it" in text) == merge
+    assert (row["next"] == LOOK) != merge
+
+
+def test_a_ready_one_with_the_label_stuck_still_waits(shop):  # noqa: F811
+    text, row = report(shop, check("lint", "FAILURE"), labels=[{"name": "stuck"}])
+    assert row["state"] == "waiting" and "merge it" not in text
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_by_the_log_alone_the_checks_arent_known(shop, answers):  # noqa: F811
+    shop.log(*built())
+    if answers:
+        shop.gh(pr(8, "002-01", state="MERGED"))
+    row = shop.data("report")["slices"][0]
+    assert (row["state"], row["checks"], row["other_checks"]) == ("waiting", None, None)
+    assert row["next"] == "see on GitHub whether every check has passed, then merge it or close it"
+
+=== acceptance/test_026_03.py
+"""026-03: a wrong `--since` is explained in the words of the person who typed it."""
+
+import pytest
+from hopper_shop import built, shop  # noqa: F401 - a fixture
+
+
+@pytest.mark.parametrize("value, zone", [
+    ("yesterday", "UTC"), ("2026-13-01", "UTC"), ("2026-03-01T25:00", "UTC"), ("", "UTC"),
+    ("0001-01-01", "XXX-9"),
+])
+def test_the_message_has_the_value_and_both_forms(shop, value, zone):  # noqa: F811
+    shop.log(*built())
+    done = shop.gauge("report", "--since", value, TZ=zone)
+    assert (done.returncode, done.stdout) == (2, "")
+    assert value in done.stderr and "_since" not in done.stderr
+    assert "Traceback" not in done.stderr
+    assert "YYYY-MM-DDTHH:MM" in done.stderr
+    assert "YYYY-MM-DD" in done.stderr.replace("YYYY-MM-DDTHH:MM", "")
+
+
+@pytest.mark.parametrize("value", ["2026-03-01", "2026-03-01T18:30"])
+def test_both_forms_work(shop, value):  # noqa: F811
+    shop.log(*built())
+    assert shop.data("report", "--since", value)["since"].startswith(value)
+
+=== acceptance/test_026_04.py
+"""026-04: a log that isn't here can be in another clone on the same computer."""
+
+from hopper_shop import built, ev, pr, shop  # noqa: F401 - a fixture
+
+NO_LOG = "there is no log of hopper in this clone"
+
+
+def test_no_log_and_no_answer(shop):  # noqa: F811
+    done = shop.gauge("report")
+    assert (done.returncode, done.stdout) == (2, "")
+    assert NO_LOG in done.stderr and "another clone" in done.stderr
+    assert "this computer" not in done.stderr and "gh auth login" in done.stderr
+
+
+def test_the_log_is_in_another_clone(shop, tmp_path):  # noqa: F811
+    shop.log(*built())
+    shop.repo(tmp_path / "second")
+    shop.gh(pr())
+    text = shop.out("report", cwd=tmp_path / "second")
+    known, unknown = text.split("Not known")
+    assert "001-01" in known and NO_LOG in unknown and "another clone" in unknown
+    assert "this computer" not in text
+
+
+def test_a_pull_request_that_isnt_in_the_log(shop):  # noqa: F811
+    shop.log(*built())
+    shop.gh(pr(), pr(8, "002-01"))
+    text = shop.out("report")
+    assert "002-01: not in this clone's log, so its tries and cost aren't known" in text
+    assert "this computer" not in text
+
+
+def test_a_slice_that_went_to_somebody_else(shop):  # noqa: F811
+    shop.log(ev(0, "001-01", "claim"),
+             ev(1, "001-01", "lost", reason="claimed by another computer"))
+    shop.gh(pr(8, "002-01", state="MERGED"))
+    known, unknown = shop.out("report").split("Not known")
+    assert "another clone or computer" in known and "another clone or computer" in unknown
+    assert "another computer" not in known + unknown and "this computer" not in known + unknown
+
+
+def test_a_linked_worktree_finds_the_log(shop, tmp_path):  # noqa: F811
+    shop.log(*built())
+    shop.git(shop.path, "worktree", "add", "-q", str(tmp_path / "linked"))
+    text = shop.out("report", cwd=tmp_path / "linked")
+    assert "001-01" in text and NO_LOG not in text
+
+=== acceptance/test_026_05.py
+"""026-05: what hopper's workers cost is told, or that it is missing."""
+
+import json
+import shutil
+
+import pytest
+from hopper_shop import ROOT, built, ev, run, shop  # noqa: F401 - a fixture
+
+APART = "from hopper's log, not included above"
+STATUS, LINE = "without what hopper's workers cost", ", without hopper"
+CLAIM = ev(0, "001-01", "claim")
+HAS_RUN = [built(), [CLAIM, "{torn"], [CLAIM, ev(1, "001-01", "new", cost=3)]]
+HASNT_RUN = [None, [], [CLAIM], [CLAIM, ev(1, "001-01", "new")]]
+
+
+def section(text):
+    assert "## hopper\n" in text, text
+    return text.split("## hopper\n")[1].split("\n## ")[0]
+
+
+def line(shop, **more):  # noqa: F811
+    return shop.out("statusline", "--live", "--today", "2026-03-10",
+                    stdin=json.dumps({"cwd": str(shop.path)}), **more)
+
+
+def tree(root):
+    return {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_spend_has_a_section_of_its_own(shop):  # noqa: F811
+    shop.projects()
+    before, text = shop.data("spend"), shop.out("spend")
+    assert before["hopper"] == [] and "hopper" not in text
+    shop.log(*built())
+    after, text = shop.data("spend"), shop.out("spend")
+    mine = section(text)
+    assert APART in mine and "acme/shop: $1.25 (tries: 1, $1.00; reviews: 1, $0.25)" in mine
+    assert text.index("## Codex") < text.index("## hopper")
+    assert after["hosts"] == before["hosts"] and after["hosts"]["claude"]["total"] == 1.5
+    [entry] = after["hopper"]
+    assert (entry["projects"], entry["earlier_runs"]) == (["acme/shop"], 0)
+    assert entry["cost"] == shop.data("report")["cost"]
+
+
+@pytest.mark.parametrize("lines, there, missing", [
+    ([CLAIM, *run(0, "001-01", 1.2), *run(20, "001-01", None)],
+     ["at least $1.20", "cap of $1.50"], "$2.70"),
+    ([CLAIM, *run(0, "001-01", None)], ["not known", "cap of $1.50"], "$0"),
+    ([*built(), "{torn"], ["at least $1.25"], "not known"),
+    ([CLAIM, "{torn"], ["not known", "lines of the log that can't be read: 1"], "$0"),
+    ([*built(), ev(90, "001-01", "claim"), ev(91, "001-01", "lost")], ["at least $1.25"], "$0.00"),
+])
+def test_an_unknown_cost_is_never_zero(shop, lines, there, missing):  # noqa: F811
+    shop.projects()
+    shop.log(*lines)
+    mine = section(shop.out("spend"))
+    assert all(x in mine for x in there) and missing not in mine
+    assert not shop.data("spend")["hopper"][0]["cost"]["total"]["complete"]
+
+
+def test_an_end_without_its_start_still_counts(shop):  # noqa: F811
+    shop.projects()
+    shop.log(CLAIM, "{torn", run(0, "001-01", 0.9)[1])
+    [entry] = shop.data("spend")["hopper"]
+    assert (entry["cost"]["other"]["usd"], entry["unreadable_lines"]) == (0.9, 1)
+
+
+def test_a_log_that_cant_be_opened(shop):  # noqa: F811
+    shop.projects()
+    (shop.path / ".git/hopper/log.jsonl").mkdir(parents=True)
+    mine = section(shop.out("spend"))
+    assert "acme/shop" in mine and "not known" in mine and "$" not in mine
+    assert shop.data("spend")["hopper"][0]["cost"] is None
+    assert STATUS in shop.out("status") and LINE in line(shop)
+
+
+def test_since_counts_from_midnight_in_local_time(shop):  # noqa: F811
+    shop.projects()
+    shop.log(CLAIM, *run(119, "001-01", 1.0), *run(120, "001-01", 0.5))
+    [entry] = shop.data("spend", "--since", "2026-03-02")["hopper"]
+    assert (entry["cost"]["total"]["usd"], entry["earlier_runs"]) == (0.5, 1)
+    [entry] = shop.data("spend", "--since", "2026-03-02", TZ="XXX-1")["hopper"]
+    assert (entry["cost"]["total"]["usd"], entry["earlier_runs"]) == (1.5, 0)
+    mine = section(shop.out("spend", "--since", "2026-03-03"))
+    assert "$0.00" in mine and "runs that started earlier and aren't counted: 2" in mine
+
+
+def test_the_filters_and_two_clones(shop, tmp_path):  # noqa: F811
+    other = tmp_path / "other"
+    shop.repo(other)
+    shop.projects(("acme/shop", shop.path), ("acme/other", other))
+    shop.log(*built())
+    shop.log(CLAIM, *run(0, "001-01", 0.5), repo=other)
+    both = shop.data("spend")["hopper"]
+    assert {x["projects"][0]: x["cost"]["total"]["usd"] for x in both} == {
+        "acme/shop": 1.25, "acme/other": 0.5}
+    assert "$1.75" not in shop.out("spend")
+    for more in (("--host", "codex"), ("--by", "slice")):
+        assert shop.data("spend", *more)["hopper"] == both
+    [only] = shop.data("spend", "--project", "acme/other")["hopper"]
+    assert only["projects"] == ["acme/other"]
+
+
+def test_two_projects_in_one_clone_are_counted_once(shop):  # noqa: F811
+    for name in ("a", "b"):
+        (shop.path / name).mkdir()
+    shop.projects(("acme/a", shop.path / "a"), ("acme/b", shop.path / "b"))
+    shop.log(*built())
+    [entry] = shop.data("spend")["hopper"]
+    assert sorted(entry["projects"]) == ["acme/a", "acme/b"]
+    assert shop.data("spend", "--project", "acme/a")["hopper"] == [entry]
+    mine = section(shop.out("spend"))
+    assert mine.count("$1.25") == 1 and "acme/a" in mine and "acme/b" in mine
+
+
+@pytest.mark.parametrize("value, zone", [
+    ("yesterday", "UTC"), ("2026-13-01", "UTC"), ("2026-03-01T18:30", "UTC"),
+    ("0001-01-01", "XXX-9"),
+])
+def test_a_wrong_since(shop, value, zone):  # noqa: F811
+    shop.projects()
+    shop.log(*built())
+    done = shop.gauge("spend", "--since", value, TZ=zone)
+    assert (done.returncode, done.stdout) == (2, "") and "Traceback" not in done.stderr
+    assert value in done.stderr and "YYYY-MM-DD" in done.stderr
+
+
+@pytest.mark.parametrize("lines", HAS_RUN)
+def test_status_and_statusline_say_it_where_hopper_has_run(shop, lines):  # noqa: F811
+    shop.projects()
+    shop.log(*lines)
+    [spent] = [x for x in shop.out("status").split("\n") if x.startswith("Project spend: ")]
+    assert "claude $1.50" in spent and STATUS in spent
+    [project] = shop.data("status")["projects"]
+    assert project["hopper_not_included"] is True and project["spend"]["claude"]["amount"] == 1.5
+    assert line(shop) == f"gauge · acme/shop · claude $1.50{LINE}\n"
+
+
+@pytest.mark.parametrize("lines", HASNT_RUN)
+def test_where_it_hasnt_run_nothing_changes(shop, lines):  # noqa: F811
+    shop.projects()
+    if lines is not None:
+        shop.log(*lines)
+    assert "Project spend: claude $1.50.\n" in shop.out("status")
+    assert shop.data("status")["projects"][0]["hopper_not_included"] is False
+    assert line(shop) == "gauge · acme/shop · claude $1.50\n"
+    assert shop.data("spend")["hopper"] == [] and "hopper" not in shop.out("spend")
+
+
+def test_also_if_the_spending_is_unknown(shop):  # noqa: F811
+    shop.projects(amount=None)
+    shop.log(*built())
+    [spent] = [x for x in shop.out("status").split("\n") if x.startswith("Project spend: ")]
+    assert "unknown" in spent and STATUS in spent
+    assert line(shop) == f"gauge · acme/shop · spend ?{LINE}\n"
+
+
+@pytest.mark.parametrize("date, end", [("2026-03-01", ""), ("2025-06-01", " · 90d")])
+def test_with_a_release_however_long_ago_hopper_ran(shop, date, end):  # noqa: F811
+    shutil.copytree(ROOT / "test/fixtures/pegboard/repo/docs", shop.path / "docs")
+    shop.git(shop.path, "add", "docs")
+    shop.git(shop.path, "commit", "-q", "-m", "docs", date=f"{date}T12:00:00+00:00")
+    shop.projects()
+    old = [dict(x, time=x["time"].replace("2026-", "2024-")) for x in built()]
+    shop.log(*old)
+    text = line(shop)
+    assert text.startswith("gauge · checkout-v2 1/2 · ")
+    assert text.endswith(f"{LINE}{end}\n")
+
+
+def test_a_folder_that_is_gone_or_isnt_in_a_repository(shop, tmp_path):  # noqa: F811
+    (tmp_path / "plain").mkdir()
+    shop.projects(("acme/gone", tmp_path / "gone"), ("acme/plain", tmp_path / "plain"))
+    assert shop.data("spend")["hopper"] == []
+    status = shop.data("status")
+    assert [p["hopper_not_included"] for p in status["projects"]] == [None, False]
+    for data in (shop.data("spend"), status):
+        [warning] = [w for w in data["warnings"] if "whether hopper has run isn't known" in w]
+        assert "acme/gone" in warning
+
+
+def test_nothing_is_written_and_no_folder_of_a_run_is_shown(shop):  # noqa: F811
+    shop.projects()
+    shop.log(*built())
+    before = tree(shop.path)
+    text = shop.out("spend") + shop.out("spend", "--json") + shop.out("status") + line(shop)
+    assert "secret-place" not in text and tree(shop.path) == before
+
+=== docs/specs/026-say-what-isnt-known/slice-01-nothing-from-hopper.md
+---
+status: ready
+tests: acceptance/test_026_01.py
+---
+
+# 026-01: Fix "Nothing from hopper" when GitHub shows nothing
+
+`gh pr list --search` gives `[]` and exit code 0 both for a repository without such pull requests and for one that it can't see.
+
+## Acceptance Criteria
+
+1. If GitHub's answer is an empty list, "Not known" has the line `GitHub shows no pull request of hopper: there is none, or gh can't see the repository`. That
+   is so with and without a log, and `--json` has the same words in `not_known`.
+2. If there is no slice to show and "Not known" has at least one line, whatever that is, the report says `gauge sees nothing from hopper` instead of `Nothing from
+   hopper`, followed by ` since …` with `--since`. Examples: an empty answer; `gh` fails and hopper's log is empty; a line of the log can't be read.
+3. If there is no slice to show and "Not known" is empty, `Nothing from hopper` stays. Example: GitHub gives one pull request, merged before `--since`.
+4. An answer that isn't empty, but holds only pull requests that aren't hopper's (from a fork, or a branch `hopper/notes`), shows that `gh` sees the repository: the
+   line of criterion 1 isn't there.
+5. Slices that the log knows are shown as before when the answer is empty, with the line of criterion 1 in addition. `github` in `--json` stays `true`: it says
+   that `gh` answered. The exit code stays 0.
+6. `gh` is still called once, with `pr list`.
+
+=== docs/specs/026-say-what-isnt-known/slice-02-every-check.md
+---
+status: ready
+tests: acceptance/test_026_02.py
+---
+
+# 026-02: Fix the call to merge when another check hasn't passed
+
+"Other checks" are all entries of `statusCheckRollup` but those of `servo` and `servo-review`, which gauge reads today. A check run called `servo` in another workflow than
+that of the last `servo` is an other check too: beside hopper's `servo / servo`, a failed `CI / servo` stands in the way.
+
+## Acceptance Criteria
+
+1. The report says "merge it" of a pull request only if `servo` and `servo-review` have passed, as today, and no other check stands in the way. Otherwise a pull
+   request that is ready for review gets `look at it first: not every check has passed`.
+2. An other check doesn't stand in the way if its result is `SUCCESS`, `SKIPPED` or `NEUTRAL`. With any other it does, one that gauge doesn't know included:
+   `FAILURE`, `CANCELLED`, `TIMED_OUT`, `ACTION_REQUIRED`, `ERROR`, or an empty one, as the check still runs. For `servo` and `servo-review` nothing
+   changes: a skipped `servo` hasn't passed.
+3. Each other check that stands in the way is named after the two, in the same words as theirs: `servo passed, servo-review passed, CI / lint failed`, and
+   `CI / unit pending` while it runs. The name is `workflowName / name`, or the name alone if there is no workflow (`workflowName` missing or empty, or a
+   `StatusContext`). Those that don't stand in the way aren't named in the text.
+4. If an other check is listed more than once, each entry counts, whatever its start: a failure at 22:00 stands in the way though the same name has a success
+   at 22:20, and the other way round. For `servo` the last run counts as today, and one without a result counts as the last whatever its `status` is (`QUEUED`,
+   `WAITING`, `PENDING`) and whatever its start.
+5. `--json` has a new key `other_checks` for each slice: a list with all entries, passed ones too, such as `[{"name": "CI / lint", "result": "failed"}]`, `[]` if there are none,
+   and `null` without a pull request on GitHub. `checks` keeps its two keys.
+6. The state of a slice doesn't change through other checks. A draft with the label `stuck` whose two checks have passed since stays `stuck`; while an
+   other check stands in the way, its next step is `look at it first: not every check has passed`, and not to merge it or to delete the branch.
+7. If the report has a slice as ready by the log alone (GitHub doesn't answer, or doesn't show its pull request), gauge doesn't know its checks. The next step
+   is then `see on GitHub whether every check has passed, then merge it or close it`.
+
+=== docs/specs/026-say-what-isnt-known/slice-03-wrong-since.md
+---
+status: ready
+tests: acceptance/test_026_03.py
+---
+
+# 026-03: Fix the message for a wrong `--since`
+
+`gauge report --since yesterday` says `argument --since: invalid _since value: 'yesterday'`.
+
+## Acceptance Criteria
+
+1. A value that gauge can't read exits with 2, prints nothing to stdout, and the message on stderr has the value as typed and both forms, `YYYY-MM-DD` and
+   `YYYY-MM-DDTHH:MM`. Examples: `yesterday`, `2026-13-01`, `2026-03-01T25:00` and an empty value.
+2. The message has no name from the inside of the program (`_since`) and no traceback. That holds also for a day that has no local time on this computer, such as
+   `0001-01-01` in a time zone east of UTC.
+3. `2026-03-01` and `2026-03-01T18:30` work as before.
+
+=== docs/specs/026-say-what-isnt-known/slice-04-another-clone.md
+---
+status: ready
+tests: acceptance/test_026_04.py
+---
+
+# 026-04: Fix what the report says of another clone
+
+hopper's log is in the shared `.git` folder of one clone. If it isn't there, it can be in another clone on the same computer as well as on another computer.
+
+Three checks in `test/test_report.py` and some sentences in the README expect the old words "this computer" and "another computer". They change with this slice.
+
+## Acceptance Criteria
+
+1. Without a log and without an answer from GitHub, the exit code stays 2, and the message says `there is no log of hopper in this clone` and that it may be in
+   `another clone`.
+2. Without a log but with pull requests on GitHub, the report is made as before, and "Not known" says the same.
+3. A pull request that isn't in the log reads `002-01: not in this clone's log`, with the rest of the line as before.
+4. A slice that hopper lost to somebody else reads `another clone or computer` where it read "another computer", both in its details and under "Not known".
+5. In none of these cases does the report say "this computer".
+6. A linked worktree shares the log of its clone: it is found from there, as before.
+
+=== docs/specs/026-say-what-isnt-known/slice-05-hoppers-cost.md
+---
+status: ready
+tests: acceptance/test_026_05.py
+---
+
+# 026-05: Hopper's cost in `gauge spend`, and a word on it in `gauge status` and the statusline
+
+hopper's workers leave no session log, so `cost.py` can't see them. Their cost is in `hopper/log.jsonl` in the shared `.git` folder of each project in the list.
+
+**hopper has run** in a clone if its log has the start or the end of a run, or something that may be one: a line that can't be read, a line of an unknown kind with a
+`cost`, `run` or `cap`, or a log that can't be opened. A claim alone isn't a run.
+
+The README ("Honest limits", the three commands), `docs/architecture.md` and `skills/gauge/SKILL.md` say today that this cost is missing, or don't mention it.
+They change with this slice.
+
+## Acceptance Criteria
+
+1. Where hopper has run, `gauge spend` has a section `## hopper` after those of the hosts. It says `from hopper's log, not included above`, and has one line for each
+   clone with its project and the amounts in the words of `gauge report`: `acme/shop: $1.25 (tries: 1, $1.00; reviews: 1, $0.25)`.
+2. An unknown cost is handled as in `gauge report`: $1.20 known and one run without a cost reads `at least $1.20`, with the cap that hopper counts for it. If no cost is
+   known it reads `not known`, never $0. Lines that can't be read make the sum "at least", or `not known` if there is nothing else, and the section has
+   `lines of the log that can't be read: 1`. A slice whose last step in the log is `lost` makes it "at least" too, as another clone may have spent more.
+3. `--json` has a new key `hopper`, a list with one entry for each clone where hopper has run: `{"projects": ["acme/shop"], "cost": {…}, "earlier_runs": 0,
+   "unreadable_lines": 0}`. `cost` has the
+   shape that it has in `gauge report --json` (`builder`, `review`, `total`, and `other` if needed), or is `null` if the log can't be opened; the text then says
+   `not known`. The list is empty if hopper has run nowhere, and the text has no section then.
+4. The totals, groups and shares of the hosts are the same with and without hopper's log. Amounts of several clones aren't added up.
+5. With `--since 2026-03-02`, runs count that started at 00:00 of that day in local time or later; one from 23:59 the day before doesn't. If hopper has run only
+   before, the section stays, with `$0.00` and `runs that started earlier and aren't counted: 2`.
+6. `--project` leaves only the clone of that project. `--by` and `--host` change nothing in the section.
+7. If two projects of the list are folders in one clone, its log is counted once, and the entry names both, also if `--project`
+   asks for one of them: the amount is that of the clone.
+8. `gauge spend --since yesterday` exits with 2, with nothing on stdout and a message that has the value and `YYYY-MM-DD`. The same goes for
+   `2026-13-01`, for `2026-03-01T18:30`, as this command takes only a day, and for `0001-01-01` in a time zone east of UTC.
+9. Where hopper has run, `gauge status` has `without what hopper's workers cost` in the line "Project spend", also if the spending is unknown. `--json` has
+   `"hopper_not_included": true` for the project, and `false` where hopper hasn't run. Amounts don't change.
+10. Where hopper has run, the statusline has `, without hopper` right after its amounts, before `· 90d`: `gauge · acme/shop · claude $1.50, without hopper`. This holds
+    with and without a release, and if the spending is unknown (`spend ?, without hopper`).
+11. In 9 and 10 it doesn't matter when hopper ran. Where it hasn't run, both print what they print today.
+12. If the folder of a project in the list is gone, gauge can't know whether hopper has run there: `gauge spend` and `gauge status` have a warning with the project
+    and `whether hopper has run isn't known`, and `hopper_not_included` is `null`. A folder that isn't in a git repository has no log of hopper: `false`, no warning.
+13. None of the three writes into a project, and none prints the folder of a run.
+
+=== docs/specs/026-say-what-isnt-known/spec.md
+---
+status: ready
+---
+
+# 026: gauge says what it doesn't know
+
+## Why
+
+gauge is about to be given to others, and in five places it sounds sure of something that it doesn't know:
+
+1. `gauge report` says "Nothing from hopper" when `gh` can't see the repository. `gh pr list --search` then gives an empty list and no error.
+2. It says "merge it" when a check other than `servo` and `servo-review` has failed or still runs.
+3. A typing mistake in `gauge report --since` shows the name of a function of the program.
+4. "no log of hopper on this computer" is wrong when the log is in another clone of the project.
+5. `gauge spend`, `gauge status` and the statusline leave out what hopper's workers cost, and don't say so.
+
+## Slices, in order
+
+Each can be built and merged alone; none needs another.
+
+- 026-01: Fix "Nothing from hopper" when GitHub shows nothing
+- 026-02: Fix the call to merge when another check hasn't passed
+- 026-03: Fix the message for a wrong `--since`
+- 026-04: Fix what the report says of another clone
+- 026-05: Hopper's cost in `gauge spend`, and a word on it in `gauge status` and the statusline
+
+## Decisions it keeps
+
+- **ADR-0025, point 2: one call of `gh` that only reads.** So 026-01 adds no second call to ask whether the repository can be seen. An empty answer is told as what it
+  is: there is nothing, or `gh` can't see it. The price: in a project where hopper has no pull request yet, the report says so too.
+- **ADR-0025, point 4: what isn't known is said.** An unknown cost is never $0 and never added in silence, in `gauge spend` too.
+- **ADR-0025, point 5: only `gauge report` tells the state of a slice.** The other commands get costs from hopper's log, and no states.
+- **ADR-0022 and ADR-0024: spending comes from session logs through `cost.py`, and nothing is counted twice.** hopper's cost is therefore a section of its own in
+  `gauge spend`, named as coming from hopper's log. It is not a spend record, is in no host's total, group or share, and is never added to them.
+  ADR-0024 also says "no second source", so that no call is counted twice. This plan reads that as a rule for the hosts' amounts. hopper's runs leave no session log,
+  and ADR-0025 made its log the source of their cost already. Whoever merges this plan agrees with that reading.
+
+## What doesn't count
+
+- **Checks that GitHub doesn't list on the pull request**, such as a required one that never started. gauge can't see it, and says nothing of it.
+- **Other reasons not to merge**, such as a conflict or a missing approval. They are shown on GitHub.
+- **Finding the other clone.** gauge doesn't know where it is. It only says that there may be one.
+- **hopper's runs in a clone or on a computer that isn't in the list of projects.** `gauge spend`, `gauge status` and the statusline read the clone in the list, ask
+  GitHub nothing, and so can't know of them. The README says so under "Honest limits".
+- **The files of hopper v0** (`.hopper/passes.jsonl`). Its workers left session logs, which are counted already.
+- **Splitting hopper's cost by `--by`**, by release for example. It is shown for each clone, by builder and review. `gauge report` has it by slice.
+- **An old failure of a check that has passed in a later run.** If GitHub still lists both, gauge says "look at it first". It can't tell a second run from one
+  for another event, such as `push` beside `pull_request`, and a look too many does less harm than a wrong merge.
+- **A line that the statusline has in its cache from before the update.** It is replaced within the usual 15 minutes.
+

@@ -1,0 +1,1217 @@
+=== acceptance/heartbeat_world.py
+"""A project, a fake GitHub, a fake loop and a set clock for the tests of spec 047.
+
+The tests call heartbeat.py as a command. `gh` and loop.py are stand-ins; git and gate.py are real.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEARTBEAT = ROOT / "skills" / "heartbeat" / "heartbeat.py"
+START = datetime(2026, 3, 2, 10, 0, 0, tzinfo=timezone.utc)
+
+# Runs heartbeat.py with `datetime.now()` standing still at $FAKE_NOW.
+CLOCK = '''
+import datetime as d, os, runpy, sys
+class Clock(d.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        t = cls.fromisoformat(os.environ["FAKE_NOW"])
+        return t.astimezone(tz) if tz else t.replace(tzinfo=None)
+d.datetime = Clock
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+GH = '''
+import json, pathlib, sys
+state = json.loads((pathlib.Path(__file__).parent / "github.json").read_text())
+a = sys.argv[1:]
+def opt(*names):
+    for n in names:
+        if n in a:
+            return a[a.index(n) + 1]
+        for x in a:
+            if x.startswith(n + "="):
+                return x.split("=", 1)[1]
+def answer(kind, value):
+    raw = state["raw"].get(kind)
+    if raw is not None:
+        print(raw); sys.exit(0)
+    if kind in state["down"]:
+        print("error connecting to api.github.com", file=sys.stderr); sys.exit(1)
+    print(json.dumps(value)); sys.exit(0)
+if a[:2] == ["issue", "list"]:
+    answer("issues", state["issues"])
+if a[:2] == ["run", "list"]:
+    status, branch, flow = opt("--status", "-s"), opt("--branch", "-b"), opt("--workflow", "-w")
+    runs = [r for r in state["runs"]
+            if status in (None, r["conclusion"]) and branch in (None, r["headBranch"])
+            and flow in (None, r["workflowName"])]
+    runs.sort(key=lambda r: r["createdAt"], reverse=True)
+    answer("runs" if status == "failure" else "green_runs", runs[:int(opt("--limit", "-L") or 20)])
+if a[:2] == ["repo", "view"]:
+    print(json.dumps({"defaultBranchRef": {"name": "main"}})); sys.exit(0)
+sys.exit("unexpected gh call: " + " ".join(a))
+'''
+
+GIT = '''
+import os, pathlib, sys
+state = pathlib.Path(__file__).parent / "git-log-down"
+if state.exists() and "log" in sys.argv:
+    sys.exit("fatal: log failed")
+os.execv(%r, ["git"] + sys.argv[1:])
+'''
+
+LOOP = '''
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ["LOOP_HOME"])
+work = pathlib.Path(sys.argv[1])
+arg = lambda n: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else None
+page = pathlib.Path(os.environ["LOOP_TARGET"]) / ".servo/triage/inbox.md"
+with open(home / "loops.jsonl", "a") as f:
+    f.write(json.dumps({"worktree": str(work), "prompt": arg("--prompt"), "limit": arg("--cost-ceiling"),
+                        "page": page.read_text() if page.exists() else None}) + "\\n")
+plan = json.loads((home / "loop-plan.json").read_text())
+does = dict(plan["default"])
+for words, special in plan["by_title"].items():
+    if words in arg("--prompt"):
+        does.update(special)
+(work / "fix.txt").write_text(does.get("writes", "a fix"))
+cost = float(arg("--cost-ceiling")) if does["cost"] == "all" else does["cost"]
+out = {"terminal_reason": does["reason"], "cumulative_cost_usd": cost, "run_id": "run-1",
+       "final_oracle_status": does["status"],
+       "oracle_score_history": [{"iteration": 1, "composite": 0.9, "threshold": 0.5, "status": does["status"]}]}
+if "hint" in does:
+    out["terminal_breadcrumb"] = does["hint"]
+print(json.dumps(out))
+'''
+
+
+def stamp(when):
+    return when.isoformat()
+
+
+def issue(number, title=None):
+    return {"number": number, "title": title or f"Issue {number}", "body": "", "state": "OPEN", "labels": [],
+            "url": f"https://github.test/issues/{number}", "author": {"login": "someone"},
+            "createdAt": "2026-03-01T00:00:00Z", "updatedAt": "2026-03-01T00:00:00Z"}
+
+
+def ci_run(conclusion, when, workflow="build", branch="main", event="push"):
+    at = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"workflowName": workflow, "headBranch": branch, "conclusion": conclusion, "event": event,
+            "displayTitle": "a push", "createdAt": at, "updatedAt": at, "startedAt": at, "status": "completed",
+            "url": f"https://github.test/runs/{workflow}-{at}"}
+
+
+class HeartbeatWorld(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.target = self.home / "shop"
+        self.triage = self.target / ".servo" / "triage"
+        self.page = self.triage / "inbox.md"
+        self.inbox = self.triage / "inbox.jsonl"
+        self.now = START
+        self.issues, self.runs, self.down, self.raw = [], [], [], {}
+        self.loop_does = {"status": "pass", "cost": 0.5, "reason": "oracle_passed"}
+        self.loop_by_title = {}
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self._script("gh", GH)
+        self._script("git", GIT % shutil.which("git"))
+        self.loop_py = self.home / "loop.py"
+        self.loop_py.write_text(LOOP)
+
+        (self.target / ".servo").mkdir(parents=True)
+        (self.target / ".servo" / "install.json").write_text('{"installed_tier": "tier-0", "components": []}')
+        (self.target / ".gitignore").write_text(".servo/\n")
+        oracle = self.target / "oracle.sh"
+        oracle.write_text("#!/usr/bin/env bash\necho 'oracle: composite=1 threshold=0.5'\n")
+        oracle.chmod(0o755)
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".gitignore", "oracle.sh")
+        self.git("commit", "-qm", "start")
+
+    def _script(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!{sys.executable}\n{body}")
+        path.chmod(0o755)
+
+    def git(self, *args):
+        done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.test", "-c", "commit.gpgsign=false",
+                               *args], cwd=self.target, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def heartbeat(self, verb, *args, code=0):
+        (self.bin / "github.json").write_text(json.dumps(
+            {"issues": self.issues, "runs": self.runs, "down": self.down, "raw": self.raw}))
+        flag = self.bin / "git-log-down"
+        flag.touch() if "commits" in self.down else flag.unlink(missing_ok=True)
+        (self.home / "loop-plan.json").write_text(json.dumps(
+            {"default": self.loop_does, "by_title": self.loop_by_title}))
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_NOW": stamp(self.now),
+               "SERVO_HEARTBEAT_LOOP_PY": str(self.loop_py), "LOOP_HOME": str(self.home),
+               "LOOP_TARGET": str(self.target), "XDG_STATE_HOME": str(self.home / "state")}
+        done = subprocess.run([sys.executable, "-c", CLOCK, str(HEARTBEAT), verb, str(self.target), *args],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done
+
+    def later(self, **delta):
+        self.now += timedelta(**delta)
+
+    def records(self):
+        if not self.inbox.exists():
+            return []
+        return [json.loads(line) for line in self.inbox.read_text().splitlines() if line.strip()]
+
+    def write_records(self, records):
+        self.triage.mkdir(parents=True, exist_ok=True)
+        self.inbox.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    def find(self, title):
+        found = [r for r in self.records() if r["title"] == title]
+        self.assertEqual(len(found), 1, f"{title!r} is in the inbox {len(found)} times")
+        return found[0]
+
+    def titles(self, source=None):
+        return [r["title"] for r in self.records() if source in (None, r["source"])]
+
+    def change(self, title, **fields):
+        self.find(title)
+        self.write_records([{**r, **fields} if r["title"] == title else r for r in self.records()])
+
+    def loops(self):
+        log = self.home / "loops.jsonl"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def page_line(self, words):
+        found = [line for line in self.page.read_text().splitlines() if line.startswith("- [") and words in line]
+        self.assertEqual(len(found), 1, f"lines with {words!r}: {found}")
+        return found[0]
+
+=== acceptance/test_047_01.py
+"""Spec 047-01: open findings stay while their source gives no answer."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from heartbeat_world import START, HeartbeatWorld, ci_run, issue  # noqa: E402
+
+BUILD = "CI failure: build on main"
+KEPT = ("finding_id", "status", "discovered_at", "attempts", "title", "last_seen_at")
+
+
+class KeepOpenFindings(HeartbeatWorld):
+    def setUp(self):
+        super().setUp()
+        self.issues = [issue(1), issue(2)]
+        self.runs = [ci_run("failure", START)]
+        self.heartbeat("discover")
+        self.later(hours=1)
+
+    def test_1_open_issues_stay_as_they_were(self):
+        before = {r["title"]: [r[k] for k in KEPT] for r in self.records() if r["source"] == "issue"}
+        self.down = ["issues"]
+        self.heartbeat("discover")
+        after = {r["title"]: [r[k] for k in KEPT] for r in self.records() if r["source"] == "issue"}
+        self.assertEqual(after, before)
+        self.assertEqual(len(after), 2)
+        self.assertTrue(self.page_line("Issue 1").startswith("- [open]"))
+
+    def test_2_each_source_counts_alone(self):
+        self.down = ["runs"]
+        self.issues = [issue(2)]
+        self.heartbeat("discover")
+        self.assertEqual(self.titles("ci"), [BUILD])
+        self.assertEqual(self.titles("issue"), ["Issue 2"])
+
+    def test_2_commits_stay_if_git_log_fails(self):
+        self.down = ["commits"]
+        self.heartbeat("discover")
+        self.assertEqual(self.titles("commit"), ["start"])
+
+    def test_2_an_answer_that_is_no_list_is_no_answer(self):
+        for raw in ("<html>", '{"message": "Bad gateway"}'):
+            with self.subTest(raw):
+                self.raw = {"issues": raw}
+                self.heartbeat("discover")
+                self.assertEqual(self.titles("issue"), ["Issue 1", "Issue 2"])
+
+    def test_3_what_an_answering_source_no_longer_lists_goes(self):
+        self.issues = [issue(2)]
+        self.heartbeat("discover")
+        self.assertEqual(self.titles("issue"), ["Issue 2"])
+        for raw in ("[]", ""):
+            with self.subTest(raw):
+                self.raw = {}
+                self.heartbeat("discover")
+                self.raw = {"issues": raw}
+                self.heartbeat("discover")
+                self.assertEqual(self.titles("issue"), [])
+
+    def test_4_a_kept_finding_is_not_worked_on(self):
+        self.down = ["issues"]
+        self.heartbeat("run")
+        self.assertEqual(self.titles("issue"), ["Issue 1", "Issue 2"])
+        self.assertEqual(self.find(BUILD)["status"], "passed")
+        self.assertEqual(len(self.loops()), 1)
+        self.later(minutes=1)
+        self.heartbeat("dispatch")
+        self.assertEqual(len(self.loops()), 1)
+        self.assertEqual(self.find("Issue 1")["status"], "open")
+
+    def test_4_neither_is_one_released_from_quarantine_during_the_outage(self):
+        self.issues, self.runs = [issue(1)], []
+        self.loop_does = {"status": "below_threshold", "cost": 0.5, "reason": "oracle_plateau"}
+        self.heartbeat("run")
+        self.assertEqual(self.find("Issue 1")["status"], "quarantined")
+        (self.target / ".servo" / "quarantine" / (self.find("Issue 1")["finding_id"] + ".json")).unlink()
+        self.down = ["issues"]
+        self.heartbeat("run")
+        self.assertEqual(len(self.loops()), 1)
+        self.down = []
+        self.heartbeat("run")
+        self.assertEqual(len(self.loops()), 2)
+
+    def test_5_it_can_be_worked_on_once_it_is_listed_again(self):
+        first_seen = self.find("Issue 2")["discovered_at"]
+        self.down = ["issues"]
+        self.heartbeat("discover")
+        self.later(hours=1)
+        self.down, self.issues, self.runs = [], [issue(2)], []
+        self.heartbeat("run")
+        self.assertEqual(self.titles("issue"), ["Issue 2"])
+        self.assertEqual(self.find("Issue 2")["status"], "passed")
+        self.assertEqual(self.find("Issue 2")["discovered_at"], first_seen)
+
+    def test_6_an_older_inbox_is_kept_too(self):
+        old = [{k: v for k, v in r.items() if k != "priority"} | {"schema_version": 2} for r in self.records()]
+        current = self.records()[0]["schema_version"]
+        self.write_records(old)
+        self.down = ["issues"]
+        self.heartbeat("discover")
+        self.assertEqual(self.titles("issue"), ["Issue 1", "Issue 2"])
+        self.assertEqual({r["schema_version"] for r in self.records()}, {current})
+        self.heartbeat("status")
+
+=== acceptance/test_047_02.py
+"""Spec 047-02: the inbox page is right after dispatch."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from heartbeat_world import START, HeartbeatWorld, ci_run, issue  # noqa: E402
+
+COUNTS = "- open: {} (actionable: {}) · tried: {} · passed: {} · skipped: {} · quarantined: {}"
+
+
+def head(page):
+    """The page up to the counts: when it was discovered, and the state of each source."""
+    return page.split("## Lifecycle")[0]
+
+
+class PageAfterDispatch(HeartbeatWorld):
+    """The project has one commit, which is always an open finding that nobody works on."""
+
+    def test_1_and_2_run_and_dispatch_update_status_and_counts(self):
+        for verbs in (["run"], ["discover", "dispatch"]):
+            with self.subTest(verbs):
+                self.setUp()
+                self.issues = [issue(1)]
+                for verb in verbs:
+                    self.heartbeat(verb)
+                self.assertTrue(self.page_line("Issue 1").startswith("- [passed]"))
+                self.assertIn(COUNTS.format(1, 0, 0, 1, 0, 0), self.page.read_text())
+
+    def test_1_every_status_is_shown(self):
+        self.issues = [issue(1, "Good one"), issue(2, "Bad one"), issue(3, "Stuck one"), issue(4, "Taken one")]
+        self.loop_by_title = {"Bad one": {"status": "below_threshold", "reason": "max_iterations_reached"},
+                              "Stuck one": {"status": "below_threshold", "reason": "oracle_plateau"}}
+        self.heartbeat("discover")
+        bugs = self.target / "docs" / "bugs"
+        bugs.mkdir(parents=True)
+        fid = self.find("Taken one")["finding_id"]
+        (bugs / "1.md").write_text(f"---\nservo_finding_id: {fid}\nclaimed_by: someone\n---\n")
+        self.heartbeat("dispatch")
+        for title, status in (("Good one", "passed"), ("Bad one", "tried"), ("Stuck one", "quarantined"),
+                              ("Taken one", "skipped")):
+            self.assertEqual(self.find(title)["status"], status)
+            self.assertTrue(self.page_line(title).startswith(f"- [{status}]"), self.page_line(title))
+        self.assertIn(COUNTS.format(1, 0, 1, 1, 1, 1), self.page.read_text())
+
+    def test_1_the_right_one_of_two_with_the_same_title_changes(self):
+        self.issues = [issue(1, "It crashes"), issue(2, "It crashes")]
+        self.heartbeat("run", "--max-candidates", "1")
+        done = {r["evidence"]["issue_number"]: r["status"] for r in self.records() if r["source"] == "issue"}
+        self.assertEqual(sorted(done.values()), ["open", "passed"])
+        for number, status in done.items():
+            self.assertTrue(self.page_line(f"/issues/{number}").startswith(f"- [{status}]"))
+
+    def test_3_the_page_is_right_after_each_finding(self):
+        self.issues = [issue(1), issue(2)]
+        self.heartbeat("run")
+        first, second = self.loops()
+        self.assertIn(COUNTS.format(3, 2, 0, 0, 0, 0), first["page"])
+        self.assertIn(COUNTS.format(2, 1, 0, 1, 0, 0), second["page"])
+
+    def test_4_time_of_discovery_and_sources_stay(self):
+        self.issues, self.down = [issue(1)], ["runs"]
+        self.heartbeat("discover")
+        before = head(self.page.read_text())
+        self.assertIn("- **ci**: skipped (gh exited 1)", before)
+        self.later(minutes=20)
+        self.heartbeat("dispatch")
+        self.assertTrue(self.page_line("Issue 1").startswith("- [passed]"))
+        self.assertEqual(head(self.page.read_text()), before)
+
+    def test_5_outcome_lines_come_with_the_next_discovery(self):
+        self.issues = [issue(1)]
+        self.loop_does = {"status": "below_threshold", "cost": 0.5, "reason": "first_reason", "hint": "first hint"}
+        self.heartbeat("run")
+        self.assertTrue(self.page_line("Issue 1").startswith("- [tried]"))
+        self.assertNotIn("first_reason", self.page.read_text())
+        self.assertIn("first_reason", self.heartbeat("status").stdout)
+        self.change("Issue 1", status="open")
+        self.heartbeat("discover")
+        for words in ("oracle: below_threshold", "stopped: first_reason", "hint: first hint"):
+            self.assertIn(words, self.page.read_text())
+        self.loop_does = {"status": "pass", "cost": 0.5, "reason": "second_reason"}
+        self.heartbeat("dispatch")
+        self.assertTrue(self.page_line("Issue 1").startswith("- [passed]"))
+        for words in ("oracle: ", "stopped: ", "hint: "):
+            self.assertNotIn(words, self.page.read_text())
+        self.heartbeat("discover")
+        self.assertIn("stopped: second_reason", self.page.read_text())
+
+    def test_6_a_dispatch_that_changes_nothing_leaves_the_page(self):
+        self.heartbeat("discover")
+        before = self.page.read_bytes()
+        self.later(minutes=5)
+        self.heartbeat("dispatch")
+        self.assertEqual(self.page.read_bytes(), before)
+        self.runs = [ci_run("failure", START)]
+        self.heartbeat("discover")
+        before = self.page.read_bytes()
+        (self.target / "oracle.sh").unlink()
+        self.later(minutes=5)
+        self.heartbeat("dispatch", code=2)
+        self.assertEqual(self.page.read_bytes(), before)
+
+    def test_7_a_missing_or_foreign_page_is_left_alone(self):
+        for text in (None, "my own notes\n"):
+            with self.subTest(text):
+                self.setUp()
+                self.issues = [issue(1)]
+                self.heartbeat("discover")
+                self.page.unlink()
+                if text:
+                    self.page.write_text(text)
+                self.heartbeat("dispatch")
+                self.assertEqual(self.find("Issue 1")["status"], "passed")
+                self.assertEqual(self.page.read_text() if self.page.exists() else None, text)
+
+=== acceptance/test_047_03.py
+"""Spec 047-03: set-up with --force keeps a copy of what it writes over."""
+
+import json
+import os
+import resource
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAFFOLD = ROOT / "skills" / "scaffold-init" / "scaffold.py"
+
+
+class CopyBeforeForce(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.target = self.home / "shop"
+        self.target.mkdir()
+        (self.target / "pytest.ini").write_text("[pytest]\n")
+        self.oracle = self.target / "oracle.sh"
+        self.manifest = self.target / ".servo" / "install.json"
+        self.todo = self.target / ".servo" / "refinement-todo.md"
+
+    def set_up(self, *args, code=0, **more):
+        env = {**os.environ, "CLAUDE_PLUGIN_ROOT": str(ROOT), "XDG_STATE_HOME": str(self.home / "state")}
+        done = subprocess.run([sys.executable, str(SCAFFOLD), str(self.target), *args], capture_output=True, text=True,
+                              env=env, **more)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done
+
+    def copies(self):
+        return sorted(str(p.relative_to(self.target)) for p in self.target.rglob("*servo-bak*"))
+
+    def edit(self, words):
+        text = self.oracle.read_bytes().replace(b"THRESHOLD:-0.5", b"THRESHOLD:-0.8")
+        self.oracle.write_bytes(text + b"\n# " + words + b"\n")
+        return self.oracle.read_bytes()
+
+    def test_1_and_3_the_old_files_are_copied_and_named(self):
+        self.set_up()
+        mine = self.edit(b"my own check \xff\xfe")
+        manifest = self.manifest.read_bytes()
+        (self.target / "ruff.toml").write_text("")
+        done = self.set_up("--force")
+        copy = self.target / "oracle.sh.servo-bak"
+        self.assertEqual(copy.read_bytes(), mine)
+        self.assertTrue(os.access(copy, os.X_OK))
+        self.assertEqual((self.target / ".servo" / "install.json.servo-bak").read_bytes(), manifest)
+        said = done.stdout + done.stderr
+        self.assertIn("oracle.sh.servo-bak", said)
+        self.assertIn("install.json.servo-bak", said)
+        self.assertIn("threshold", said.lower())
+        self.assertIn("weights", said.lower())
+        self.assertIn('"ruff:0.5"', self.oracle.read_text())
+        self.assertIn("THRESHOLD:-0.5", self.oracle.read_text())
+        self.assertEqual(json.loads(self.manifest.read_text())["components"], ["pytest", "ruff"])
+
+    def test_1_an_oracle_without_a_manifest_is_copied(self):
+        self.oracle.write_text("echo mine\n")
+        self.set_up("--force")
+        self.assertEqual(self.copies(), ["oracle.sh.servo-bak"])
+        self.assertEqual((self.target / "oracle.sh.servo-bak").read_text(), "echo mine\n")
+
+    def test_2_earlier_copies_stay(self):
+        self.set_up()
+        texts = []
+        for words in (b"one", b"two", b"three"):
+            texts.append(self.edit(words))
+            self.set_up("--force")
+        names = ["oracle.sh.servo-bak", "oracle.sh.servo-bak.2", "oracle.sh.servo-bak.3"]
+        self.assertEqual([(self.target / n).read_bytes() for n in names], texts)
+        self.assertEqual(len(self.copies()), 6)
+
+    def test_2_both_copies_have_the_first_ending_free_for_both(self):
+        self.set_up()
+        self.edit(b"mine")
+        taken = self.target / ".servo" / "install.json.servo-bak"
+        taken.write_text("older")
+        self.set_up("--force")
+        self.assertEqual(taken.read_text(), "older")
+        self.assertEqual(self.copies(), [".servo/install.json.servo-bak", ".servo/install.json.servo-bak.2",
+                                         "oracle.sh.servo-bak.2"])
+
+    def test_4_no_copy_if_nothing_changes(self):
+        self.set_up()
+        done = self.set_up("--force")
+        self.assertEqual(self.copies(), [])
+        self.assertNotIn("servo-bak", done.stdout + done.stderr)
+
+    def test_5_nothing_is_replaced_if_the_copy_fails(self):
+        self.set_up()
+        self.edit(b"mine")
+        files = (self.oracle, self.manifest, self.todo)
+        before = [p.read_bytes() for p in files]
+        full = 100  # bytes that a file may have, as if the disk were full
+        done = self.set_up("--force", code=2,
+                           preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (full, full)))
+        self.assertEqual([p.read_bytes() for p in files], before)
+        self.assertIn("cop", done.stderr.lower())
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_6_no_copy_on_first_set_up_or_refusal(self):
+        self.set_up()
+        self.assertEqual(self.copies(), [])
+        mine = self.edit(b"mine")
+        self.set_up(code=1)
+        (self.target / ".servo" / "required-policy.json").write_text("{}")
+        self.set_up("--force", code=1)
+        self.assertEqual(self.copies(), [])
+        self.assertEqual(self.oracle.read_bytes(), mine)
+
+=== acceptance/test_047_04.py
+"""Spec 047-04: a build that servo fixed is reopened when it was green since and broke again."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from datetime import timedelta  # noqa: E402
+
+from heartbeat_world import START, HeartbeatWorld, ci_run, issue  # noqa: E402
+
+BUILD = "CI failure: build on main"
+
+
+def at(hour):
+    return START.replace(hour=hour)
+
+
+class ReopenBrokenBuild(HeartbeatWorld):
+    """The first break is at 08:00, and servo's fix is recorded at 10:00."""
+
+    def setUp(self):
+        super().setUp()
+        self.runs = [ci_run("failure", at(8))]
+        self.heartbeat("run")
+        self.assertEqual(self.find(BUILD)["status"], "passed")
+        self.now = START + timedelta(hours=5)
+
+    def status_after(self, *runs):
+        self.runs = [ci_run("failure", at(8)), *runs]
+        done = self.heartbeat("discover")
+        return self.find(BUILD)["status"], done.stderr
+
+    def test_1_reopened_if_green_and_then_red_since_the_fix(self):
+        before = self.find(BUILD)
+        status, said = self.status_after(ci_run("success", at(11)), ci_run("failure", at(12)))
+        self.assertEqual(status, "open")
+        after = self.find(BUILD)
+        self.assertEqual([after[k] for k in ("attempts", "discovered_at")],
+                         [before[k] for k in ("attempts", "discovered_at")])
+        self.assertIn(before["finding_id"], said)
+
+    def test_1_otherwise_not(self):
+        red = ci_run("failure", at(12))
+        for name, runs in {
+            "never green": [red],
+            "green before the fix": [ci_run("success", at(9)), red],
+            "green at the time of the fix": [ci_run("success", at(10)), red],
+            "green after the red": [ci_run("success", at(12)), ci_run("failure", at(11))],
+            "green and red at the same time": [ci_run("success", at(12)), red],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.status_after(*runs)[0], "passed")
+
+    def test_2_only_the_same_build_counts(self):
+        green, red = ci_run("success", at(11)), ci_run("failure", at(12))
+        for name, runs in {
+            "another workflow": [ci_run("success", at(11), workflow="docs"), red],
+            "another branch": [ci_run("success", at(11), branch="dev"), red],
+            "green pull request": [ci_run("success", at(11), event="pull_request"), red],
+            "red pull request": [green, ci_run("failure", at(12), event="pull_request")],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.status_after(*runs)[0], "passed")
+
+    def test_3_worked_on_once_for_each_new_break(self):
+        self.runs += [ci_run("success", at(11)), ci_run("failure", at(12)), ci_run("failure", at(13))]
+        self.heartbeat("run")
+        self.assertEqual(len(self.loops()), 2)
+        self.assertEqual((self.find(BUILD)["status"], self.find(BUILD)["attempts"]), ("passed", 2))
+        self.later(hours=1)
+        self.runs += [ci_run("failure", at(15) + timedelta(minutes=30))]
+        self.heartbeat("run")
+        self.assertEqual(len(self.loops()), 2)
+        self.later(hours=3)
+        self.runs += [ci_run("success", at(17)), ci_run("failure", at(18))]
+        self.heartbeat("run")
+        self.assertEqual(len(self.loops()), 3)
+        self.assertEqual(self.find(BUILD)["attempts"], 3)
+
+    def test_4_the_earlier_fix_is_not_lost(self):
+        fid = self.find(BUILD)["finding_id"]
+        first = self.target / ".servo" / "dispatch" / fid
+        commit = self.git("rev-parse", f"servo/heartbeat/{fid}")
+        (first / "fix.txt").write_text("the first fix")
+        (self.target / "new.txt").write_text("")
+        self.git("add", "new.txt")
+        self.git("commit", "-qm", "more work")
+        self.runs += [ci_run("success", at(11)), ci_run("failure", at(12))]
+        self.heartbeat("run")
+        self.assertEqual((first / "fix.txt").read_text(), "the first fix")
+        self.assertEqual(self.git("rev-parse", f"servo/heartbeat/{fid}"), commit)
+        self.assertEqual(self.loops()[1]["worktree"], str(first) + "-2")
+        self.assertEqual(self.git("rev-parse", f"servo/heartbeat/{fid}-2"), self.git("rev-parse", "HEAD"))
+        self.later(hours=3)
+        self.runs += [ci_run("success", at(16)), ci_run("failure", at(17))]
+        self.heartbeat("run")
+        self.assertEqual(self.loops()[2]["worktree"], str(first) + "-3")
+        self.assertTrue((first.parent / f"{fid}-2" / "fix.txt").exists())
+
+    def test_4_a_reopened_build_that_is_no_longer_listed_is_not_dropped(self):
+        before = self.find(BUILD)
+        self.status_after(ci_run("success", at(11)), ci_run("failure", at(12)))
+        self.runs = []
+        self.heartbeat("discover")
+        after = self.find(BUILD)
+        for field in ("status", "attempts", "outcome"):
+            self.assertEqual(after[field], before[field])
+
+    def test_5_other_findings_are_not_reopened(self):
+        green, red = ci_run("success", at(11)), ci_run("failure", at(12))
+        for status in ("tried", "skipped"):
+            with self.subTest(status):
+                self.change(BUILD, status=status)
+                self.assertEqual(self.status_after(green, red)[0], status)
+
+    def test_5_neither_quarantined_builds_nor_issues(self):
+        self.issues = [issue(1)]
+        self.runs = [ci_run("failure", at(8), workflow="docs")]
+        self.loop_by_title = {"docs": {"status": "below_threshold", "reason": "oracle_plateau"}}
+        self.heartbeat("run")
+        self.runs += [ci_run("success", at(16), workflow="docs"), ci_run("failure", at(17), workflow="docs")]
+        self.later(hours=3)
+        self.heartbeat("run")
+        self.assertEqual(self.find("CI failure: docs on main")["status"], "quarantined")
+        self.assertEqual(self.find("Issue 1")["status"], "passed")
+        self.assertEqual(len(self.loops()), 3)
+
+    def test_6_in_doubt_it_stays_passed(self):
+        green, red = ci_run("success", at(11)), ci_run("failure", at(12))
+        self.down = ["green_runs"]
+        self.assertEqual(self.status_after(green, red)[0], "passed")
+        self.down = []
+        outcome = self.find(BUILD)["outcome"]
+        for when in (None, "yesterday"):
+            with self.subTest(when):
+                self.change(BUILD, outcome={**outcome, "dispatched_at": when})
+                self.assertEqual(self.status_after(green, red)[0], "passed")
+        self.change(BUILD, outcome=None)
+        self.assertEqual(self.status_after(green, red)[0], "passed")
+
+    def test_7_one_record_for_one_build(self):
+        super().setUp()  # a new project, with three failed runs from the start
+        self.runs = [ci_run("failure", at(7)), ci_run("failure", at(9)), ci_run("failure", at(8))]
+        self.heartbeat("run")
+        self.assertIn("T09:00:00Z", self.find(BUILD)["evidence"]["run_url"])
+        self.assertEqual(len(self.loops()), 1)
+
+=== acceptance/test_047_05.py
+"""Spec 047-05: a limit on what all wake-ups of 24 hours spend."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import json  # noqa: E402
+
+from heartbeat_world import HeartbeatWorld, issue, stamp  # noqa: E402
+
+
+class DailyLimit(HeartbeatWorld):
+    def setUp(self):
+        super().setUp()
+        self.number = 0
+
+    def wake(self, *args, cost="all", verb="run"):
+        """One wake-up with one new issue. Returns the limits given to the loops it started."""
+        self.number += 1
+        self.issues = [issue(self.number)]
+        self.loop_does["cost"] = cost
+        before = len(self.loops())
+        self.said = self.heartbeat(verb, *args).stderr
+        return [float(entry["limit"]) for entry in self.loops()[before:]]
+
+    def test_1_the_smaller_of_pass_and_day(self):
+        limits = []
+        for _ in range(4):
+            limits.append(self.wake("--cost-ceiling", "2", "--daily-cost-ceiling", "5"))
+            self.later(hours=1)
+        self.assertEqual(limits, [[2], [2], [1], []])
+
+    def test_1_the_day_can_be_the_smaller_one_from_the_start(self):
+        self.assertEqual(self.wake("--cost-ceiling", "2", "--daily-cost-ceiling", "1.5"), [1.5])
+
+    def test_1_it_also_holds_within_one_wake_up(self):
+        self.issues = [issue(1), issue(2), issue(3)]
+        self.loop_does["cost"] = 1
+        self.heartbeat("run", "--cost-ceiling", "5", "--daily-cost-ceiling", "2")
+        self.assertEqual([float(entry["limit"]) for entry in self.loops()], [2, 1])
+
+    def test_2_nothing_starts_once_the_day_is_spent(self):
+        self.wake("--daily-cost-ceiling", "2")
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2"), [])
+        self.assertEqual(self.find("Issue 2")["status"], "open")
+        self.assertIn("daily", self.said.lower())
+        self.assertIn("2.00", self.said)
+
+    def test_2_a_cent_is_enough(self):
+        for limit, spent, loops in (("2", 1.99, 1), ("5", 4.99, 1), ("2", 1.995, 0)):
+            with self.subTest(spent):
+                self.setUp()
+                self.wake("--cost-ceiling", limit, "--daily-cost-ceiling", limit, cost=spent)
+                self.later(hours=1)
+                self.assertEqual(len(self.wake("--daily-cost-ceiling", limit)), loops)
+
+    def test_3_a_loop_counts_for_24_hours(self):
+        for wait, loops in ((dict(hours=23, minutes=59, seconds=59), 0), (dict(hours=24), 1)):
+            with self.subTest(wait):
+                self.setUp()
+                self.wake("--daily-cost-ceiling", "2")
+                self.later(**wait)
+                self.assertEqual(len(self.wake("--daily-cost-ceiling", "2")), loops)
+
+    def test_4_runs_without_the_option_and_dispatch_by_hand_count(self):
+        self.wake(cost=0.5)
+        self.issues.append(issue(100))
+        self.loop_does["cost"] = 0.75
+        self.heartbeat("discover")
+        self.heartbeat("dispatch")
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2"), [0.75])
+
+    def test_4_a_finding_worked_on_twice_counts_twice_and_after_it_is_gone(self):
+        self.wake(cost=0.75)
+        for _ in range(2):
+            self.change("Issue 1", status="open")
+            self.later(hours=1)
+            self.heartbeat("run")
+        self.assertEqual(self.find("Issue 1")["attempts"], 3)
+        self.change("Issue 1", status="open")
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "3"), [0.75])
+        self.assertNotIn("Issue 1", self.titles())
+
+    def test_4_outcomes_from_before_this_was_built_count(self):
+        self.wake(cost=0.5)
+        for path in self.triage.glob("spend*"):
+            path.unlink()
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2", cost=0.5), [1.5])
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2"), [1])
+
+    def test_4_copilot_credits_are_not_dollars(self):
+        self.wake(cost=0.5)
+        for path in self.triage.glob("spend*"):
+            path.unlink()
+        outcome = self.find("Issue 1")["outcome"]
+        self.change("Issue 1", outcome={**outcome, "credits": 50, "cost_usd": 1.0})
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2"), [2])
+
+    def test_5_nothing_changes_without_the_option(self):
+        for _ in range(4):
+            self.assertEqual(self.wake(), [2])
+            self.later(hours=1)
+        self.issues = [issue(50)]
+        self.loop_does["cost"] = 1
+        self.heartbeat("discover")
+        self.heartbeat("dispatch")
+        self.assertIsNone(self.loops()[-1]["limit"])
+
+    def test_6_bad_values_are_refused(self):
+        for value in ("0", "-1", "nan", "inf", "abc"):
+            with self.subTest(value):
+                said = self.heartbeat("run", f"--daily-cost-ceiling={value}", code=2).stderr
+                self.assertIn("--daily-cost-ceiling", said)
+                self.assertNotIn("unrecognized arguments", said)
+                self.assertFalse(self.triage.exists())
+
+    def test_6_refused_with_copilot(self):
+        said = self.heartbeat("run", "--host", "copilot", "--credit-ceiling", "100", "--daily-cost-ceiling", "2",
+                              code=2).stderr
+        self.assertIn("copilot", said.lower())
+        self.assertNotIn("unrecognized arguments", said)
+        self.assertFalse(self.triage.exists())
+
+    def test_7_the_record_and_a_line_that_cannot_be_read(self):
+        self.wake(cost=0.5)
+        record = self.triage / "spend.jsonl"
+        [entry] = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertEqual(entry["cost_usd"], 0.5)
+        self.assertEqual(entry["finding_id"], self.find("Issue 1")["finding_id"])
+        self.assertEqual(entry["dispatched_at"], stamp(self.now))
+        with record.open("a") as f:
+            f.write("{torn\n")
+        self.later(hours=1)
+        self.assertEqual(self.wake("--daily-cost-ceiling", "2"), [1.5])
+        self.assertIn("spend.jsonl", self.said)
+
+=== docs/decisions/README.md
+# Decisions
+
+> Architectural Decision Records. Nygard convention: immutable after acceptance.
+> New decisions supersede old ones — never edit an accepted ADR.
+> Filenames follow `adr-NNNN-<kebab-slug>.md`; titles use the form
+> `# ADR-NNNN: <Title>`.
+
+## Index
+
+- [ADR-0001: (untitled)](adr-0001-reuse-jig-test-detector.md) — Servo's slice 001-03 needs to classify a target project's test framework so the scaffolded `oracle.sh` includes the right `score_<framework>` block. (Accepted)
+- [ADR-0002: (untitled)](adr-0002-gate-caller-contract.md) — Spec 002 (`/servo:quality-gate`) ships `gate.py`, the runtime wrapper around the scaffolded `oracle.sh`. (Accepted)
+- [ADR-0003: (untitled)](adr-0003-fresh-subagent-roster.md) — Servo is a Claude Code plugin and a sibling to [jig](https://github.com/ramboz/jig). (Accepted)
+- [ADR-0004: (untitled)](adr-0004-session-state-file-format.md) — Spec 003 (`/servo:agent-loop`) ships `loop.py`, a headless iteration driver that subprocesses `claude -p --output-format json` against a target under hard guardrails (iteration cap, cumulative cost ceiling, context-fill refusal gate, stuck-loop detection). (Accepted)
+- [ADR-0005: Eval as a frozen oracle component](adr-0005-eval-oracle-component.md) — servo's oracle is deterministic by construction. (Accepted)
+- [ADR-0006: (untitled)](adr-0006-meta-judge-output-contract.md) — Spec 004 (`/servo:oracle-hook`) installs a Claude Code `Stop` hook — the "meta-judge" — that scores every assistant turn against the scaffolded oracle (via `gate.py`, ADR-0002) and feeds a retry hint back when the work is below threshold. (Accepted)
+- [ADR-0007: (untitled)](adr-0007-align-release-with-jig.md) — Servo releases are entirely manual: a maintainer hand-edits the version in `.claude-plugin/plugin.json`, runs `python3 scripts/build_release_zip.py` to build and smoke-test `dist/servo-v<version>.zip`, and stops there. (Accepted)
+- [ADR-0008: (untitled)](adr-0008-loop-on-autonomy-primitives.md) — Servo's agent-loop (spec 003, DONE) is a hand-rolled headless iteration driver. (Accepted)
+- [ADR-0009: Design-fidelity as a first-class eval recipe (`/servo:design-eval`)](adr-0009-design-fidelity-eval-recipe.md) — [ADR-0005](adr-0005-eval-oracle-component.md) settled *under what contract* a non-deterministic eval may enter servo's oracle: a frozen `score_<name>` component with a hashed definition, confidence-lower-bound scoring, a plateau noise floor, and `env_error`-never-a-silent-zero honesty. (Accepted)
+- [ADR-0010: (untitled)](adr-0010-triage-inbox-schema.md) — Spec 011 (`/servo:heartbeat`) is the scheduled front-end of the servo loop. (Accepted)
+- [ADR-0011: Host-native phase hints stay advisory under servo's oracle authority](adr-0011-host-native-phase-hints.md) — Servo orchestrates autonomous coding loops by keeping deterministic authority outside the LLM host: `gate.py` invokes the project-owned `oracle.sh`, loop state is written under `.servo/runs/`, and heartbeat triage state is written under `.servo/triage/`. (2026-07-01, Accepted)
+- [ADR-0012: Heartbeat uses one whole-pass cost ceiling](adr-0012-heartbeat-whole-pass-cost-ceiling.md) — Spec 011 turns servo into a scheduled front-end: `heartbeat.py run` discovers project signals, dispatches actionable findings into isolated loop worktrees, and records outcomes back to the triage inbox. (Accepted)
+- [ADR-0013: Servo availability breadcrumb](adr-0013-servo-available-breadcrumb.md) — Jig wants to nudge a user toward `/servo:scaffold-init` when servo is available on the machine but the current project has not yet been servo-scaffolded. (Accepted)
+- [ADR-0014: Servo as an evaluation compiler — the EDD Compile/Run split](adr-0014-evaluation-compiler.md) — Servo's documentation has, until now, centered the **autonomous execution loop**: the README calls servo the "autonomous sibling" that scaffolds "closed-loop, unattended agent operations," and the product vision leads with headless iteration against an oracle. (2026-06-27, Accepted)
+- [ADR-0015: EDD suitability analysis is a fail-closed gate, not a score](adr-0015-edd-suitability-gate.md) — [ADR-0014](adr-0014-evaluation-compiler.md) makes Servo Compile a first-class phase: spec → executable evaluation. (2026-06-27, Accepted)
+- [ADR-0016: The execution plan is the Compile→Run handoff artifact](adr-0016-execution-plan-artifact.md) — [ADR-0014](adr-0014-evaluation-compiler.md) names the outputs of Servo Compile as an *evidence model*, an *evaluation model*, an *oracle*, and an *execution plan*. (2026-06-30, Accepted)
+- [ADR-0017: Conformance scores + trend ledger — servo decorates the jig conformance graph](adr-0017-conformance-scores-ledger.md) — When an LLM builds a UI incrementally from a canonical design, the work must be **locally scoped but globally convergent**: each slice implements a portion, yet the app must converge toward the final design rather than drift into a pile of individually-correct, collectively-inconsistent screens. (Proposed)
+- [ADR-0018: EDD suitability gates Compile, not the heartbeat](adr-0018-suitability-gates-compile-not-heartbeat.md) — [ADR-0015](adr-0015-edd-suitability-gate.md) defined the EDD **suitability verdict** — a closed three-state gate (`suitable` / `needs_evidence` / `unsuitable`), fail-closed, with a `missing_evidence` list — and asserted it gates the pipeline at **two** call sites: the Servo Compile precondition **and** the heartbeat's per-finding dispatch boundary ("a finding that is `unsuitable` / `needs_evidence` is recorded `skipped` rather than spawning a loop"). (2026-06-28, Accepted)
+- [ADR-0019: Eval authoring stays entirely servo-owned](adr-0019-eval-authoring-servo-owned.md) — [Spec 008 (eval-authoring)](../specs/008-eval-authoring/spec.md) is the human-in-the-loop bridge [ADR-0005](adr-0005-eval-oracle-component.md) anticipated: given a spec's `residual_judgment` AC (from [spec 006](../specs/006-spec-oracle/spec.md)'s classifier), triage which ones are eval-able, shape a rubric, collect a statistical reference set, set the frozen `n`/`δ`/threshold/judge-model, and emit a definition `/servo:spec-oracle` compiles into a frozen `score_<name>` component. (2026-07-01, Accepted)
+- [ADR-0020: Minimum supported Python is 3.9](adr-0020-python-39-floor.md) — Servo is distributed as a Claude Code / Codex plugin, not a pip package. (2026-07-01, Accepted)
+- [ADR-0021: Servo is oracle-first; the agent-loop is one optional consumer](adr-0021-oracle-first-agent-loop-optional-consumer.md) — The agent-loop ([spec 003](../specs/003-agent-loop/spec.md), [ADR-0008](adr-0008-loop-on-autonomy-primitives.md)) drives edits by shelling out to `claude -p`. (2026-07-02, Accepted)
+- [ADR-0022: Freeze the spec-oracle against parsed ACs, not the raw spec file](adr-0022-freeze-against-parsed-acs.md) — `checks.py --enforce-freeze` ([spec 006-04](../specs/006-spec-oracle/spec.md)) freezes a spec-oracle and refuses to score (`spec_oracle_stale`) when the source spec has changed since approval. (2026-07-02, Accepted)
+- [ADR-0023: Co-locate durable spec-oracle artifacts with the spec; keep only ephemeral state under .servo/](adr-0023-colocate-durable-spec-oracle-artifacts.md) — A spec-oracle's durable artifacts (`plan.md`, `checks.json`) live under `<target>/.servo/spec-oracles/<spec-id>/`, spatially disconnected from the spec they evaluate (`docs/specs/<spec>/slice-NN.md`). (2026-07-02, Accepted)
+- [ADR-0024: Extract the frozen-eval harness into a shared module for the second eval kind](adr-0024-extract-frozen-eval-harness.md) — (no description) (2026-07-03, Accepted)
+- [ADR-0025: Runner records load-bearing assumptions; judge verifies them](adr-0025-runner-records-judge-verifies-assumptions.md) — servo's agent-loop is **headless**. (2026-07-12, Accepted)
+- [ADR-0026: Eval authoring generalizes to one kind-agnostic authoring surface](adr-0026-generic-eval-authoring-surface.md) — (no description) (Accepted)
+- [ADR-0027: Goal→eval is assisted authoring, gated by independent review and human curation](adr-0027-goal-to-eval-assisted-authoring.md) — Servo's eval pipeline is **spec/AC-centric**. (Accepted)
+- [ADR-0028: Commit generated Claude and Codex plugin packages](adr-0028-committed-dual-host-plugin-packages.md) — Servo's canonical repository is also its Claude install payload, while its release pipeline publishes one Claude-shaped archive and has no Codex plugin manifest or native Codex marketplace bundle. (2026-07-12, Accepted)
+- [ADR-0029: Autonomy-readiness pre-flight gate](adr-0029-autonomy-readiness-gate.md) — Servo's Compile phase already asks *"can this spec be evaluated?"* — the `edd-suitability` gate ([ADR-0015](adr-0015-edd-suitability-gate.md), [ADR-0018](adr-0018-suitability-gates-compile-not-heartbeat.md)) emits a three-state verdict and gates Compile. (2026-08-06, Accepted)
+- [ADR-0030: Durable cross-run quarantine and a lifecycle-aware coordinator](adr-0030-durable-quarantine-and-lifecycle-coordinator.md) — Two gaps block servo's heartbeat from being a safe, bounded, long-horizon coordinator. (2026-08-06, Accepted)
+- [ADR-0031: design-eval browser acquisition — runtime preflight, unfrozen capture transport, browser identity in the ledger](adr-0031-design-eval-browser-acquisition.md) — `/servo:design-eval` ([ADR-0009](adr-0009-design-fidelity-eval-recipe.md), spec 012) scores UI fidelity by screenshotting the running app and comparing it to a frozen mockup reference. (2026-08-19, Accepted)
+- [ADR-0032: Pluggable capture providers for design-eval (platform-agnostic app capture)](adr-0032-design-eval-capture-providers.md) — `/servo:design-eval` ([ADR-0009](adr-0009-design-fidelity-eval-recipe.md), spec 012) can only score a **web** UI. (2026-08-21, Accepted)
+- [ADR-0033: Structured scoring policy (dimensions + explicit ignore-list) supersedes free-text rubric](adr-0033-design-eval-structured-scoring-policy.md) — A v0.9.0 `/servo:design-eval` field report: an agent scored an in-game UI at a frozen, n-sampled composite of **0.7998 against a 0.80 threshold** — "essentially passing" — for a UI that diverged from its mockup on at least nine visible points (background, font, glyphs, contrast, form isolation, left-pane dots, filter, map/localisation strip, button alignment). (2026-08-27, Accepted)
+- [ADR-0034: In-harness subagent judge transport for design-eval](adr-0034-design-eval-subagent-judge-transport.md) — design-eval's vision judge is reachable through only two frozen transports, and a common Claude Desktop setup can run neither — so a score cannot be produced where Claude Code actually runs. (2026-08-27, Accepted)
+- [ADR-0035: Manual human-supplied capture provider for design-eval](adr-0035-design-eval-manual-capture-provider.md) — [ADR-0032](adr-0032-design-eval-capture-providers.md) made app capture a pluggable provider (`_CAPTURE_PROVIDERS` in `score.py:497-502`: `web`, `command`, `android`, `ios`) and **explicitly deferred** the human-supplied path: *"This ADR covers only capture for targets servo can drive. (2026-08-27, Accepted)
+- [ADR-0036: Approved frozen eval components satisfy the suitability signal](adr-0036-frozen-evals-satisfy-suitability-signal.md) — `suitability.py decide()` calls a spec `suitable` only when **both** legs hold: at least one evaluable AC, **and** a compilable signal — `has_signal = any(bool(signals.get(k)) for k in _SIGNAL_KEYS)` with `_SIGNAL_KEYS = ("tests", "ci")` (`suitability.py:71`), read from `<target>/.servo/install.json`'s `signals` object. (2026-09-01, Accepted)
+- [ADR-0037: Agent-loop diagnoses a missing headless edit-permission wall — post-hoc terminal relabel, best-effort goal-driver advisory](adr-0037-agent-loop-permission-preflight.md) — `/servo:agent-loop` (`loop.py`) subprocesses `claude -p --agent runner` with **no** `--dangerously-skip-permissions` and no `acceptEdits` / allow-list. (2026-09-01, Accepted)
+- [ADR-0038: GitHub Copilot CLI as a third committed host](adr-0038-copilot-third-host.md) — servo ships today as committed Claude + Codex packages under the source-derived, one-package-per-host model of [ADR-0028](adr-0028-committed-dual-host-plugin-packages.md). (2026-09-18, Accepted)
+- [ADR-0039: Heartbeat outcome diagnostics are optional, descriptive extensions](adr-0039-heartbeat-handoff-contract.md) — Heartbeat needs to preserve the stop diagnosis already emitted by its drivers. (2026-10-12, Accepted)
+- [ADR-0040: Freeze explicit native-default decoding for Copilot judges](adr-0040-copilot-frozen-native-decoding.md) — Copilot judges need an explicit frozen policy for controls the CLI cannot set. (2026-10-12, Accepted)
+- [ADR-0041: Unpriced oracle components refuse USD-bounded execution](adr-0041-unpriced-oracles-refuse-usd-execution.md) — Native judged components must not silently bypass a caller's USD budget. (2026-10-12, Accepted)
+- [ADR-0042: Native generic evals read explicit frozen candidate file paths](adr-0042-native-generic-candidate-files.md) — Generic native scoring needs real candidate output, not an injected score. (2026-10-12, Accepted)
+- [ADR-0043: Copilot capability boundaries preserve Servo guarantees](adr-0043-copilot-capability-boundaries.md) — Installing Servo must not silently remove its execution safeguards. (2026-10-12, Accepted)
+- [ADR-0044: Required constraints cannot be averaged away](adr-0044-required-constraints-cannot-be-averaged-away.md) — (no description) (2026-10-14, Proposed)
+- [ADR-0046: Component-agnostic static evidence with native required verdicts](adr-0046-component-agnostic-static-evidence.md) — Reusable design evidence must not ship a component-specific evaluator. (2026-10-22, Accepted)
+- [ADR-0047: Per-node model tiering and the plateau escalation ladder](adr-0047-per-node-model-tiering-and-escalation-ladder.md) — servo's loop runs one node at a time: a `runner` that edits and a read-only `judge`, alternating through `claude -p`, scored by `gate.py` after every iteration. (2026-11-10, Accepted)
+- [ADR-0048: Copilot AI-credit budget contract for the native loop](adr-0048-copilot-credit-budget-contract.md) — servo refuses its native loop on GitHub Copilot CLI (ADR-0043). (2026-11-11, Accepted)
+- [ADR-0049: A build that servo fixed is reopened if it was green since and broke again](adr-0049-reopen-a-build-that-was-green-since.md) — proposed; replaces one rule of ADR-0010.
+- [ADR-0050: An optional limit per 24 hours beside the limit per pass](adr-0050-daily-cost-ceiling-beside-the-pass-ceiling.md) — proposed; adds to ADR-0012.
+- [ADR-0049: Campaigns: bounded dispatch over a planned work list](adr-0049-campaign-orchestration.md) — In a recorded two-day multi-session campaign on Copilot CLI, a coordinator spawned 15 worker sessions to remediate a two-repo audit. (2026-11-11, Accepted)
+
+## Pending
+
+Candidates below are not reservations and have no promised number. Allocate
+through `adr.py new`; its default reserves on `origin/main`, while `--no-push`
+creates a provisional local reservation. Check fetched sibling refs before
+publishing provisional identifiers rather than deriving a "next free" number
+from this narrative. Current record statuses are the derived Index above.
+
+- **A future ADR — Why `oracle.sh` stays project-owned plain bash.** Crystallizes if anyone proposes a Python or Node oracle alternative.
+
+## Format
+
+Each ADR carries a frontmatter block (`status`, `date`, `deciders`,
+`supersedes`, `superseded-by`) plus body sections: Context, Decision,
+Consequences (positive / negative / neutral), Alternatives considered,
+Verification, References.
+
+## When to write an ADR
+
+- Hard-to-reverse decisions (file formats, contracts, public-API shapes)
+- Decisions that affect multiple modules or downstream callers
+- When a contract changes in a breaking way
+- When the architect agent (`jig:architect` per ADR-0003) produces a proposal that is accepted
+
+=== docs/decisions/adr-0049-reopen-a-build-that-was-green-since.md
+---
+status: proposed
+date: 2026-12-28
+supersedes:
+superseded-by:
+---
+
+# ADR-0049: A build that servo fixed is reopened if it was green since and broke again
+
+## Context
+
+ADR-0010 gives each finding one attempt. A `passed` finding is never set back to `open`, "so an unfixable failure does not burn budget every heartbeat". A CI
+finding is one workflow on one branch, so every later break of main, whatever its cause, is the same finding and is left alone for good. ADR-0010 names
+this as its sharp edge. In a month of hourly use it happened: servo fixed main, main broke two weeks later for another reason, and nothing was done.
+
+A failed run alone doesn't show a new break. servo's fix sits in a worktree until somebody merges it, and the old failed runs stay in GitHub's list.
+
+## Decision
+
+This replaces one rule of ADR-0010: that only a human sets a `passed` finding back to `open`. It also adds a second way back to `open` beside
+ADR-0030's, which calls its own "the single principled" one. The rest of both holds.
+
+- Discovery sets a `passed` CI finding back to `open` if the same workflow on the same branch had a successful run after the fix was recorded, and a failed
+  run after that. Only runs started by `push` or `schedule` count.
+- The successful runs are one more read-only question to GitHub. Without an answer nothing is reopened.
+- Each attempt after the first has a worktree and branch of its own, so an earlier fix that was not merged is not lost.
+- A reopened finding that CI no longer lists before it was worked on becomes `passed` again. ADR-0010 would drop it as open and unseen, and the next attempt
+  would then start over in the worktree of the first fix.
+- `tried`, `skipped` and `quarantined` stay as they are, and so does ADR-0030's rule for leaving quarantine.
+
+ADR-0010's reason still holds: an unfixable failure never turns green, so it still gets one attempt.
+
+## Options rejected
+
+- **Reopen on any failed run after the fix.** It would start again on the same break each hour until somebody merges the fix.
+- **Make the commit or the cause part of the identity.** That makes a new finding of each failed push, and changes the identity of all that is stored.
+- **Reopen `tried` as well.** Then a build that servo could not fix is tried again after each green run. It can be added later.
+- **Only show that it broke again.** The build stays broken until somebody looks.
+
+## Consequences
+
+- A build that fails now and then without a cause gets a new attempt after each green run. The limits per wake-up and, with ADR-0050, per day bound the cost.
+- GitHub's list is short. On a busy project a successful run can fall out of it between two wake-ups, and the build then stays `passed`.
+- `outcome` holds the last attempt only. ADR-0050's record keeps what the earlier ones cost.
+
+=== docs/decisions/adr-0050-daily-cost-ceiling-beside-the-pass-ceiling.md
+---
+status: proposed
+date: 2026-12-28
+supersedes:
+superseded-by:
+---
+
+# ADR-0050: An optional limit per 24 hours beside the limit per pass
+
+## Context
+
+ADR-0012 limits one heartbeat pass, by default to 2 dollars, and says that earlier outcomes "do not consume a future scheduled pass". It was made so that one
+pass with five findings can't cost five times the limit, and so that old spending never stops the heartbeat for good. With a wake-up each hour it
+allows 48 dollars a day. An owner who set 2 dollars found nearly 8 spent by breakfast.
+
+ADR-0012 also takes the inbox as the only record of spending. The inbox keeps only the last outcome of a finding, and drops a finding that somebody sets back
+to `open` and that then closes. Over more than one pass the sum can come out too low.
+
+## Decision
+
+This adds to ADR-0012. For a `run` that asks for it, it replaces two rules: that there is one limit, and that earlier outcomes don't count. For every pass it
+replaces a third, which ADR-0010 shares: that the inbox alone is the record of spending. The limit per pass is still summed from the inbox.
+
+- `run --daily-cost-ceiling USD` limits the spending of the last 24 hours, this pass included. A loop gets the smaller of what is left of the pass and of
+  the day. It is off unless given.
+- `--cost-ceiling` keeps its meaning and its default.
+- What each loop cost is also kept in `.servo/triage/spend.jsonl`, whether or not the option is used. Entries older than 24 hours may be dropped. Outcomes in
+  the inbox that are not in it yet count too.
+- The unit is dollars. What a loop on Copilot used is neither summed nor recorded, and the option is refused with `--host copilot`, because units never mix (ADR-0048).
+
+ADR-0012's reason still holds: the window moves on, so the heartbeat always gets going again.
+
+## Options rejected
+
+- **Let `--cost-ceiling` itself mean a day.** Every schedule that is set up today would do less without a word. An owner who wants 2 dollars a day passes
+  `--daily-cost-ceiling 2`.
+- **A calendar day.** It needs a time zone, and allows twice the limit around midnight.
+- **A limit for all time.** ADR-0012 rejected it, because it stops the heartbeat for good.
+- **Sum the inbox alone.** It forgets what was spent on a finding that is worked on twice.
+
+## Consequences
+
+- An owner has to add the option to the schedule. Until then nothing changes.
+- A loop can still go over by its last turn, as ADR-0012 says.
+
+=== docs/specs/047-heartbeat-first-month/slice-01-keep-open-findings.md
+---
+status: ready
+tests: acceptance/test_047_01.py
+---
+
+# 047-01: Fix open findings vanishing when their source can't be reached
+
+A source is CI, issues or commits. It gave no answer if its command is missing, fails, takes too long, or prints something that is not a JSON list. That is
+when the page says `skipped` for it.
+
+## Acceptance Criteria
+
+1. If the issue source gives no answer, every open issue that was in the inbox stays in `inbox.jsonl` as it was: `finding_id`, `status`, `discovered_at`,
+   `attempts`, `title` and `last_seen_at` are unchanged. `inbox.md` lists it as `[open]`. Exit code 0.
+2. Each source counts alone. CI gives no answer and the issue source does: the open CI finding stays, and an issue that is no longer listed goes. The same
+   holds for commits when `git log` fails, and for output that isn't a JSON list, such as `<html>` or `{"message": "Bad gateway"}`.
+3. If the source answers, an open finding that it no longer lists goes, as today. That includes an empty answer: `[]` or no output with exit code 0.
+4. A finding that was kept this way is not worked on until its source lists it again. `run` during the outage starts no loop for it, and nor does a `dispatch`
+   right after it. The same goes for a `quarantined` finding that is released during the outage because somebody deleted its record. Findings from sources that did answer are worked on in the same pass.
+5. When the source answers again and lists the finding, it can be worked on again, with its first `discovered_at`. If the source doesn't list it, it goes.
+6. An open finding in an inbox of `schema_version` 2 is kept too, and afterwards all records have the current version.
+
+=== docs/specs/047-heartbeat-first-month/slice-02-page-after-dispatch.md
+---
+status: ready
+tests: acceptance/test_047_02.py
+---
+
+# 047-02: Fix the inbox page saying "open" for work that is done
+
+## Acceptance Criteria
+
+1. After a `run` or `dispatch` that dealt with at least one finding, each finding on `inbox.md` has the status that `inbox.jsonl` has: `[passed]`, `[tried]`, `[quarantined]`, or `[skipped]`
+   for one that is claimed on jig's board. Of two findings with the same title, the right one changes.
+2. The counts under `## Lifecycle` agree with it. With one issue that passes and one commit, which is always `open` and never worked on, the line is
+   `- open: 1 (actionable: 0) · tried: 0 · passed: 1 · skipped: 0 · quarantined: 0`.
+3. The page is right after each finding, not only at the end: while the second loop runs, the first finding already has its new status.
+4. Dispatch leaves the `_Discovered at …_` line and everything under `## Source status` as discovery wrote them, also a line such as
+   `- **ci**: skipped (gh exited 1)`.
+5. Oracle result, stop reason and hint of a run are not on the page until the next discovery, and `status` shows them at once, as ADR-0039 has it. If the
+   finding had such lines from an earlier run, they are gone from the page once the new run is recorded.
+6. A dispatch that deals with no finding leaves the page byte for byte as it was: nothing to do, or a pass that is refused for want of an oracle.
+7. If there is no `inbox.md`, or it doesn't start with the `<!-- generated by heartbeat.py — do not hand-edit -->` line, dispatch leaves that as it is, and
+   still records the outcome and exits with 0.
+
+=== docs/specs/047-heartbeat-first-month/slice-03-copy-before-force.md
+---
+status: ready
+tests: acceptance/test_047_03.py
+---
+
+# 047-03: Fix `--force` writing over an edited oracle.sh without a copy
+
+`.servo/install.json` is copied along with `oracle.sh`. It holds the list of parts whose cost servo can't see (ADR-0041), and an `oracle.sh` put back without
+it would get past that check.
+
+## Acceptance Criteria
+
+1. If `--force` would change the content of `oracle.sh`, the old file is first copied to `oracle.sh.servo-bak` beside it, byte for byte (also bytes that are
+   not UTF-8), and still executable if it was. If there is an `.servo/install.json`, it is copied to `.servo/install.json.servo-bak`.
+   The new `oracle.sh` is the same as without this change.
+2. An earlier copy is never written over. The next ones end in `.servo-bak.2`, then `.servo-bak.3`. Both copies of one run have the same ending: the first one
+   that is free for both.
+3. The output names the path of each copy and says that threshold, weights and own checks are not carried over.
+4. If the new `oracle.sh` has the same content as the old one, no copy is made and none is mentioned.
+5. If a copy can't be written in full, for instance because the disk is full, nothing is replaced: `oracle.sh`, `.servo/install.json` and
+   `.servo/refinement-todo.md` stay as they were. Exit code 2, and stderr says that the copy failed.
+6. No copy is made on a first set-up, nor when set-up is refused: without `--force` (exit code 1), or because a required policy is installed (exit code 1).
+
+=== docs/specs/047-heartbeat-first-month/slice-04-reopen-broken-build.md
+---
+status: draft
+tests: acceptance/test_047_04.py
+---
+
+# 047-04: Fix a build that breaks again after servo fixed it being left alone
+
+Waits for the owner to accept ADR-0049.
+
+A **build** is one workflow on one branch. Only runs started by `push` or `schedule` count here, as for ADR-0010's rule on what can be worked on. The time of a
+run is GitHub's `createdAt`, and the time of the fix is `outcome.dispatched_at`.
+
+## Acceptance Criteria
+
+1. A `passed` CI finding that can be worked on becomes `open` again at discovery if the build had a successful run after the fix, and a failed run after that
+   one. `attempts` and `discovered_at` stay, and stderr names the finding. With the fix at 10:00:
+
+   | successful run | failed run | status |
+   |---|---|---|
+   | 11:00 | 12:00 | `open` |
+   | none | 12:00 | `passed` |
+   | 09:00 | 12:00 | `passed` |
+   | 10:00 | 12:00 | `passed` |
+   | 12:00 | 11:00 | `passed` |
+   | 12:00 | 12:00 | `passed` |
+
+   What counts is what GitHub lists among its 20 newest failed and at least its 20 newest successful runs.
+
+2. A successful run of another workflow, on another branch, or started by `pull_request` doesn't count. Nor does a failed one started by `pull_request`.
+3. `run` works on the reopened finding in the same pass, once. `attempts` is then 2. Later passes leave it alone until there is again a successful run after
+   the new fix and a failed run after that.
+4. The worktree and branch of the earlier fix stay as they are, with changes that were not committed. The new attempt gets its own:
+   `.servo/dispatch/<finding_id>-2` on `servo/heartbeat/<finding_id>-2`, then `-3`.
+   If a reopened finding was not worked on and CI no longer lists it, it becomes `passed` again, with its `attempts` and `outcome`, and is not dropped.
+5. A CI finding that is `tried`, `skipped` or `quarantined` is not reopened by this, and neither is an issue.
+6. If the successful runs can't be fetched, or `outcome.dispatched_at` is missing or not a date, the finding stays `passed` and the pass goes on with exit
+   code 0.
+7. However many failed runs of one build are listed, the inbox has one record for it, with the link of the newest run, and `run` starts one loop for it. That
+   holds for the first discovery too, where today each failed run gets a record and a loop of its own.
+
+=== docs/specs/047-heartbeat-first-month/slice-05-daily-limit.md
+---
+status: draft
+tests: acceptance/test_047_05.py
+---
+
+# 047-05: Fix there being no limit on what all wake-ups of a day spend
+
+Waits for the owner to accept ADR-0050.
+
+## Acceptance Criteria
+
+1. `run --daily-cost-ceiling USD` limits what is spent in the 24 hours before the wake-up and in it. Each loop gets the smaller of what is left of
+   `--cost-ceiling` and what is left of the day. With `--cost-ceiling 2 --daily-cost-ceiling 5` and loops that each use up what they get, four wake-ups an hour
+   apart with one new issue each give their loops 2, 2, 1, and no loop.
+2. With less than 0.01 dollars left for the day no loop starts. Discovery still runs, the findings stay `open`, the exit code is 0, and stderr says that the
+   daily limit is reached, with the amount spent and the limit in dollars and cents. With exactly 0.01 left a loop starts.
+3. A loop counts for 24 hours from the time at which it was recorded: 23:59:59 later it counts, and 24:00:00 later it doesn't.
+4. Everything the heartbeat spent on the project counts, once: earlier `run`s with or without the option, `dispatch` by hand, a finding worked on twice (both
+   times), a finding no longer in the inbox, and outcomes that were in the inbox before this was built.
+   What a loop on Copilot used doesn't count: an outcome with `credits` is not in the sum and not in the record.
+5. Without the option, `run` and `dispatch` give their loops the same limits as today.
+6. The value has to be a finite number above 0. `0`, `-1`, `nan`, `inf` and `abc` are refused with exit code 2 before anything is written. So is the option
+   together with `--host copilot`.
+7. The spending is kept in `.servo/triage/spend.jsonl`, one JSON object per line with `dispatched_at`, `finding_id` and `cost_usd`. A line that can't be read
+   is left out of the sum, with a message on stderr, and the pass goes on.
+
+=== docs/specs/047-heartbeat-first-month/spec.md
+---
+status: ready
+---
+
+# 047: What a month of hourly heartbeats got wrong
+
+## Why
+
+A month of `heartbeat.py run` every hour on one project turned up five faults. Each has its own cause, so each is a slice of its own.
+
+| What happened | Cause in the code | Slice |
+|---|---|---|
+| Open issues vanished from the inbox when GitHub was away for a moment | `_merge_findings` drops every open finding that this pass did not see, also when its source could not be asked | 047-01 |
+| `inbox.md` says "open" for work that is done | `run` writes the page after discovery and never after dispatch | 047-02 |
+| Set-up with `--force` lost the threshold, weights and own check | `install` writes over `oracle.sh` and keeps no copy | 047-03 |
+| Main broke again after a fix and was left lying | a `passed` finding never becomes `open` again, and the new break has the same identity | 047-04 |
+| A limit of 2 dollars, nearly 8 spent by breakfast | the limit holds for one wake-up, and nothing limits a day | 047-05 |
+
+## Order
+
+047-01, 047-02 and 047-03 are ready and don't need each other.
+047-04 and 047-05 are drafts: each goes against a decision in force and waits for the owner's answer on a proposed one.
+
+## How the decisions were read
+
+- **ADR-0010, retention:** "an `open` finding not re-observed this pass is evicted". Read as: its source was asked and no longer names it. A source that gave
+  no answer has observed nothing. The bound on growth stays, because a source without an answer adds nothing either. ADR-0010 also says that
+  only findings seen this pass may be dispatched, so a kept finding is shown but not worked on.
+- **ADR-0010 and ADR-0039, the page:** ADR-0010 wants the page written anew on every write of the inbox. ADR-0039 wants the outcome lines (oracle result, stop
+  reason, hint) on it from the next discovery on. So status and counts change at once, and the outcome lines still come with the next discovery. A page that is
+  missing is left for discovery to write, because dispatch doesn't know how the sources did.
+- **ADR-0010, "never auto-re-dispatched":** can't be read in a way that lets a fixed build be worked on again. See the proposed ADR-0049.
+- **ADR-0010, identity:** one workflow on one branch is one finding. Today a discovery that lists two failed runs of it writes two records with one id, and
+  servo pays for both. Reopening a build would do that nearly every time, so 047-04 puts it right.
+- **ADR-0012, "old outcomes do not consume a future scheduled pass":** can't be read in a way that lets one wake-up count what earlier ones spent. See the
+  proposed ADR-0050.
+
+## Open questions
+
+1. For 047-04: is ADR-0010's "one attempt, ever" to be replaced by ADR-0049 for a build that servo fixed, that was green since, and that broke again?
+2. For 047-05: is ADR-0050 to add a limit per 24 hours to ADR-0012? It is off until you pass `--daily-cost-ceiling`, and `--cost-ceiling` stays per wake-up.
+
+## A test that has to change
+
+`test_each_source_individually_failing` in `skills/heartbeat/test_heartbeat.py` lets a source fail in a second discovery on the same project and expects its
+open findings to be gone. That is the fault that 047-01 fixes, so its builder changes that test.
+
+## Not in this plan
+
+- **Carrying your settings over into the new `oracle.sh`.** 047-03 keeps a copy and says where. The new file starts from the defaults, and you put
+  `THRESHOLD=0.8` back by hand.
+- **Other files that `--force` rewrites.** `.servo/refinement-todo.md` is written anew without a copy, as today.
+- **An `oracle.sh` that is a symbolic link.** It is written through, as today. The copy is a plain file with the content.
+- **Findings that fall out of the list of a source that did answer**, such as the 51st open issue. They are dropped, as today.
+- **An `.servo/install.json` without an `oracle.sh`.** Set-up writes it anew without a copy, as today.
+- **A successful run that GitHub no longer lists among the newest.** If 20 other successful runs came after it before the next wake-up, the build may stay
+  `passed`.
+- **Issues.** One that servo passed and somebody opens again stays `passed`.
+- **Failures that dispatch meets when it writes under `.servo/triage/`.** They end the pass with exit 2, as today.
+- **A dollar limit per day on Copilot, or one in AI credits.** `--daily-cost-ceiling` with `--host copilot` is refused.
+- **Money that no summary reports.** A loop that dies without a summary counts as 0 dollars, as ADR-0012 has it.
+
