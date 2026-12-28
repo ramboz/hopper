@@ -395,6 +395,8 @@ class Hopper:
             word = re.match(r"\w*", subject)[0]
             if len(word) == 1 or word[1:].islower():  # not JSON, S3 or GitHub
                 subject = subject[0].lower() + subject[1:]
+            if not re.match("[a-z]", subject):  # the check wants a small letter there
+                begin += "slice: "  # not part of the subject, so a long heading isn't cut behind it
         room = LONGEST_TITLE - len(begin + end)
         if len(subject) > room:
             cut = subject[:room - 1]
