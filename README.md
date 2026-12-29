@@ -31,15 +31,13 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: install
-the plugins `jig`, version 3 or later, `servo`, version 1 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. You need no clone of them. With hopper from `main`, that is:
+the plugins `jig`, version 3 or later, `servo`, version 1 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. You need no clone of them. The [pegboard for the betas](https://github.com/ramboz/ai-pegboard/tree/beta) has the newest beta of each:
 
 ```sh
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/servo/beta/check/.claude-plugin/marketplace.json
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
-claude plugin install jig-lean@jig-lean --scope local
-claude plugin install servo@servo --scope local
-claude plugin install hopper@hopper --scope local
+claude plugin marketplace add ramboz/ai-pegboard#beta
+claude plugin install jig@ai-pegboard-beta --scope local
+claude plugin install servo@ai-pegboard-beta --scope local
+claude plugin install hopper@ai-pegboard-beta --scope local
 ```
 
 Then type `/hopper:setup` in Claude Code. The skill writes `servo.json`, `hopper.json` and the workflow, tries them for free, and asks before it changes anything that exists.
@@ -133,16 +131,13 @@ It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 
 ## Commands
 
-In a session of Claude Code in your clone of the project, ask for what you want: "run hopper", "run hopper for all slices", or "what is the status of hopper?". The plugin's skill runs these commands.
-
-To type them in a terminal, or to have a schedule of your own start them, take a clone of the release. This one is in a hidden folder, but any place will do:
+Run hopper in a terminal. With the plugin installed, this line, once for your computer, lets the terminal know the command. It takes the newest version that you have installed, and keeps the Mac awake while hopper works:
 
 ```sh
-git clone -b v0.2.0-beta.3 https://github.com/ramboz/hopper ~/.ai-pegboard/hopper
-export PATH="$HOME/.ai-pegboard/hopper/hosts/claude/bin:$PATH"
+echo 'hopper() { caffeinate -i "$(ls -t ~/.claude/plugins/cache/ai-pegboard-beta/hopper/*/bin/hopper | head -1)" "$@"; }' >> ~/.zshrc
 ```
 
-The second line counts for this terminal only, unless you add it to the settings of your shell. hopper finds the plugins of jig and servo from there too.
+Open a new terminal, and type the commands in your clone of the project. hopper finds the plugins of jig and servo by itself. Don't start a long run from a Claude session: Claude Code stops a command after a while.
 
 | Command | What it does |
 |---|---|
