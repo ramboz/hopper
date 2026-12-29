@@ -2,6 +2,8 @@
 
 import json
 import re
+import shutil
+import sys
 
 import pytest
 from conftest import REVIEW, SERVO, a_slice, git
@@ -396,9 +398,24 @@ def test_the_status_says_it(strict):
     assert [(r["state"], r["reason"]) for r in rows] == [("waiting for the owner", "it is behind main")] * 2
 
 
+# Like git before 2.50, whose `merge-tree` follows a file that was moved, whatever `merge.renames` says.
+OLD_GIT = f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if "merge.renames=false" in args:
+    at = args.index("merge.renames=false")
+    del args[at - 1:at + 1]
+os.execv({shutil.which("git")!r}, ["git", *args])
+"""
+
+
 # After a fresh review.
+@pytest.mark.parametrize("old", [False, True])
 @pytest.mark.parametrize("place", [".github/workflows/ci.yml", "acceptance/helper.py"])
-def test_a_file_that_main_moved_does_not_take_a_workers_change_along(strict, place):
+def test_a_file_that_main_moved_does_not_take_a_workers_change_along(strict, place, old):
+    if old:
+        (strict.bin / "git").write_text(OLD_GIT)
+        (strict.bin / "git").chmod(0o755)
     lines = "".join(f"line {n}\n" for n in range(20))
     strict.plan({"tools/thing.txt": lines})
     strict.act("open('tools/thing.txt', 'a').write('from the worker\\n'); build()")
