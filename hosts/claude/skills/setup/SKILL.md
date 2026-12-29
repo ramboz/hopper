@@ -11,11 +11,13 @@ Push, open a pull request and change anything on GitHub only after the user has 
 
 ## 1. Look, and change nothing
 
-- The computer: `uname` says Darwin, `servo --version` and `hopper --version` are new enough (see below), `gh auth status` has a login that may push to this project, and `claude plugin list` has
-  exactly one of `jig`, version 3 or later, and `jig-lean`, its older name, and doesn't have `jig-v3`, `servo-v1` or another servo enabled here. Say what is missing, or how to turn `jig-v3` or the other one off for this project
+- The computer: `uname` says Darwin, `servo --version` and `hopper --version` are new enough (see below; servo is a command `servo` in the `PATH`, or else `bin/servo` of the plugin `servo`, version 1 or later, and either will do), `gh auth status` has a login that may push to this project, and `claude plugin list` has
+  exactly one of `jig`, version 3 or later, and `jig-lean`, its older name, and doesn't have `jig-v3`, `servo-v1` or a `servo` before version 1 enabled here. Say what is missing, or how to turn `jig-v3` or `servo-v1` off for this project
   (`claude plugin disable NAME --scope local`), and stop. A `jig` 2 has the same name and marketplace as the new `jig`: its old
   marketplace has to be removed, which takes jig 2 out of all of the user's projects. Say that, and leave it to the user to do. If the project's own committed `.claude/settings.json` enables it, that is the user's file: say what
   to change in it, ask, and go on if they say so.
+- The plugin `servo` of a version before 1, and `servo-v1`, are the old servo. `servo-v1` is turned off for the project, as above. The other has the same name and marketplace as the new plugin `servo`, so the old
+  marketplace has to be removed, which takes it out of all of the user's projects. The user does that.
 - **servo has to be `1.0.0-beta.7` or later, and hopper `0.2.0-beta.2` or later.** servo `1.0.0-rc.1` is too old: it came before the betas. If one is older, say so and stop: servo would set a status
   that the branch rules don't ask for, and hopper would wait for a check that never comes. A clone of hopper that isn't of a release says `0.1.2`: the user takes the newest beta from its releases instead.
 - The project: language, package manager and lockfile, the commands for tests and linter, the folders of tests and docs, `.gitignore`, the workflows,
