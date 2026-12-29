@@ -31,15 +31,13 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: install
-the plugins `jig`, version 3 or later, `servo`, version 1 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. You need no clone of them. With hopper from `main`, that is:
+the plugins `jig`, version 3 or later, `servo`, version 1 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. You need no clone of them. The [pegboard for the betas](https://github.com/ramboz/ai-pegboard/tree/beta) has the newest beta of each:
 
 ```sh
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/servo/beta/check/.claude-plugin/marketplace.json
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
-claude plugin install jig-lean@jig-lean --scope local
-claude plugin install servo@servo --scope local
-claude plugin install hopper@hopper --scope local
+claude plugin marketplace add ramboz/ai-pegboard#beta
+claude plugin install jig@ai-pegboard-beta --scope local
+claude plugin install servo@ai-pegboard-beta --scope local
+claude plugin install hopper@ai-pegboard-beta --scope local
 ```
 
 Then type `/hopper:setup` in Claude Code. The skill writes `servo.json`, `hopper.json` and the workflow, tries them for free, and asks before it changes anything that exists.
