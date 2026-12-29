@@ -1,7 +1,7 @@
 """Slice 004-03: the check, the review and the second try."""
 
 import json
-import os
+import subprocess
 
 import pytest
 from conftest import HOPPER, REVIEW, SERVO, a_slice, git
@@ -148,17 +148,24 @@ def test_a_closed_pull_request_ends_the_slice(ready, change):
     assert "001-01: closed" in status and "delete the branch hopper/001-01" in status and "goes on" not in status
 
 
+def runs(pid):
+    """A dead process keeps its number until its parent collects it, which some containers do late. So `os.kill(pid, 0)` doesn't tell."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True).stdout.strip()
+    return state[:1] not in ("", "Z")
+
+
 def test_a_worker_that_is_left_over_is_stopped_though_the_pull_request_is_closed(ready):
     ready.act(CALLS + "if calls == 1: build()\nelse: (here / 'pid').write_text(str(os.getpid())); os.kill(os.getppid(), 9); time.sleep(60)")
     ready.gh(ONE_FAILS)
     (ready.bin / "job.log").write_text(REFUSED)
     ready.start("run").communicate(timeout=60)
+    pid = int((ready.bin / "pid").read_text())
+    assert runs(pid)
     data = ready.github
     data["pulls"][0]["state"] = "closed"
     (ready.bin / "github.json").write_text(json.dumps(data))
     assert "001-01: closed" in ready.run()
-    with pytest.raises(ProcessLookupError):
-        os.kill(int((ready.bin / "pid").read_text()), 0)
+    assert not runs(pid)
     assert len(ready.lines()) == 2
 
 
