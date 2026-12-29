@@ -124,7 +124,11 @@ class Hopper:
         self.project = Project()
         self.log = Log(self.project.home)
         self.updated = set()  # the slices that this run has brought up to date
-        self.github = GitHub(self.project.git("remote", "get-url", "origin"))
+        origin = self.project.git("remote", "get-url", "origin", check=False)
+        if origin.returncode:  # 2: there is none. git translates its words, so they don't tell
+            raise Stop("this project has no remote `origin`. hopper needs a project on GitHub: push it there first, with `origin` as the remote's name"
+                       if origin.returncode == 2 else f"git remote: {last_line(origin.stderr)}")
+        self.github = GitHub(origin.stdout)
 
     def prepare(self):
         """All of this is free, and shows that the settings, servo and the login are right before anything is spent."""
