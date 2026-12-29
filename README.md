@@ -30,13 +30,15 @@ For developers with a project on GitHub that has tests, who plan in small slices
 
 ## Setting up a project
 
-**[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo (servo can also come as a plugin, see below), and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. From `main`, that is:
+**[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: install
+the plugins `jig`, version 3 or later, `servo`, version 1 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. You need no clone of them. With hopper from `main`, that is:
 
 ```sh
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/servo/beta/check/.claude-plugin/marketplace.json
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
 claude plugin install jig-lean@jig-lean --scope local
+claude plugin install servo@servo --scope local
 claude plugin install hopper@hopper --scope local
 ```
 
@@ -101,18 +103,18 @@ There is no finer setting. Leave it off unless the tests need it ([ADR-0006](htt
 
 ### Tests that need a browser
 
-Behind the walls, no browser starts. hopper can start one beside the worker, in walls of its own. It has to be Chrome's headless shell, not the full Chrome. Install it once, in a fixed version, in your
-home folder:
+Behind the walls, no browser starts. hopper can start one beside the worker, in walls of its own. It has to be Chrome's headless shell, not the full Chrome. Install it once, in a fixed version, below your
+home folder. This is a hidden folder there, but another will do:
 
 ```sh
-npx @puppeteer/browsers install chrome-headless-shell@147.0.7727.57 --path ~/browsers
+npx @puppeteer/browsers install chrome-headless-shell@147.0.7727.57 --path ~/.ai-pegboard/browsers
 ```
 
 It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 
 ```json
 "test_environment": {
-  "browser": {"path": "~/browsers/chrome-headless-shell/mac_arm-147.0.7727.57/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
+  "browser": {"path": "~/.ai-pegboard/browsers/chrome-headless-shell/mac_arm-147.0.7727.57/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
 }
 ```
 
@@ -131,7 +133,16 @@ It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 
 ## Commands
 
-Run them in your clone of the project. The command is `hosts/claude/bin/hopper` in a clone of hopper.
+In a session of Claude Code in your clone of the project, ask for what you want: "run hopper", "run hopper for all slices", or "what is the status of hopper?". The plugin's skill runs these commands.
+
+To type them in a terminal, or to have a schedule of your own start them, take a clone of the release. This one is in a hidden folder, but any place will do:
+
+```sh
+git clone -b v0.2.0-beta.3 https://github.com/ramboz/hopper ~/.ai-pegboard/hopper
+export PATH="$HOME/.ai-pegboard/hopper/hosts/claude/bin:$PATH"
+```
+
+The second line counts for this terminal only, unless you add it to the settings of your shell. hopper finds the plugins of jig and servo from there too.
 
 | Command | What it does |
 |---|---|
