@@ -61,8 +61,8 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
     "lint": ".venv/bin/ruff check --no-respect-gitignore . --extend-exclude acceptance"
   },
   "run_tests": ".venv/bin/pytest -q --junitxml={report} {files}",
-  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "**/pyproject.toml", "**/conftest.py", "**/pyvenv.cfg", "**/pytest.ini",
-    "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/setup.cfg", "**/tox.ini", "**/ruff.toml", "**/.ruff.toml", "**/.ignore", "setup.py", ".venv", "pytest.py", "pytest/**",
+  "owner_files": ["servo.json", "hopper.json", "acceptance/**", ".github/**", "**/.claude/**", "**/.mcp.json", "**/pyproject.toml", "**/conftest.py",
+    "**/pyvenv.cfg", "**/pytest.ini", "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/setup.cfg", "**/tox.ini", "**/ruff.toml", "**/.ruff.toml", "**/.ignore", "setup.py", ".venv", "pytest.py", "pytest/**",
     "**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"],
   "docs": ["docs/**", "*.md"],
   "tests": ["tests/**"],
@@ -87,6 +87,8 @@ Leave alone what the user hasn't committed. Fetch, and make the branch `setup/ho
   stop code that is written to deceive it. The review and the owner are there for that.
 - **`owner_files`** is all that can change how the tests run or what counts, such as `pyproject.toml`, which holds `pythonpath`. No worker may change these,
   and nobody together with code.
+  `.claude/` and `.mcp.json` hold what Claude Code loads and runs for whoever opens the project: hooks, servers and permissions. hopper refuses a worker's change there, but a file
+  that main moves there while a pull request is open can take the worker's change along, and only servo sees that. The cost: the user changes them in a pull request without code.
   A file `pyvenv.cfg` has pytest leave its folder out, and a file `.ignore` has ruff leave out what it names, in any folder. A `.gitignore` does that to ruff too,
   but workers change it for good reasons, so it isn't in the list: `lint` has `--no-respect-gitignore`, with which ruff goes by neither file. `.ignore` stays in the list for projects that call
   ruff without the option. The cost: ruff then also reads Python files that git ignores, such as generated ones. `.venv`, `venv`, `dist` and `node_modules` it leaves out

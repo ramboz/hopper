@@ -199,6 +199,12 @@ def test_no_worker_may_add_what_python_loads_before_the_tests():
     assert {"**/sitecustomize.py", "**/*.dist-info/**", "**/*.egg-info/**"} <= set(servo["owner_files"])
 
 
+def test_no_worker_may_change_what_claude_code_loads():
+    """hopper refuses these from a worker. If main moves a file there that the worker changed, only servo sees it, and only if they are named."""
+    servo = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
+    assert {"**/.claude/**", "**/.mcp.json"} <= set(servo["owner_files"])
+
+
 def test_no_worker_may_change_how_the_tests_run_from_a_subfolder():
     """The settings nearest to a test win: with a new `tests/pytest.ini` or `src/ruff.toml`, a check that fails could pass."""
     shown = json.loads((SKILL / "SKILL.md").read_text().split("```json\n")[1].split("```")[0])
