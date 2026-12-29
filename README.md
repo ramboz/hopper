@@ -5,7 +5,7 @@
 hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
-**This is a beta.** The [releases](https://github.com/ramboz/hopper/releases) have the versions to install, and `main` may be ahead of them. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
+**This is a beta, `v0.2.0-beta.3`.** [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
 [0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2) and earlier work differently.
 
 ## What you get
@@ -31,11 +31,11 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo (servo can also come as a plugin, see below), and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. From `main`, that is:
+the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo (servo can also come as a plugin, see below), and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too:
 
 ```sh
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
-claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/main/.claude-plugin/marketplace.json
+claude plugin marketplace add https://raw.githubusercontent.com/ramboz/hopper/v0.2.0-beta.3/.claude-plugin/marketplace.json
 claude plugin install jig-lean@jig-lean --scope local
 claude plugin install hopper@hopper --scope local
 ```
