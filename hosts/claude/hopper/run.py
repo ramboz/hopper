@@ -610,7 +610,7 @@ class Hopper:
             if state and ("merged" in (state.step, how) or slice_id in project.done):
                 what, why, then = "merged", None, None
             elif not tip or slice_id in project.done:
-                why = passed.get(slice_id) or (state and state.step == "claim" and state.waits) or None
+                why = passed.get(slice_id) or (slice_id in ready and state and state.step == "claim" and state.waits) or None
                 what, then, state = "not started", None, None
             elif not state or tip not in state.heads:
                 what, then = "changed by somebody" if state else "claimed by another computer", f"hopper leaves it alone; {then}"

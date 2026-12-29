@@ -49,3 +49,15 @@ def test_the_days_limit_is_not_kept_as_a_reason(ready):
     ready.act("subtype = 'error'; cost = 1.0")
     ready.run()
     assert "the worker ended with an error" in row(ready)["reason"] and "limit" not in row(ready)["reason"]
+
+
+def test_a_slice_that_is_a_draft_again_has_no_old_reason(ready):
+    """The remark of servo's review on 007-03: the reason of a failed start stayed until the slice was claimed."""
+    ready.setting(setup="echo no such package >&2; exit 1")
+    ready.run(code=2)
+    text = (ready.seed / ready.path("001-01")).read_text()
+    ready.plan({"001-01": text.replace("status: ready", "status: draft")})
+    assert "001-01" not in ready.run("status") and json.loads(ready.run("status", "--json"))["slices"] == []
+    assert "001-01" not in ready.run()
+    ready.plan({"001-01": text})  # ready once more, and nobody has tried since
+    assert row(ready)["reason"] == SETUP
