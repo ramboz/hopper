@@ -206,4 +206,7 @@ def test_servo_from_a_plugin_when_the_config_folder_is_named_from_the_current_on
     listed = {"servo@servo": [{"installPath": "../config/plugins/servo", "lastUpdated": "2026-12-01T00:00:00.000Z"}]}
     (folder.parent / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": listed}))
     rest = [x for x in ready.env["PATH"].split(":") if not shutil.which("servo", path=x)]  # this computer may have one too
+    (ready.tmp / "git-only").mkdir()
+    (ready.tmp / "git-only/git").symlink_to(shutil.which("git"))  # it may lie in the same folder as that servo
+    rest.append(str(ready.tmp / "git-only"))
     assert "waiting for the owner" in ready.run(HOPPER_SERVO="", CLAUDE_CONFIG_DIR="../config", PATH=":".join(rest))
