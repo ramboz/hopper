@@ -27,7 +27,7 @@ folder this skill was loaded from.
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
   them unless the user asks. In Claude Code, the skill `setup` does it with them.
 - **`local_servers` in `hopper.json`** lets the worker open a port, and so reach all that listens on this computer. Don't turn it on unless the user asks for it.
-- **The computer needs** macOS, `git`, a `gh` that is logged in, Claude Code 2.1.326 or later with the plugin `jig-lean`, and the `servo` command.
+- **The computer needs** macOS, `git`, a `gh` that is logged in, Claude Code 2.1.326 or later with the plugin `jig`, version 3 or later (or `jig-lean`, its older name), and the `servo` command.
   `$HOPPER_SERVO` names another command for servo, `$HOPPER_GH` one for `gh`, and `$HOPPER_JIG` another folder for the plugin.
 - It first looks after pull requests that wait for the user: if none can be merged and one is behind main, it merges main into the first one and pays for a new review.
 - If GitHub ends the check without a verdict (cancelled, say), hopper asks it once to run it again, and waits.

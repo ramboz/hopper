@@ -12,8 +12,9 @@ Push, open a pull request and change anything on GitHub only after the user has 
 ## 1. Look, and change nothing
 
 - The computer: `uname` says Darwin, `servo --version` and `hopper --version` are new enough (see below), `gh auth status` has a login that may push to this project, and `claude plugin list` has
-  `jig-lean` and doesn't have `jig-v3`, `servo-v1` or another jig or servo enabled here. Say what is missing, or how to turn the other one off here
-  (`claude plugin disable NAME --scope local`), and stop. If the project's own committed `.claude/settings.json` enables it, that is the user's file: say what
+  exactly one of `jig`, version 3 or later, and `jig-lean`, its older name, and doesn't have `jig-v3`, `servo-v1` or another servo enabled here. Say what is missing, or how to turn `jig-v3` or the other one off for this project
+  (`claude plugin disable NAME --scope local`), and stop. A `jig` 2 has the same name and marketplace as the new `jig`: its old
+  marketplace has to be removed, which takes jig 2 out of all of the user's projects. Say that, and leave it to the user to do. If the project's own committed `.claude/settings.json` enables it, that is the user's file: say what
   to change in it, ask, and go on if they say so.
 - **servo has to be `1.0.0-beta.7` or later, and hopper `0.2.0-beta.2` or later.** servo `1.0.0-rc.1` is too old: it came before the betas. If one is older, say so and stop: servo would set a status
   that the branch rules don't ask for, and hopper would wait for a check that never comes. A clone of hopper that isn't of a release says `0.1.2`: the user takes the newest beta from its releases instead.
@@ -212,5 +213,5 @@ The last one has GitHub refuse a push with a token it knows. It is free for publ
 
 ## 6. Say what comes next
 
-Say what was set up, what wasn't and why. Next is a plan: the `spec` skill of jig-lean writes slices and their acceptance tests, and merging it is the approval. Then
+Say what was set up, what wasn't and why. Next is a plan: the `spec` skill of jig writes slices and their acceptance tests, and merging it is the approval. Then
 `hopper run` builds the first slice, for at most the `max_usd` of each try, and the reviews. Don't start it yourself.

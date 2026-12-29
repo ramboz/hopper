@@ -156,7 +156,7 @@ def test_status_names_both_and_runs_neither(ready):
     ready.servo("(here / 'ran').touch()")
     assert json.loads(ready.run("status", "--json"))["missing"] == []
     data = json.loads(ready.run("status", "--json", HOPPER_SERVO="/no/servo", HOPPER_JIG="/no/jig"))
-    assert len(data["missing"]) == 2 and "jig-lean" in data["missing"][0] and "/no/servo" in data["missing"][1]
+    assert len(data["missing"]) == 2 and "jig, version 3" in data["missing"][0] and "/no/servo" in data["missing"][1]
     assert not (ready.bin / "ran").exists() and not ready.lines("servo-calls.jsonl")
 
 @pytest.mark.parametrize("words", [" ", "servo 'x"])

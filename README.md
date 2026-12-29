@@ -31,7 +31,7 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo, and install the plugins `jig-lean` and `hopper` for the project. From `main`, that is:
+the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo, and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. From `main`, that is:
 
 ```sh
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
@@ -43,7 +43,7 @@ claude plugin install hopper@hopper --scope local
 Then type `/hopper:setup` in Claude Code. The skill writes `servo.json`, `hopper.json` and the workflow, tries them for free, and asks before it changes anything that exists.
 The rest of this section is for doing it by hand.
 
-You need a Mac, git, Python 3.9 or later, Claude Code (2.1.326 or later) and `gh`, both logged in, the plugin `jig-lean`, and a clone of a project on GitHub that is set up for
+You need a Mac, git, Python 3.9 or later, Claude Code (2.1.326 or later) and `gh`, both logged in, the plugin `jig`, version 3 or later (or `jig-lean`, its older name), and a clone of a project on GitHub that is set up for
 [servo](https://github.com/ramboz/servo/blob/v1-lean/check/README.md). Its `servo.json` has to name `hopper/**` in `workers`, and for the review your GitHub login in `owners`.
 
 hopper calls the command `servo`. If that isn't in your `PATH`, or the plugin isn't installed in Claude Code, name them in the environment:
@@ -136,7 +136,7 @@ Run them in your clone of the project. The command is `hosts/claude/bin/hopper` 
 |---|---|
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig-lean`, `servo`, `gh`, a Claude Code that is new enough, or the browser that `hopper.json` names. `--json` has the same as data |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig`, `servo`, `gh`, a Claude Code that is new enough, or the browser that `hopper.json` names. `--json` has the same as data |
 | `hopper --version` | says which version of hopper this is, in any folder |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.

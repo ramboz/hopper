@@ -354,7 +354,7 @@ def test_the_status(busy):
         "001-03: not started. waits for 001-01",
         "001-04: claimed by another computer",
         "  next: hopper leaves it alone; to have it tried again, delete the branch hopper/001-04",
-        "the plugin jig-lean is not installed in Claude Code, and $HOPPER_JIG names no folder with it",
+        "the plugin jig, version 3 or later, is not installed in Claude Code, and $HOPPER_JIG names no folder with it",
         "the command /no/servo is not found, so put `servo` in your PATH, or name it in $HOPPER_SERVO",
         "the command /no/gh is not found, so put `gh` in your PATH, or name it in $HOPPER_GH",
         "next slice: 001-05, The next one",

@@ -17,26 +17,45 @@ from hopper.project import git, last_line, run
 
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-PLUGIN = "jig-lean"  # jig may be renamed later
+PLUGINS = ("jig", "jig-lean")  # the older name is taken in every version
+NEEDED = "jig, version 3 or later"
+
+
+def _about(folder):
+    """(name, version) from the plugin.json in `folder`, or None. A version that can't be read is None."""
+    with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        about = json.loads(Path(folder, ".claude-plugin/plugin.json").read_text())
+        name, version = about["name"], str(about.get("version"))
+        readable = isinstance(about.get("version"), str) and re.fullmatch(r"\d+\.\d+\.\d+([-+].*)?", version)
+        return (name, version if readable else None) if name else None
+
+
+def _fits(about):
+    name, version = about
+    return name == "jig-lean" or name == "jig" and version is not None and int(version.split(".")[0]) >= 3
+
+
+def _installed():
+    """The folders of the installed plugins with these names, the one that was updated last first."""
+    with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        plugins = json.loads((config / "plugins/installed_plugins.json").read_text())["plugins"]
+        found = [x for name, entries in plugins.items() if name.split("@")[0] in PLUGINS for x in entries]
+        return [x["installPath"] for x in sorted(found, key=lambda x: x["lastUpdated"], reverse=True)]
+    return []
 
 
 def find_plugin():
-    """The folder of the plugin jig-lean: $HOPPER_JIG, or the one that Claude Code installed last."""
-    folder = os.environ.get("HOPPER_JIG")
-    if not folder:
-        with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
-            config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            plugins = json.loads((config / "plugins/installed_plugins.json").read_text())["plugins"]
-            found = [x for name, entries in plugins.items() if name.startswith(f"{PLUGIN}@") for x in entries]
-            folder = max(found, key=lambda x: x["lastUpdated"])["installPath"]
-    name = None
-    with suppress(OSError, ValueError, KeyError, TypeError):
-        name = folder and json.loads(Path(folder, ".claude-plugin/plugin.json").read_text())["name"]
-    if not name:
-        raise Stop(f"the plugin {PLUGIN} is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
-    if name != PLUGIN:
-        raise Stop(f"the plugin that was found is {name!r}, and hopper needs {PLUGIN}")
-    return Path(folder).resolve()
+    """The folder of jig: $HOPPER_JIG, or of the installed ones that can be taken the one that was updated last."""
+    named = os.environ.get("HOPPER_JIG")
+    found = [(folder, about) for folder in ([named] if named else _installed()) if (about := _about(folder))]
+    for folder, about in found:
+        if _fits(about):
+            return Path(folder).resolve()
+    if not found:
+        raise Stop(f"the plugin {NEEDED}, is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
+    name, version = found[0][1]
+    raise Stop(f"the plugin that was found is {name}{f' {version}' if version else ''}, and hopper needs {NEEDED}")
 
 
 def remove(place):
