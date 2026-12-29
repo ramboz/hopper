@@ -199,8 +199,14 @@ class Project:
     def merge(self, head, slice_id):
         """A commit that merges main into `head`, or None if they conflict. An empty repository with the same objects makes it: with no settings
         and no attributes there, no merge driver, filter or hook can run, neither the project's nor the owner's. A file that main has moved is
-        a conflict if the worker changed it: git would take the change along, into .github/ for one, where no worker may write."""
+        a conflict if the worker changed it: git would take the change along, into .github/ for one, where no worker may write. Before 2.50 it
+        does so whatever `merge.renames` says, so the result is looked at too: what differs from one side has to be what the other changed."""
         empty, around = str(self.home / "empty.git"), {"GIT_OBJECT_DIRECTORY": f"{self.repo}/objects"}
+
+        def changed(a, b):
+            return set(git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", a, b, repo=empty, closed=True,
+                           around=around, errors="surrogateescape").split("\0"))
+
         with locked(self.home / "repo.lock"):
             git("init", "-q", "--bare", "--template=", empty, closed=True)
             done = git("-c", "core.attributesFile=/dev/null", "-c", "merge.renames=false", "merge-tree", "--write-tree", "--no-messages", head,
@@ -209,8 +215,12 @@ class Project:
                 raise Stop(f"git merge-tree: {last_line(done.stderr)}")
             if done.returncode:
                 return None
+            tree = done.stdout.strip()
+            for base in git("merge-base", "--all", head, self.main, repo=empty, closed=True, around=around).split():
+                if changed(self.main, tree) - changed(base, head) or changed(head, tree) - changed(base, self.main):
+                    return None
             commit = git("-c", "user.name=hopper", "-c", "user.email=hopper@hopper.invalid", "commit-tree", "-p", head, "-p", self.main,
-                         "-m", f"Merge {self.branch} into hopper/{slice_id}", done.stdout.strip(), repo=empty, closed=True, around=around).strip()
+                         "-m", f"Merge {self.branch} into hopper/{slice_id}", tree, repo=empty, closed=True, around=around).strip()
             self.git("update-ref", f"refs/taken/hopper/{slice_id}", commit)
         return commit
 

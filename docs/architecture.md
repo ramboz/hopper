@@ -26,7 +26,8 @@ Before the review and right before the merge, hopper asks for servo's check agai
 verdict (`cancelled`, `timed_out`, `startup_failure` or `stale`), hopper asks it once for each commit to run the job again, and notes that in the log before it asks, so that a kill
 doesn't have it ask twice. The review holds the lock of its slice, so
 if hopper is killed, no other hopper pays for a second one beside it. If GitHub says that the pull request is behind main, hopper merges main into it, in a repository without settings,
-so that no merge driver or hook runs, and goes back to step 6. The log then has a line `taken` with `base`, main's commit: what came from there isn't the worker's work. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
+so that no merge driver or hook runs, and goes back to step 6. A file that one side moved and the other changed is a conflict, which the owner solves: git
+before 2.50 would take the change along to the new place, so hopper compares the result with both sides. The log then has a line `taken` with `base`, main's commit: what came from there isn't the worker's work. A run that ends early leaves the line `{"what": "ended", "slice": null, "reason": …}` in the log.
 
 ## The walls
 

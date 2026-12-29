@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 
 import pytest
 from conftest import REVIEW, SERVO, a_slice, git
@@ -410,6 +411,45 @@ def test_a_file_that_main_moved_does_not_take_a_workers_change_along(strict, pla
     assert "001-01: it conflicts with main, or main has moved a file that it changes" in strict.run()
     assert strict.tip("hopper/001-01") == before and len(reviews(strict)) == 1
     assert "solve the conflict" in strict.run("status")
+
+
+@pytest.fixture(params=["this git", "a git before 2.50"])
+def any_git(strict, request):
+    """git before 2.50 follows renames whatever `merge.renames` says. The stand-in has a newer one do so too."""
+    if request.param != "this git":
+        (strict.bin / "git").write_text('#!/bin/sh\nfor x; do shift; [ "$x" = merge.renames=false ] && x=merge.renames=true; set -- "$@" "$x"; done\n'
+                                        f'exec "{shutil.which("git")}" "$@"\n')
+        (strict.bin / "git").chmod(0o755)
+    return strict
+
+
+LINES = "".join(f"line {n}\n" for n in range(20))
+
+
+@pytest.mark.parametrize("worker,main", [
+    ("open('tools/thing.txt', 'a').write('from the worker\\n')", {"tools/thing.txt": None, ".github/workflows/ci.yml": LINES}),
+    ("os.rename('tools/thing.txt', 'thing.txt')", {"tools/thing.txt": LINES + "from main\n"})])
+def test_no_git_takes_a_change_along_to_where_the_other_side_moved_the_file(any_git, worker, main):
+    any_git.plan({"tools/thing.txt": LINES})
+    any_git.act(f"{worker}; build()")
+    any_git.run()
+    before = any_git.tip("hopper/001-01")
+    any_git.plan(main)
+    assert "001-01: it conflicts with main, or main has moved a file that it changes" in any_git.run()
+    assert any_git.tip("hopper/001-01") == before and len(reviews(any_git)) == 1
+
+
+def test_what_only_one_side_moved_or_changed_is_no_conflict(any_git):
+    """Also not if both make the same change, or change two places of one file."""
+    any_git.plan({"a.txt": LINES, "b.txt": LINES + "b\n", "both.txt": LINES, "same.txt": "x", "gone.txt": "gone"})
+    any_git.act("os.rename('b.txt', 'b2.txt'); write('both.txt', 'top\\n' + open('both.txt').read()); write('same.txt', 'y'); os.remove('gone.txt'); build()")
+    any_git.run()
+    any_git.plan({"a.txt": None, "a2.txt": LINES, "both.txt": LINES + "end\n", "same.txt": "y", "gone.txt": None, "caf\u00e9 \n.txt": "new"})
+    any_git.run()
+    assert merged_in(any_git) == (1, True)
+    files = git("ls-tree", "--name-only", "hopper/001-01", cwd=any_git.bare).split("\n")
+    assert {"a2.txt", "b2.txt", "same.txt"} <= {*files} and not {"a.txt", "b.txt", "gone.txt"} & {*files}
+    assert git("show", "hopper/001-01:both.txt", cwd=any_git.bare) == f"top\n{LINES}end"
 
 
 def test_main_that_never_rests_costs_one_more_review_in_a_run(strict):
