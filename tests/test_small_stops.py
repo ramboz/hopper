@@ -1,6 +1,7 @@
 """Slice 006-03: a cancelled check is started again, and `status` says what is missing."""
 
 import json
+import shutil
 
 import pytest
 from conftest import git
@@ -192,3 +193,17 @@ def test_the_plugin_is_looked_for_where_claude_config_dir_points(tmp_path, monke
     assert worker.find_plugin() == tmp_path / "other"
     monkeypatch.setenv("HOPPER_JIG", str(tmp_path / "usual"))  # it still comes first
     assert worker.find_plugin() == tmp_path / "usual"
+
+
+def test_servo_from_a_plugin_when_the_config_folder_is_named_from_the_current_one(ready):
+    folder = ready.work.parent / "config/plugins/servo"
+    (folder / ".claude-plugin").mkdir(parents=True)
+    (folder / ".claude-plugin/plugin.json").write_text('{"name": "servo", "version": "1.0.0"}')
+    (folder / "bin").mkdir()
+    (folder / "bin/servo").write_text(f'#!/bin/sh\nexec "{ready.bin}/stand-in" "$@"\n')
+    (folder / "bin/servo").chmod(0o755)
+    (ready.bin / "servo").rename(ready.bin / "stand-in")  # out of the PATH
+    listed = {"servo@servo": [{"installPath": "../config/plugins/servo", "lastUpdated": "2026-12-01T00:00:00.000Z"}]}
+    (folder.parent / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": listed}))
+    rest = [x for x in ready.env["PATH"].split(":") if not shutil.which("servo", path=x)]  # this computer may have one too
+    assert "waiting for the owner" in ready.run(HOPPER_SERVO="", CLAUDE_CONFIG_DIR="../config", PATH=":".join(rest))

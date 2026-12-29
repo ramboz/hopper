@@ -74,10 +74,13 @@ def words(error):
 
 
 def servo(*args):
+    """What $HOPPER_SERVO names, or else `servo` in the PATH, or else the one of the plugin."""
     try:
-        name, *more = shlex.split(os.environ.get("HOPPER_SERVO", "")) or ["servo"]
+        name, *more = shlex.split(os.environ.get("HOPPER_SERVO", "")) or ["servo" if shutil.which("servo") else worker.find_servo()]
     except ValueError as e:
         raise Stop(f"$HOPPER_SERVO can't be read: {e}") from None
+    if not name:
+        raise Stop("the command servo is not found, so install the plugin servo, version 1 or later, put `servo` in your PATH, or name it in $HOPPER_SERVO")
     return [os.path.abspath(name) if "/" in name else name, *more, *args]  # it is started from another folder
 
 

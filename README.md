@@ -31,7 +31,7 @@ For developers with a project on GitHub that has tests, who plan in small slices
 ## Setting up a project
 
 **[Try it on your own project](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/try-it.md)** goes through all of it in ten steps, for the released versions, also how to remove it again. In short: put
-the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo, and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. From `main`, that is:
+the commands `hopper` and `servo` in your `PATH`, from clones of the releases of hopper and servo (servo can also come as a plugin, see below), and install the plugins `jig`, version 3 or later, and `hopper` for the project. `jig-lean` is the older name of `jig`, and works too. From `main`, that is:
 
 ```sh
 claude plugin marketplace add https://raw.githubusercontent.com/ramboz/jig/v3-lean/v3/lean/.claude-plugin/marketplace.json
@@ -46,7 +46,8 @@ The rest of this section is for doing it by hand.
 You need a Mac, git, Python 3.9 or later, Claude Code (2.1.326 or later) and `gh`, both logged in, the plugin `jig`, version 3 or later (or `jig-lean`, its older name), and a clone of a project on GitHub that is set up for
 [servo](https://github.com/ramboz/servo/blob/v1-lean/check/README.md). Its `servo.json` has to name `hopper/**` in `workers`, and for the review your GitHub login in `owners`.
 
-hopper calls the command `servo`. If that isn't in your `PATH`, or the plugin isn't installed in Claude Code, name them in the environment:
+servo comes as the plugin `servo`, version 1 or later, installed in Claude Code, or as a command `servo` in your `PATH`. hopper takes the command in the `PATH` first, and else the plugin's `bin/servo`.
+To use another one, or if jig's plugin isn't installed in Claude Code, name them in the environment:
 
 ```sh
 export HOPPER_SERVO="/path/to/servo/check/servo"

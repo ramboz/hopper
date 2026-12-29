@@ -30,17 +30,21 @@ def _about(folder):
         return (name, version if readable else None) if name else None
 
 
+def _major(version):
+    return -1 if version is None else int(version.split(".")[0])
+
+
 def _fits(about):
     name, version = about
-    return name == "jig-lean" or name == "jig" and version is not None and int(version.split(".")[0]) >= 3
+    return name == "jig-lean" or name == "jig" and _major(version) >= 3
 
 
-def _installed():
+def _installed(names):
     """The folders of the installed plugins with these names, the one that was updated last first."""
     with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
         config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         plugins = json.loads((config / "plugins/installed_plugins.json").read_text())["plugins"]
-        found = [x for name, entries in plugins.items() if name.split("@")[0] in PLUGINS for x in entries]
+        found = [x for name, entries in plugins.items() if name.split("@")[0] in names for x in entries]
         return [x["installPath"] for x in sorted(found, key=lambda x: x["lastUpdated"], reverse=True)]
     return []
 
@@ -48,7 +52,7 @@ def _installed():
 def find_plugin():
     """The folder of jig: $HOPPER_JIG, or of the installed ones that can be taken the one that was updated last."""
     named = os.environ.get("HOPPER_JIG")
-    found = [(folder, about) for folder in ([named] if named else _installed()) if (about := _about(folder))]
+    found = [(folder, about) for folder in ([named] if named else _installed(PLUGINS)) if (about := _about(folder))]
     for folder, about in found:
         if _fits(about):
             return Path(folder).resolve()
@@ -56,6 +60,15 @@ def find_plugin():
         raise Stop(f"the plugin {NEEDED}, is not installed in Claude Code, and $HOPPER_JIG names no folder with it")
     name, version = found[0][1]
     raise Stop(f"the plugin that was found is {name}{f' {version}' if version else ''}, and hopper needs {NEEDED}")
+
+
+def find_servo():
+    """`bin/servo` of the installed plugin servo, version 1 or later, that was updated last, or None."""
+    for folder in _installed(("servo",)):
+        about, program = _about(folder), Path(folder, "bin/servo")
+        if about and about[0] == "servo" and _major(about[1]) >= 1 and program.is_file() and os.access(program, os.X_OK):
+            return str(program)
+    return None
 
 
 def remove(place):
