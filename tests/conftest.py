@@ -210,7 +210,8 @@ NEEDS_MORE = {
     # prove.py opens a port
     "test_good_settings_pass", "test_what_is_wrong_is_said", "test_it_says_what_it_is_doing_and_how_long_each_part_took",
     "test_a_command_that_never_ends_is_told_from_one_that_never_ran", "test_the_checks_behind_the_walls_run_with_the_projects_setting",
-    "test_a_check_that_fails_behind_the_walls_names_the_setting_if_it_is_off", "test_a_check_that_fails_outside_the_walls_does_not"}
+    "test_a_check_that_fails_behind_the_walls_names_the_setting_if_it_is_off", "test_a_check_that_fails_outside_the_walls_does_not",
+    "test_the_pretend_slice_has_a_spec_like_a_real_one"}
 
 
 def _walled():

@@ -65,7 +65,7 @@ python3 scripts/build_host_packages.py --check          # after a change in hopp
 While you build, run single files. Run the three parts and the rest once, at the end. A part takes several minutes, so give every command of pytest a timeout of 10 minutes: the usual 2 stop it halfway,
 and a run that was stopped is not a pass.
 
-`acceptance/` has the tests of the slices in spec 005 and later. Behind the walls around a worker, 17 tests are skipped:
+`acceptance/` has the tests of the slices in spec 005 and later. Behind the walls around a worker, tests that need a port, `ps` or `/tmp` are skipped:
 servo runs them on GitHub.
 
 Python 3.9 has to work, with only the standard library. Tests use a stand-in for `claude`: a real one costs money and needs a cap that the plan allows. Pushing
