@@ -1,8 +1,10 @@
 """Slice 007-01: what is missing is said before anything is claimed."""
 
 import json
+import shutil
 
 import pytest
+from conftest import git
 
 
 def said(world, **env):
@@ -44,3 +46,21 @@ def test_another_plugin(ready):
     (ready.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-v3"}')
     wrong, = said(ready)
     assert "is jig-v3, and hopper needs jig, version 3 or later" in wrong
+
+
+@pytest.mark.parametrize("command", ["status", "run"])
+def test_without_a_remote(world, command):
+    git("init", "-q", "new", cwd=world.tmp)
+    out = world.run(command, code=2, cwd=world.tmp / "new")
+    assert "hopper stops: this project has no remote `origin`. hopper needs a project on GitHub: push it there first" in out
+    assert "error:" not in out
+
+
+@pytest.mark.parametrize("command", ["status", "run"])
+def test_another_failure_of_git_keeps_its_words(world, command):
+    (world.bin / "git").write_text(f'''#!/bin/sh
+case "$*" in *"remote get-url"*) echo "fatal: something else" >&2; exit 128;; esac
+exec {shutil.which("git")} "$@"
+''')
+    (world.bin / "git").chmod(0o755)
+    assert "hopper stops: git remote: fatal: something else" in world.run(command, code=2)
