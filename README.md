@@ -131,16 +131,13 @@ It prints the path that `hopper.json` needs, beside `"local_servers": true`:
 
 ## Commands
 
-In a session of Claude Code in your clone of the project, ask for what you want: "run hopper", "run hopper for all slices", or "what is the status of hopper?". The plugin's skill runs these commands.
-
-To type them in a terminal, or to have a schedule of your own start them, take a clone of the release. This one is in a hidden folder, but any place will do:
+Run hopper in a terminal. With the plugin installed, this line, once for your computer, lets the terminal know the command. It takes the newest version that you have installed, and keeps the Mac awake while hopper works:
 
 ```sh
-git clone -b v0.2.0-beta.3 https://github.com/ramboz/hopper ~/.ai-pegboard/hopper
-export PATH="$HOME/.ai-pegboard/hopper/hosts/claude/bin:$PATH"
+echo 'hopper() { caffeinate -i "$(ls -t ~/.claude/plugins/cache/ai-pegboard-beta/hopper/*/bin/hopper | head -1)" "$@"; }' >> ~/.zshrc
 ```
 
-The second line counts for this terminal only, unless you add it to the settings of your shell. hopper finds the plugins of jig and servo from there too.
+Open a new terminal, and type the commands in your clone of the project. hopper finds the plugins of jig and servo by itself. Don't start a long run from a Claude session: Claude Code stops a command after a while.
 
 | Command | What it does |
 |---|---|
