@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_010_02.py
 needs: 010-01
 ---
@@ -29,3 +29,11 @@ servo's new plugin is called `servo`, and has the program as `bin/servo` in its 
    `servo-v1`, are the old servo. `servo-v1` is turned off for the project. The other has the same name and marketplace as the new one, so the old marketplace has to be removed, which the user does.
 
 The packages in `hosts/` have the same files, as always. `hopper/` keeps its limit of 1650 lines.
+
+## Notes
+
+- A `$HOPPER_SERVO` of spaces only names nothing, as before, so the `PATH` and the plugin are looked at.
+- As for jig, the installed entries are picked by the name before the `@`, from any marketplace, and the `plugin.json` decides. A version has to be three numbers with dots, with or without `-…` or `+…`.
+- Only the plugin's version is checked. A `servo` in the `PATH` is taken as it is, as before.
+- `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` still fails behind the walls, as it may not write to `/tmp`.
+- servo reviews this after the push. It wasn't tried with the real plugin `servo`, only with a stand-in.
