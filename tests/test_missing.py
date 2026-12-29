@@ -37,10 +37,10 @@ def test_the_version(ready, text, code, words):
 def test_the_order(ready):
     ready.version("1.0.0")
     wrong = said(ready, TEST_PLATFORM="linux", HOPPER_JIG="/no/jig", HOPPER_SERVO="/no/servo", HOPPER_GH="/no/gh")
-    assert [word in x for word, x in zip(("macOS", "jig-lean", "/no/servo", "/no/gh", "too old"), wrong)] == [True] * 5
+    assert [word in x for word, x in zip(("macOS", "jig, version 3", "/no/servo", "/no/gh", "too old"), wrong)] == [True] * 5
 
 
 def test_another_plugin(ready):
     (ready.plugin / ".claude-plugin/plugin.json").write_text('{"name": "jig-v3"}')
     wrong, = said(ready)
-    assert "'jig-v3'" in wrong and "jig-lean" in wrong
+    assert "is jig-v3, and hopper needs jig, version 3 or later" in wrong

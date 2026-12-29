@@ -137,7 +137,7 @@ def test_without_the_plugin_nothing_starts(ready):
     home = ready.tmp / "home"
     home.mkdir()
     for env in ({"HOPPER_JIG": str(ready.tmp / "none")}, {"HOPPER_JIG": "", "HOME": str(home)}):
-        assert "jig-lean" in ready.run(code=2, **env)
+        assert "jig, version 3" in ready.run(code=2, **env)
     assert not ready.claims and not ready.lines()
 
 
@@ -154,7 +154,7 @@ def test_the_newest_installed_plugin_is_taken(tmp_path, monkeypatch):
     (folder / "installed_plugins.json").write_text(json.dumps({"plugins": {"jig-lean@a": entries, "other@a": entries[:1]}}))
     assert worker.find_plugin() == tmp_path / "new"
     (folder / "installed_plugins.json").write_text("{")
-    with pytest.raises(Stop, match="jig-lean"):
+    with pytest.raises(Stop, match="jig, version 3"):
         worker.find_plugin()
 
 

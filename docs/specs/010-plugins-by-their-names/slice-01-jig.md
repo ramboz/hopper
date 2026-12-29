@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_010_01.py
 needs: 009-02
 ---
@@ -32,3 +32,9 @@ needs: 009-02
 
 The packages in `hosts/` have the same files, as always. `hopper/` keeps its limit of 1650 lines.
 Some tests in `tests/` expect the old words, and change with this slice.
+
+## Notes
+
+- A version can be read if it is a text of three numbers with dots, with or without `-…` or `+…` after them. `3`, `3.0`, `v3.0` and `3.x` can't, so the message gives only the name.
+- hopper picks the installed entries by the name before the `@`, from any marketplace. The `plugin.json` in the folder then says whether it can be taken.
+- `tests/test_setup.py::test_the_pretend_slice_has_a_spec_like_a_real_one` fails behind the walls, also without this change: it may not write to `/tmp`.

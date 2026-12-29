@@ -8,7 +8,7 @@ Use an **automation** in the ChatGPT desktop app. The Codex CLI can't schedule.
 
   ```toml
   [shell_environment_policy]
-  set = { HOPPER_SERVO = "/path/to/servo", HOPPER_JIG = "/path/to/jig-lean" }
+  set = { HOPPER_SERVO = "/path/to/servo", HOPPER_JIG = "/path/to/jig" }
   ```
 
   The paths are those of one computer, so keep the file out of commits.
