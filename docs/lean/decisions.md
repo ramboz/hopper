@@ -10,7 +10,7 @@ New decisions continue the numbering from 0010.
 | 0001 hopper is a separate, small dispatcher (never accepted) | Replaced by [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md). It is still separate and small, but starts and pays for the worker itself |
 | 0002 A claim is a branch, created by a push (never accepted) | Replaced by 0004, which keeps the claim as it was |
 | 0003 hopper opens a draft for a run that passed | Kept in part: hopper publishes, not the worker, never by force and never uncommitted work. When it publishes, trying again, and what follows the draft are replaced by 0004 |
-| [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) hopper runs the worker behind walls | Holds, apart from what 0005 to 0007 change |
+| [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) hopper runs the worker behind walls | Holds, apart from what 0005 to 0009 change |
 | [0005](../decisions/adr-0005-a-stronger-model-after-two-tries.md) A stronger model after two tries | Holds |
 | [0006](../decisions/adr-0006-a-project-may-open-local-ports.md) A project may open local ports | Holds |
 | [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Replaced by 0008. It still holds for the browser that hopper brings, until that goes |
