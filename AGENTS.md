@@ -31,7 +31,7 @@ describe the first version.** Don't follow them, and don't correct them.
 
 ## How to work here
 
-No slice is ready to build: those of specs 004 to 010 are done. The next spec is 011. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
+No slice is ready to build: those of specs 004 to 010 are done, and [spec 011](docs/specs/011-the-projects-own-test-environment/spec.md) is a draft that waits for the owner. The next spec is 012. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
 
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.
@@ -41,7 +41,7 @@ No slice is ready to build: those of specs 004 to 010 are done. The next spec is
 6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
 If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it. New decisions
-start at 0008; old files are not edited.
+start at 0009; old files are not edited.
 
 `.claude/settings.json` still turns on an older jig, the `jig-v3` plugin. Where its messages ask for trailers, `jig check` or `jig teeth`, this file counts. If a hook refuses something, don't work around it: tell the owner.
 
