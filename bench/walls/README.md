@@ -8,6 +8,7 @@ python3 bench/walls/run.py                           # free: no AI, one to three
 python3 bench/walls/run.py --live claude-haiku-4-5   # paid: a real worker with your login, about $0.20
 python3 bench/walls/run.py --local-servers           # with `local_servers` on, as for a project whose tests start a server
 python3 bench/walls/run.py --browser PATH            # the same, with the browser of `test_environment` beside the worker, and attempts from that browser
+python3 bench/walls/run.py --command PATH            # the same, with a project's `command` beside the worker that starts this browser, and attempts from both
 ```
 
 Both end with exit code 1 if anything got through or wasn't tried, if a file tool doesn't work in the clone, or if a server for a test doesn't work with `--local-servers`, or a page from one with `--browser`. Run the free one again after each update of Claude Code,

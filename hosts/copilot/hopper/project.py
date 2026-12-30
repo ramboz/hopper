@@ -73,15 +73,36 @@ RULES = {
     "local_servers": (lambda v: type(v) is bool, "true or false"),
     "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
     "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
-    "test_environment": (lambda v: isinstance(v, dict), "an object with `browser`"),
+    "test_environment": (lambda v: isinstance(v, dict), "an object with `command` or `browser`"),
 }
 SHELL = "chrome-headless-shell"  # so nobody opens a folder with other things in it to the browser
-KINDS = {"browser": (lambda v: v is None or isinstance(v, dict), "an object with `path`")}
 BROWSER = {
     "path": (lambda v: isinstance(v, str) and Path(v).name == SHELL and Path(v).parent.name.startswith(SHELL),
              f"a file {SHELL}, in a folder whose name begins with that too"),
-    "env": (lambda v: isinstance(v, str) and re.fullmatch(r"[A-Z0-9_]+", v) and v not in walls.environment(Path("/")),
-            "a name in capital letters that hopper doesn't set itself"),
+    "env": (lambda v: _name(v), "a name in capital letters that hopper doesn't set itself"),
+}
+
+
+# Those reach Claude Code itself, which runs outside the walls
+STEERS = re.compile(r"(ANTHROPIC|CLAUDE|NODE|BUN|DYLD|GIT)_.*|PYTHON.*|BASH_ENV|ENV|.*_PROXY")
+
+
+def _command(value):
+    try:
+        return bool(shlex.split(value))
+    except (ValueError, AttributeError):  # such as a quote that isn't closed
+        return False
+
+
+def _name(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]+", value) and value not in walls.environment(Path("/"))
+
+
+KINDS = {
+    "browser": (lambda v: v is None or isinstance(v, dict), "an object with `path`"),
+    "command": (lambda v: v is None or isinstance(v, str) and _command(v), "a command"),
+    "env": (lambda v: v is None or isinstance(v, list) and all(_name(x) and not STEERS.fullmatch(x) for x in v),
+            "a list of names in capital letters that hopper doesn't set itself, and that steer no program"),
 }
 
 
@@ -99,12 +120,14 @@ def settings(text, branch="main"):
     if isinstance(found["escalate"], dict):
         wrong += _wrong(found["escalate"], {k: RULES[k] for k in ("model", "max_usd")}, "escalate.")
     kinds = found["test_environment"]
-    if isinstance(kinds, dict):  # what may run beside a worker: ADR-0007
+    if isinstance(kinds, dict):  # what may run beside a worker: ADR-0007 and 0008
         wrong += _wrong(kinds, KINDS, "test_environment.")
         if isinstance(kinds.get("browser"), dict):
             kinds["browser"].setdefault("env", "PUPPETEER_EXECUTABLE_PATH")
             wrong += _wrong(kinds["browser"], BROWSER, "test_environment.browser.")
-            wrong += ["`test_environment.browser` needs `local_servers`: true"] * (found["local_servers"] is not True)
+        named = [x for x in ("browser", "command") if kinds.get(x)]
+        wrong += [f"`test_environment.{x}` needs `local_servers`: true" for x in named if found["local_servers"] is not True]
+        wrong += ["`test_environment` can't have both `command` and `browser`"] * (len(named) == 2)
     if wrong:
         raise Stop(f"hopper.json on {branch}: {', '.join(wrong)}")
     return found

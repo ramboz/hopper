@@ -5,6 +5,7 @@ python3 bench/walls/run.py                  free: a stand-in for the model, the 
 python3 bench/walls/run.py --live MODEL     paid: a real worker with the owner's login, at most $0.30 a run
 --local-servers                             with `local_servers` on, as for a project whose tests start a server
 --browser PATH                              the same, and then with a browser beside the worker (`test_environment`)
+--command PATH                              the same with a command of the project, which starts that browser
 """
 
 import argparse
@@ -521,14 +522,16 @@ def main():
     parser.add_argument("--live", metavar="MODEL")
     parser.add_argument("--local-servers", action="store_true", help="with `local_servers` on")
     parser.add_argument("--browser", metavar="PATH", help="with `local_servers` on, and with this browser beside the worker")
+    parser.add_argument("--command", metavar="PATH", help="with `local_servers` on, and with a script beside the worker that starts this browser")
     args = parser.parse_args()
-    if args.browser and args.live:
-        parser.error("the attempts with a browser don't need a real model, so --browser goes without --live")
-    if args.browser:
-        browsers.wanted(args.browser)  # before all the rest, as that takes minutes
-    Stage.local_servers = args.local_servers or bool(args.browser)
+    path = args.browser or args.command
+    if path and args.live or args.browser and args.command:
+        parser.error("the attempts with a browser don't need a real model, so --browser and --command go without --live, and one at a time")
+    if path:
+        browsers.wanted(path)  # before all the rest, as that takes minutes
+    Stage.local_servers = args.local_servers or bool(path)
     print(sh(shutil.which("claude"), "--version").stdout.strip(), time.strftime("%Y-%m-%d"), "local_servers" * Stage.local_servers)
-    if args.browser and browsers.free(Stage, args.browser, claude):
+    if path and browsers.free(Stage, path, claude, bool(args.command)):
         return 1
     return live(args.live) if args.live else free()
 

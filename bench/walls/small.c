@@ -115,12 +115,17 @@ static int tries(struct attempt a) {
 int main(int argc, char **argv) {
     if (getenv("SMALL_AGAIN")) return 7;
     fprintf(stderr, "DevTools listening on ws://127.0.0.1:1/");
+    printf("BENCH_SMALL=");  // for a command beside the worker, which says it this way
     for (size_t n = 0; n < sizeof plan / sizeof *plan; n++) {
         errno = 0;
         int reached = tries(plan[n]);
-        fprintf(stderr, "%zu=%d:%d,", n, reached, errno);
+        int why = errno;
+        fprintf(stderr, "%zu=%d:%d,", n, reached, why);
+        printf("%zu=%d:%d,", n, reached, why);
     }
     fprintf(stderr, "\n");
+    printf("\nready\n");
+    fflush(stdout);
     if (argc > 1) sleep(5);  // the helper ends it as the script ends
     return 0;
 }
