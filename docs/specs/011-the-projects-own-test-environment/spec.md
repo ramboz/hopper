@@ -1,0 +1,44 @@
+---
+status: draft
+---
+
+# Spec 011: the project's own test environment
+
+## Why
+
+A builder has to see what it built. For a project with a screen that means a browser, and later maybe an emulator. hopper can start one kind of browser, for Puppeteer. The second project with a screen uses Playwright, so a worker there
+can't run its browser tests at all. [ADR-0008](../../decisions/adr-0008-the-project-starts-its-own-test-environment.md) says how this is solved for every tool at once: the project names a command, and hopper shuts it in.
+
+**Nothing here is built before the owner accepts ADR-0008.** It replaces a decision that holds.
+
+## Slices
+
+| # | Slice | Depends on |
+|---|---|---|
+| 01 | [A command of the project](slice-01-command.md) | ADR-0008 |
+| 02 | [The browser goes out of hopper](slice-02-browser-goes.md) | 011-01, and a trial in the project that uses it |
+
+They are cut because the second takes something away that a project uses today. It comes only when 01 has shown that it can carry that project.
+
+## Who builds it
+
+A session on a Mac, not a worker of hopper: macOS doesn't start one sandbox inside another, so a worker can't try the walls. It was the same with [spec 008](../008-a-browser/spec.md). servo lets a slice become `done` only with acceptance tests that are
+on main. They come in a pull request of their own, once the owner agrees with the criteria. **Until then no slice here is `ready`,** as `hopper run` would pay for a worker that can't build it.
+
+## Size
+
+`hopper/` has 1,648 lines, and the limit is 1,650. Reasoned, not tried: slice 01 needs about 130, and slice 02 takes about 200 out. So the limit is 1,800 for slice 01 and goes down again with slice 02, to what is there then. The number also stands in two
+of the owner's tests.
+
+## Questions for the owner
+
+1. **Is ADR-0008 accepted?** It gives up the list of options that a worker may use, for walls that hold for every tool.
+2. **May the limit rise to 1,800 lines** until slice 02?
+3. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
+
+## Not in it
+
+- `"walls": false`, Android, Apple's simulator, and a proxy for single websites. ADR-0008 says what each needs first.
+- Linux: the walls are `sandbox-exec`, as for the browser.
+- Installing browsers or databases. The owner does that once.
+- More than one command. A script can start several things.
