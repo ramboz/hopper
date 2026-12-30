@@ -34,9 +34,8 @@ of the owner's tests.
 
 1. **May the limit rise to 1,800 lines** until slice 02?
 2. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
-3. **Is [ADR-0009](../../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md) accepted?** It lets hopper run a pushed commit, behind walls and for pictures only. Until then slice 03 isn't built.
 
-**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool.
+**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool. They also accepted [ADR-0009](../../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md), which lets hopper run a pushed commit, behind those walls and for pictures only.
 
 ## Not in it
 

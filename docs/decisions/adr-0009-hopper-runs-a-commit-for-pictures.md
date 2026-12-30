@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR-0009: hopper runs a pushed commit for one thing, to take pictures of it
