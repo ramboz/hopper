@@ -530,7 +530,7 @@ def test_where_things_lie_and_what_the_browser_gets(beside, home):
     own, profile = Path(call["cwd"]), Path(call["given"]["-f"][0])
     assert own.parent == profile.parent == beside.place and not {"clone", "t"} & {own.name, profile.name}
     assert {"HOME": str(own), "TMPDIR": str(own), "MAC_CHROMIUM_TMPDIR": str(own), "PATH": "/usr/bin:/bin"}.items() <= call["env"].items()
-    assert set(call["env"]) - {"HOME", "TMPDIR", "MAC_CHROMIUM_TMPDIR", "PATH"} <= {"LC_CTYPE", "__CF_USER_TEXT_ENCODING", "__CFBundleIdentifier", "__PYVENV_LAUNCHER__", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT"}
+    assert set(call["env"]) - {"HOME", "TMPDIR", "MAC_CHROMIUM_TMPDIR", "PATH"} <= {"LC_CTYPE", "__CF_USER_TEXT_ENCODING", "__CFBundleIdentifier", "__PYVENV_LAUNCHER__", "CPATH", "LIBRARY_PATH", "MANPATH", "PIP_CERT", "SDKROOT"}
     assert sorted(call["given"]["-D"]) == [f"APP={(home / PATH[2:]).parent}", f"OWN={own}"]
 
 
