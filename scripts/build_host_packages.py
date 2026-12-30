@@ -88,7 +88,7 @@ def build_package(src, pkg, host):
           .replace("{{CLI_NOTE}}\n", CLI_NOTE.get(host, "")))
     if host == "claude":  # setting a project up needs Claude Code on this computer anyway, as the worker does
         for path in sorted(p for p in (src / "skills/setup").iterdir() if p.is_file()):
-            write(pkg / "skills/setup" / path.name, path.read_bytes())
+            write(pkg / "skills/setup" / path.name, path.read_bytes(), executable=path.stat().st_mode & 0o111 != 0)
     if host == "copilot":
         claude = json.loads((src / ".claude-plugin/plugin.json").read_text())
         data = dump({"name": claude["name"], "version": claude["version"],
