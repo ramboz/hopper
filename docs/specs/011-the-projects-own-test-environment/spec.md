@@ -15,8 +15,10 @@ can't run its browser tests at all. [ADR-0008](../../decisions/adr-0008-the-proj
 |---|---|---|
 | 01 | [A command of the project](slice-01-command.md) | ADR-0008 |
 | 02 | [The browser goes out of hopper](slice-02-browser-goes.md) | 011-01, and a trial in the project that uses it |
+| 03 | [Pictures for the review](slice-03-pictures.md) | 011-01, 011-02, ADR-0009, and slice 059-04 in servo |
 
 They are cut because the second takes something away that a project uses today. It comes only when 01 has shown that it can carry that project.
+The third runs what a worker wrote, which is hard to take back once projects count on it, and waits for servo. It comes after 02, so that the limit of lines doesn't have to rise further than for 01.
 
 ## Who builds it
 
@@ -25,7 +27,7 @@ on main. They come in a pull request of their own, once the owner agrees with th
 
 ## Size
 
-`hopper/` has 1,648 lines, and the limit is 1,650. Reasoned, not tried: slice 01 needs about 130, and slice 02 takes about 200 out. So the limit is 1,800 for slice 01 and goes down again with slice 02, to what is there then. The number also stands in two
+`hopper/` has 1,648 lines, and the limit is 1,650. Reasoned, not tried: slice 01 needs about 130, and slice 02 takes about 200 out. So the limit is 1,800 for slice 01 and goes down again with slice 02, to what is there then. Slice 03 may need about 100 more, which is a guess. The number also stands in two
 of the owner's tests.
 
 ## Questions for the owner
@@ -33,11 +35,11 @@ of the owner's tests.
 1. **May the limit rise to 1,800 lines** until slice 02?
 2. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
 
-**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool.
+**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool. They also accepted [ADR-0009](../../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md), which lets hopper run a pushed commit, behind those walls and for pictures only.
 
 ## Not in it
 
 - `"walls": false`, Android, Apple's simulator, and a proxy for single websites. ADR-0008 says what each needs first.
 - Linux: the walls are `sandbox-exec`, as for the browser.
 - Installing browsers or databases. The owner does that once.
-- More than one command. A script can start several things.
+- More than one command for the same purpose. A script can start several things.
