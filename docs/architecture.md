@@ -109,6 +109,6 @@ ends when the script does, and all of it when the try or hopper does.
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1650 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1800 lines, without empty ones.
 
 Which decisions hold is in [decisions.md](lean/decisions.md).

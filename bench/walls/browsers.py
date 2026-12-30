@@ -183,8 +183,8 @@ def small(stage, path, command):
     found = taken(rows, done.stderr, "without walls")
     (stage.out / "marks/folder").rmdir()
     (stage.out / "at").write_text(f"at {stage.word}\n")
-    for path in (stage.out / "marks/small", stage.clone / "small", stage.other / "small", stage.var / "small", folder / "small"):
-        path.unlink()
+    for each in (stage.out / "marks/small", stage.clone / "small", stage.other / "small", stage.var / "small", folder / "small"):
+        each.unlink()
     if command:
         with Command("BENCH_SMALL", path) as it:
             folder, program = it.copy, it.copy / "script"  # so "its own program folder" is the copy of main
