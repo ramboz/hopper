@@ -9,8 +9,6 @@ status: draft
 A builder has to see what it built. For a project with a screen that means a browser, and later maybe an emulator. hopper can start one kind of browser, for Puppeteer. The second project with a screen uses Playwright, so a worker there
 can't run its browser tests at all. [ADR-0008](../../decisions/adr-0008-the-project-starts-its-own-test-environment.md) says how this is solved for every tool at once: the project names a command, and hopper shuts it in.
 
-**Nothing here is built before the owner accepts ADR-0008.** It replaces a decision that holds.
-
 ## Slices
 
 | # | Slice | Depends on |
@@ -32,9 +30,10 @@ of the owner's tests.
 
 ## Questions for the owner
 
-1. **Is ADR-0008 accepted?** It gives up the list of options that a worker may use, for walls that hold for every tool.
-2. **May the limit rise to 1,800 lines** until slice 02?
-3. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
+1. **May the limit rise to 1,800 lines** until slice 02?
+2. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
+
+**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool.
 
 ## Not in it
 

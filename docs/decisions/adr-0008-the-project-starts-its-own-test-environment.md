@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR-0008: the project starts its own test environment, and hopper shuts it in
 
-Proposed on 2026-12-30, after the owner said that hopper should be more flexible here and leave this to a command of the project. It replaces [ADR-0007](adr-0007-a-test-environment-beside-the-worker.md) once the owner accepts it.
+Accepted by the owner on 2026-12-30, who had said that hopper should be more flexible here and leave this to a command of the project. It replaces [ADR-0007](adr-0007-a-test-environment-beside-the-worker.md), which holds for the browser that hopper brings until that goes.
 What ADR-0004 says about the worker's own walls stays as it is.
 
 ## Context

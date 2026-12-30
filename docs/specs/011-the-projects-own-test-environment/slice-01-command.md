@@ -57,6 +57,7 @@ Facts to build on, not criteria. Tried on 2026-12-30 with macOS 27.2, Node 24.21
 - **Playwright keeps its browsers in `~/Library/Caches`,** which `tools` refuses, rightly. With `PLAYWRIGHT_BROWSERS_PATH` they can lie in another folder, both when they are installed and in the script.
 - **What the walls need beyond the browser's:** starting and reading `/bin`, `/usr/bin` and the folders in `tools`, the `sysctl` names `machdep.cpu.*` and
   `sysctl.proc_translated` (without them, Playwright looks for the browser of another kind of Mac), and reading `/private/etc/hosts`. Without that file, `localhost` isn't found, and each test fails that sends a request itself.
+- **Downloads need `MAC_CHROMIUM_TMPDIR`,** set to the command's own folder. Without it, Chrome writes a download to the system's temporary folder first, and each download ends as `canceled`. A builder in the trial didn't see one saved because of that. The script for Playwright sets it.
 - **Not the system's name service** (`/private/var/run/mDNSResponder`): with it `localhost` is found too, but so is every name on the internet, and a name that is asked for can carry data out.
 - **`sysctl-read` has to stay a list of names,** as for the browser, and so does its line `(deny system-mac-syscall …)`. With all of `sysctl` open, a program got the list of all running programs and connections. With the list, both were refused, and the browser tests passed as before.
 - **`/bin/sh` didn't start** in these walls, as it reads `/private/var/select/sh`. `/bin/bash` did, with a harmless warning.

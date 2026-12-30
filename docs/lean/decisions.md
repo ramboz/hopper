@@ -13,8 +13,8 @@ New decisions continue the numbering from 0009.
 | [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) hopper runs the worker behind walls | Holds, apart from what 0005 to 0007 change |
 | [0005](../decisions/adr-0005-a-stronger-model-after-two-tries.md) A stronger model after two tries | Holds |
 | [0006](../decisions/adr-0006-a-project-may-open-local-ports.md) A project may open local ports | Holds |
-| [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Holds. If the owner accepts 0008, only for the browser that hopper brings, and until that goes |
-| [0008](../decisions/adr-0008-the-project-starts-its-own-test-environment.md) The project starts its own test environment | Proposed, not in force. It would replace 0007 |
+| [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Replaced by 0008. It still holds for the browser that hopper brings, until that goes |
+| [0008](../decisions/adr-0008-the-project-starts-its-own-test-environment.md) The project starts its own test environment | Holds. Not built yet: [spec 011](../specs/011-the-projects-own-test-environment/spec.md) |
 
 ## Older choices of the owner
 
