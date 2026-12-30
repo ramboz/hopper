@@ -41,7 +41,7 @@ No slice is ready to build: those of specs 004 to 010 are done, and [spec 011](d
 6. Commit in small steps, in conventional form with a scope, such as `feat(claim): …`.
 
 If the work goes against a decision that is kept, stop, and write the replacement you propose with `status: proposed`. Only the owner accepts it. New decisions
-start at 0009; old files are not edited.
+start at 0010; old files are not edited.
 
 `.claude/settings.json` still turns on an older jig, the `jig-v3` plugin. Where its messages ask for trailers, `jig check` or `jig teeth`, this file counts. If a hook refuses something, don't work around it: tell the owner.
 

@@ -3,7 +3,7 @@
 Every decision, one line each. The files are in [docs/decisions/](../decisions/) and keep their text. Where a file's
 status says something else, this list counts.
 
-New decisions continue the numbering from 0009.
+New decisions continue the numbering from 0010.
 
 | Decision | What became of it |
 |---|---|
@@ -15,6 +15,7 @@ New decisions continue the numbering from 0009.
 | [0006](../decisions/adr-0006-a-project-may-open-local-ports.md) A project may open local ports | Holds |
 | [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Replaced by 0008. It still holds for the browser that hopper brings, until that goes |
 | [0008](../decisions/adr-0008-the-project-starts-its-own-test-environment.md) The project starts its own test environment | Holds. Not built yet: [spec 011](../specs/011-the-projects-own-test-environment/spec.md) |
+| [0009](../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md) hopper runs a pushed commit to take pictures | Proposed, not in force. It would change point 5 of 0004 |
 
 ## Older choices of the owner
 
