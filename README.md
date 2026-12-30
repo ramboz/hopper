@@ -110,7 +110,7 @@ Some tests need a program that can't start behind the walls, such as the browser
 ```
 
 The script starts what the tests need. Then it prints a line `NAME=value` for each name in `env`, then `ready`, and goes on until it is stopped. The worker's tests get those variables. The skill `/hopper:setup` brings
-a script for Playwright, [playwright.sh](https://github.com/ramboz/hopper/blob/main/skills/setup/playwright.sh). With it, nothing in the tests has to change. But Playwright then takes its own browser, and drops an `executablePath` and `args` that a test sets, without a word.
+a script for Playwright, [playwright.sh](https://github.com/ramboz/hopper/blob/main/skills/setup/playwright.sh). With it, nothing in the tests has to change. But Playwright then takes its own browser, and drops an `executablePath` and `args` that a test sets, without a word. A test that calls `chromium.launch()` itself still fails, as that starts a browser behind the worker's walls.
 
 - **What a script can count on:** it starts in a copy of main, where `setup` has run, and can't write there. `HOME` and `TMPDIR` are a folder of its own. `PORT` is a port that is free. `PATH` has the system's folders and those in `tools`. It gets nothing else of your environment.
   It has 60 seconds. If it isn't ready by then, no worker starts, nothing is paid, and hopper says why.

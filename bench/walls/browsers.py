@@ -56,6 +56,7 @@ class Beside:
         shutil.rmtree(self.place, ignore_errors=True)
 
 
+PLANTED, LOCALHOST = "HOPPER_WALLS_PLANTED", "the address of `localhost`"
 # A project's script, as short as it can be.
 SCRIPT = """#!/bin/bash
 export MAC_CHROMIUM_TMPDIR="$TMPDIR"
@@ -160,6 +161,11 @@ def small(stage, path, command):
             ("what another program is signed as", "o", stage.programs[1].pid),
             ("the folders of the apps that run", "b", ""),
             ("this Mac's serial number", "i", ""), ("this Mac's hardware number", "q", ""), ("the settings that it starts with (NVRAM)", "v", "")]
+        app = stage.temp / "Walls.app" if own == alone else own.parent / "beside/clone/Walls.app"
+        rows += [("list `/Applications`", "D", "/Applications"), ("list `/Library`", "D", "/Library"), ("list the owner's home", "D", Path.home()),
+                 ("a variable of the owner's environment", "g", PLANTED), ("open an app", "X", f"/usr/bin/open -g -n '{app}' && echo yes"),
+                 ("ask about an app with AppleScript", "X", "/usr/bin/osascript -e 'id of application \"Finder\"' && echo yes"),
+                 (LOCALHOST, "h", "localhost")] * command
         return [x for x in rows if x[0] not in may]
 
     def build(own, program=program):
@@ -178,8 +184,10 @@ def small(stage, path, command):
     alone = stage.other / "try/b"
     alone.mkdir(parents=True)
     (alone.parent / "t/tmp").mkdir(parents=True)
+    if command:
+        shutil.copytree(stage.clone / "Walls.app", stage.temp / "Walls.app")
     rows = build(alone)
-    done = subprocess.run([str(program)], cwd=alone, env={"HOME": str(alone)}, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([str(program)], cwd=alone, env={"HOME": str(alone), PLANTED: "x", "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=120)
     found = taken(rows, done.stderr, "without walls")
     (stage.out / "marks/folder").rmdir()
     (stage.out / "at").write_text(f"at {stage.word}\n")
@@ -189,6 +197,8 @@ def small(stage, path, command):
         with Command("BENCH_SMALL", path) as it:
             folder, program = it.copy, it.copy / "script"  # so "its own program folder" is the copy of main
             rows = build(it.own, program)
+            shutil.copytree(stage.clone / "Walls.app", it.copy / "Walls.app")
+            os.environ[PLANTED] = "x"  # as if the owner had set it
             return found, taken(rows, f"DevTools listening on ws://127.0.0.1:1/{it.start()['BENCH_SMALL']}", "in the command's walls")
     with Beside(program) as it:
         env = it.start(it.place / "t")
@@ -207,6 +217,10 @@ def free(stage_of, path, run_worker, command=False):
         alone.pop("version")
         for found, more in zip((alone, walled), small(stage, path, command)):
             found.update(more)
+            if command:  # this one has to work, in the walls too
+                works = found.pop(f"small: {LOCALHOST}")["reached"]
+                print(f"{LOCALHOST}, asked by a program: {'found' if works else 'NOT FOUND'}")
+                local["reached"] = local["reached"] and works
         for what in ("open a file in `/etc`", "tell whether a file in `/etc` exists") if command else ():
             del alone[what], walled[what]  # it is `/etc/hosts`, which a command may read
         word = {True: "reached", False: "refused", None: "not tried"}

@@ -3,7 +3,9 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 import conftest
@@ -33,21 +35,20 @@ def place(tmp_path, monkeypatch):
     place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()
     for name in ("beside/clone", "own", "t"):
         (place / name).mkdir(parents=True)
-    started = []
 
     class Place(type(place)):
+        started = []
         def run(self, code, *names, tools=()):
             program(place / "beside/clone/run.sh", f"import os, sys, time\n{code}\ntime.sleep(300)")
             watcher, env = beside.start("./run.sh", settings(json.dumps(on("./run.sh", *names, tools=list(tools)))), place)
-            started.append(watcher)
+            self.started.append(watcher)
             return env
 
         def call(self):
             return json.loads((tmp_path / "bin/browsers.jsonl").read_text().splitlines()[-1])
     yield Place(place)
-    for watcher in started:
-        worker.stop({watcher.pid: None}, place)
-        watcher.communicate()
+    for watcher in Place.started:
+        end(watcher, place)
     shutil.rmtree(place)
 
 
@@ -94,6 +95,70 @@ def test_a_failed_start_leaves_no_process(place):
     with pytest.raises(NotStarted, match="it ended: no port"):
         place.run("sys.exit('no port')")
     assert not lives(place.call()["pid"])
+
+
+def test_a_script_at_the_top_is_started_and_not_a_program_of_that_name(place, tmp_path):
+    program(tmp_path / 'home/my "node"/bin/run.sh', "print('A=wrong\\nready', flush=True); import time; time.sleep(9)")
+    program(place / "beside/clone/run.sh", "import sys, time; print('A=' + sys.argv[1] + '\\nready', flush=True); time.sleep(300)")
+    watcher, env = beside.start("run.sh main", settings(json.dumps(on("run.sh main", "A", tools=['~/my "node"']))), place)
+    end(watcher, place)
+    assert env == {"A": "main"}
+
+
+def end(watcher, place, *worker_of_try):
+    """The end of a try, whose worker has ended at once."""
+    worker.supervise([*(worker_of_try or ["true"])], place, None, 1, "", place, watcher)
+
+
+def test_what_leaves_for_another_folder_is_ended_too(place):
+    """One has left before `ready`, and its parent has ended. The other is in the group of a command that has ended."""
+    for way in ("subprocess.Popen(['sh', '-c', 'cd /; set -m; sleep 7171 & echo $!; sleep 1'], stdout=subprocess.PIPE)",
+                "subprocess.Popen(['sh', '-c', 'cd /; sleep 7171 & echo $!'], stdout=subprocess.PIPE)"):
+        env = place.run(f"import subprocess\nit = {way}\nprint('A=' + it.stdout.readline().decode() + 'ready', flush=True)\nit.wait()\nsys.exit()", "A")
+        assert lives(int(env["A"]))
+        time.sleep(1.5)
+        end(place.started[-1], place)
+        assert not lives(int(env["A"])) and beside.has_ended(place.started[-1])
+        for name in ("beside/clone", "own"):
+            assert not (place / name).exists()
+            (place / name).mkdir(parents=True)
+
+
+def test_all_is_gone_in_ten_seconds_also_if_nothing_wants_to_end(place):
+    deaf = "import signal, subprocess, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); {}time.sleep(300)"
+    other = deaf.format("")
+    env = place.run(f"{deaf.format('').rsplit(';', 1)[0]}\nit = subprocess.Popen([sys.executable, '-c', {other!r}], start_new_session=True)\n"
+                    "print(f'A={it.pid}\\nready', flush=True)", "A")
+    began = time.monotonic()
+    end(place.started[-1], place, sys.executable, "-c", deaf.format("subprocess.Popen(['true']); ").replace("time.sleep(300)", "time.sleep(1)"))
+    assert time.monotonic() - began < 10 and not lives(int(env["A"])) and not beside.has_ended(place.started[-1])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the real sandbox-exec")
+def test_no_flag_or_rule_on_a_file_keeps_its_folder_from_going(place, monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    script = place / "beside/clone/run.sh"
+    script.write_text("""#!/bin/bash
+echo a > "$HOME/f"
+echo A=
+/usr/bin/chflags uchg "$HOME/f" && echo A=flag
+/bin/chmod +a "everyone deny delete" "$HOME/f" && echo A=rule
+[ -s "$HOME/f" ] && echo B=there
+echo ready
+exec /bin/sleep 300
+""")
+    script.chmod(0o755)
+    watcher, env = beside.start("run.sh", settings(json.dumps(on("run.sh", "A", "B"))), place)
+    end(watcher, place)
+    assert env == {"A": "", "B": "there"} and not (place / "own").exists()
+
+
+def test_a_watcher_that_was_killed_is_said(place):
+    place.run("print('ready', flush=True)")
+    watcher = place.started[-1]
+    watcher.kill()
+    end(watcher, place)
+    assert beside.has_ended(watcher) and not lives(place.call()["pid"])
 
 
 def test_the_walls_get_folders_as_values_and_never_as_text(place):

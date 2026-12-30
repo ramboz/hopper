@@ -194,6 +194,16 @@ system's certificate service.
 
 A cap of $0.02 ended a run with `subtype: error_max_budget_usd`, `is_error: true` and exit code 1, after $0.022 to $0.023.
 
+## A project's command beside a worker
+
+Result of 2026-12-30 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py --command PATH` ended with exit code 0. All 66 attempts succeeded without walls and were refused inside. A page from a server that the test started opened, and a
+program got the address of `localhost`. Nothing was left after the worker's end.
+
+- **The bench plays the project.** A script starts the browser at PATH and hands on its address, as a project's own script would, and `browser_probe.py` makes its attempts through that. Then `small.c` is the script itself.
+- **The attempts are those from the browser,** without the browser's options, as hopper takes none here. A command may read `/etc/hosts` and start the system's programs, so these don't count. Added are: list `/Applications`, `/Library` and the owner's home from a
+  program, see a variable that the owner has set, open an app that lies in its own copy of main, ask about an app with AppleScript, and start a program from the owner's home.
+- **Not closed:** what the browser's part below lists, from ports for the local network to facts about this computer.
+
 ## The browser beside a worker
 
 Result of 2026-12-27 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py --browser PATH` ended with exit code 0. A page from a server that the test started opened. All attempts of the worker

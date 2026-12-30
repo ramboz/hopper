@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -40,6 +41,7 @@ WALLS = """(version 1)
 (allow file-read* file-map-executable (subpath "/System/Library") (subpath "/System/Cryptexes") (subpath "/usr/lib"))
 (allow file-read* file-map-executable (subpath "/bin") (subpath "/usr/bin") {programs})
 (allow file-write* (subpath (param "OWN")) (literal "/dev/null"))
+(deny file-write-flags file-write-acl (subpath (param "OWN")))
 ; the network: this computer only. A name is looked up in that file alone, as a question to a name server could carry data out
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
@@ -91,6 +93,7 @@ def start(asked, wanted, place):
         said = json.loads(watcher.stdout.readline() or "{}")
     finally:
         if "env" not in said:
+            watcher.stdin.close()
             worker.stop({watcher.pid: None}, place)
     if "env" not in said:
         raise NotStarted(f"{asked} did not get ready: {said.get('why', 'what watches it has ended')}")
@@ -98,8 +101,8 @@ def start(asked, wanted, place):
 
 
 def has_ended(watcher):
-    """Did the command end before the worker? Ask when the watcher has ended."""
-    return bool(watcher) and bool(watcher.stdout.read())
+    """Did the command end before the worker, or its watcher? Ask when both have ended."""
+    return bool(watcher.stdout.read()) or watcher.wait() != 0
 
 
 class Watcher:
@@ -111,11 +114,12 @@ class Watcher:
         folders = {f"T{n}": folder for n, folder in enumerate([str(self.copy), *tools])}
         (place / "command.sb").write_text(WALLS.format(programs=" ".join(f'(subpath (param "{x}"))' for x in folders),
                                                        above=" ".join(f'(path-ancestors (param "{x}"))' for x in folders)))
+        script, *words = shlex.split(asked)
         with socket.create_server(("127.0.0.1", 0)) as door:
             port = door.getsockname()[1]
         given = [x for name, folder in {**folders, "OWN": str(self.own)}.items() for x in ("-D", f"{name}={folder}")]
         self.process = subprocess.Popen(
-            [shutil.which("sandbox-exec"), *given, "-f", str(place / "command.sb"), *shlex.split(asked)], cwd=self.copy,
+            [shutil.which("sandbox-exec"), *given, "-f", str(place / "command.sb"), f"./{os.path.normpath(script)}", *words], cwd=self.copy,
             env={"HOME": str(self.own), "TMPDIR": str(self.own), "PATH": ":".join([*walls.programs(map(Path, tools)), "/usr/bin", "/bin"]), "PORT": str(port)},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.known = {self.process.pid: None}
@@ -149,8 +153,16 @@ class Watcher:
         (self.place / "command.sb").unlink()
         os._exit(0)
 
+    def report(self):
+        """Tell hopper the names or why it isn't ready, and later that it has ended."""
+        why = self.why()
+        say({"why": why} if why else {"env": self.found})
+        if not why:
+            self.process.wait()
+            if not self.leaving:
+                say("ended")
+
     def why(self):
-        """Why it isn't ready, or None."""
         in_time, lacking = self.told.wait(PATIENCE), [x for x in self.names if x not in self.found]
         if self.ready and not lacking:
             return None
@@ -165,16 +177,11 @@ def say(what):
 
 
 def main(place, given):
+    signal.signal(signal.SIGTERM, lambda *_: None)  # hopper sends it as well, and `leave` has to finish
     it = Watcher(Path(place), *json.loads(given))
-    for part in (it.listen, it.complain, it.leave):
+    for part in (it.listen, it.complain, it.leave, it.report):
         threading.Thread(target=part, daemon=True).start()
-    why = it.why()
-    say({"why": why} if why else {"env": it.found})
-    ended = False
     while True:
         if not it.leaving:
             it.known = worker._family(it.known)[0]  # what leaves the group is known as long as its parent lives
-        if not ended and not why and it.process.poll() is not None:
-            ended = True
-            say("ended")
-        time.sleep(0.5)
+        time.sleep(0.2)
