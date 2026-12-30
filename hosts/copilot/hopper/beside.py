@@ -93,7 +93,7 @@ def start(asked, wanted, place):
         said = json.loads(watcher.stdout.readline() or "{}")
     finally:
         if "env" not in said:
-            watcher.stdin.close()
+            worker.finish(watcher)
             worker.stop({watcher.pid: None}, place)
     if "env" not in said:
         raise NotStarted(f"{asked} did not get ready: {said.get('why', 'what watches it has ended')}")
@@ -102,7 +102,8 @@ def start(asked, wanted, place):
 
 def has_ended(watcher):
     """Did the command end before the worker, or its watcher? Ask when both have ended."""
-    return bool(watcher.stdout.read()) or watcher.wait() != 0
+    said = watcher.stdout.read()
+    return "ended" in said or "leaving" not in said
 
 
 class Watcher:
@@ -145,13 +146,16 @@ class Watcher:
         """hopper holds the other end of the input, which ends with hopper, however that ends."""
         sys.stdin.read()
         self.leaving = True
-        for known, folder in ((self.known, self.own), ({}, self.copy)):
-            with suppress(Stop):
-                worker.stop(known, folder, 0)
-        worker.remove(self.own)
-        worker.remove(self.place / "beside")
-        (self.place / "command.sb").unlink()
-        os._exit(0)
+        say("leaving")
+        try:
+            for known, folder in ((self.known, self.own), ({}, self.copy)):
+                with suppress(Stop):
+                    worker.stop(known, folder, 0)
+            worker.remove(self.own)
+            worker.remove(self.place / "beside")
+            (self.place / "command.sb").unlink()
+        finally:  # also if hopper has removed the folder
+            os._exit(0)
 
     def report(self):
         """Tell hopper the names or why it isn't ready, and later that it has ended."""
@@ -163,11 +167,15 @@ class Watcher:
                 say("ended")
 
     def why(self):
-        in_time, lacking = self.told.wait(PATIENCE), [x for x in self.names if x not in self.found]
+        late = time.monotonic() + PATIENCE
+        while not self.told.wait(0.2) and self.process.poll() is None and time.monotonic() < late:
+            pass
+        self.told.wait(0.5)  # if it ended, for what it said. What it started may hold its output open for long
+        lacking = [x for x in self.names if x not in self.found]
         if self.ready and not lacking:
             return None
         time.sleep(0.2)  # for its last words
-        what = f"it printed no {lacking[0]}" if self.ready else "it ended" if in_time else f"{PATIENCE} seconds are over"
+        what = f"it printed no {lacking[0]}" if self.ready else "it ended" if self.told.is_set() or self.process.poll() is not None else f"{PATIENCE} seconds are over"
         return f"{what}: {last_line(self.errors.decode(errors='replace'))[:500]}"
 
 

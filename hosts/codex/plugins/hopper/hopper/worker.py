@@ -110,6 +110,13 @@ def stop(known, folder=None, patience=5):
         stop(dict.fromkeys(map(int, found)), None, max(0, patience + began - time.monotonic()))
 
 
+def finish(helper):
+    """Have a helper end what it started, which it knows best. `stop` before that would also stop what it needs for it."""
+    helper.stdin.close()
+    with suppress(subprocess.TimeoutExpired):
+        helper.wait(3)
+
+
 def supervise(argv, cwd, env, minutes, given="", folder=None, beside=None):
     """Run it, and then stop all that it started: also at the time limit, or when hopper itself is stopped.
     `beside` is a process that serves it, and ends with it.
@@ -133,9 +140,7 @@ def supervise(argv, cwd, env, minutes, given="", folder=None, beside=None):
             before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)  # Ctrl-C has to wait
             try:
                 if beside:
-                    beside.stdin.close()  # it ends what it started, which it knows best
-                    with suppress(subprocess.TimeoutExpired):
-                        beside.wait(3)
+                    finish(beside)
                 stop(known, folder)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, before)

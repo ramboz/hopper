@@ -134,6 +134,46 @@ def test_all_is_gone_in_ten_seconds_also_if_nothing_wants_to_end(place):
     assert time.monotonic() - began < 10 and not lives(int(env["A"])) and not beside.has_ended(place.started[-1])
 
 
+def test_a_failed_start_ends_what_has_left_for_another_folder(place, tmp_path):
+    """Only the watcher knows it, and has to get the time to look, also on a busy computer."""
+    program(tmp_path / "bin/ps", f"import os, sys, time; time.sleep(0.2); os.execv({shutil.which('ps')!r}, ['ps', *sys.argv[1:]])")
+    for n in range(4):
+        with pytest.raises(NotStarted, match="it ended: ([0-9]+)$") as failed:
+            place.run("import subprocess\nit = subprocess.Popen(['sh', '-c', 'cd /; set -m; sleep 7171 & echo $!; sleep 0.5'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+                      "found = it.stdout.readline().decode().strip()\nit.wait()\nsys.exit(found)")
+        assert not lives(int(str(failed.value).split()[-1]))
+        for name in ("beside/clone", "own"):
+            (place / name).mkdir(parents=True)
+
+
+def test_a_command_that_dies_is_noticed_though_its_child_holds_the_output(place):
+    began = time.monotonic()
+    with pytest.raises(NotStarted, match="it ended: port taken"):
+        place.run("import subprocess\nsubprocess.Popen(['sleep', '7171'])\nsys.exit('port taken')")
+    assert time.monotonic() - began < 20
+
+
+def test_a_watcher_that_is_slow_to_clean_up_is_not_taken_for_a_command_that_ended(place):
+    """As with a copy of main that holds many thousand files."""
+    program(place / "bin/chmod", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)")
+    path = os.environ["PATH"]
+    os.environ["PATH"] = f"{place}/bin:{path}"
+    try:
+        place.run("print('ready', flush=True)")
+    finally:
+        os.environ["PATH"] = path
+    end(place.started[-1], place)
+    assert place.started[-1].wait(5) and not beside.has_ended(place.started[-1])
+
+
+def test_a_watcher_ends_also_if_the_folder_of_the_try_is_gone(place):
+    place.run("print('ready', flush=True)")
+    shutil.rmtree(place)
+    place.started[-1].stdin.close()
+    assert place.started[-1].wait(10) == 0
+    place.mkdir()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs the real sandbox-exec")
 def test_no_flag_or_rule_on_a_file_keeps_its_folder_from_going(place, monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
