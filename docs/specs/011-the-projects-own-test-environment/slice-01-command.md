@@ -1,5 +1,6 @@
 ---
 status: draft
+tests: acceptance/test_011_01.py
 ---
 
 # 011-01: A command of the project
@@ -49,6 +50,20 @@ The script starts what the tests need, prints one `NAME=value` in a line for eac
     asks for that, and any program on this computer can use what the command starts. They also say that what the command needs has to lie in `tools`, so not in Homebrew's folders.
 11. **Seen in a real project:** the browser tests of one project with Playwright pass from inside a worker's walls, with no change in those tests.
 
+## What the tests settle
+
+The criteria leave these open, and `acceptance/test_011_01.py` needs one answer.
+
+- The command starts in the top folder of its copy of main. Its file can be run as it is, and its first line says with what program.
+- `command` may have arguments. It is split as a shell does it, but no shell runs it, so `$HOME` stays as it is. The first word is the file.
+- The walls lie in a file, which `sandbox-exec` gets with `-f`. The command's own folder lies beside the worker's `clone`.
+- If the command ends before the worker, hopper writes `scripts/test-environment.sh has ended`, with the project's own command, in its output and in the pull request.
+- The script for Playwright is a file for `/bin/bash` in `skills/setup/`, which can be run, in each package in `hosts/` too. `scripts/build_host_packages.py` takes that right away today, so it has to change.
+- The README and `docs/architecture.md` each say it in a section with `` `command` `` in its heading.
+- One test uses the real walls, and only a Mac runs it. GitHub skips it, so whoever builds the slice says in the pull request that it passed.
+
+The tests can't show criteria 8 and 11. Those need `bench/walls` and a real project.
+
 ## Known from the trial
 
 Facts to build on, not criteria. Tried on 2026-12-30 with macOS 27.2, Node 24.21 and Playwright 1.61.1.
@@ -61,5 +76,6 @@ Facts to build on, not criteria. Tried on 2026-12-30 with macOS 27.2, Node 24.21
 - **Not the system's name service** (`/private/var/run/mDNSResponder`): with it `localhost` is found too, but so is every name on the internet, and a name that is asked for can carry data out.
 - **`sysctl-read` has to stay a list of names,** as for the browser, and so does its line `(deny system-mac-syscall …)`. With all of `sysctl` open, a program got the list of all running programs and connections. With the list, both were refused, and the browser tests passed as before.
 - **`/bin/sh` didn't start** in these walls, as it reads `/private/var/select/sh`. `/bin/bash` did, with a harmless warning.
+- **`/usr/bin/perl` didn't start** in walls like these, as macOS wants to know first whether it is protected. `curl` stopped too, as it couldn't read a file in `/private/etc/ssl`. `nc` works, and tells a wall, "Operation not permitted", from a port where nothing listens.
 - **Stopping the script alone left its server running.** Stopping the whole group ended both.
 - **A worker can look at a picture only if it lies in its clone.** Claude Code's `Read` refuses the temporary folder. The page for projects should say so.

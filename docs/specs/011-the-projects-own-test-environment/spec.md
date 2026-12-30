@@ -23,19 +23,18 @@ The third runs what a worker wrote, which is hard to take back once projects cou
 ## Who builds it
 
 A session on a Mac, not a worker of hopper: macOS doesn't start one sandbox inside another, so a worker can't try the walls. It was the same with [spec 008](../008-a-browser/spec.md). servo lets a slice become `done` only with acceptance tests that are
-on main. They come in a pull request of their own, once the owner agrees with the criteria. **Until then no slice here is `ready`,** as `hopper run` would pay for a worker that can't build it.
+on main. Those of slice 01 are in `acceptance/test_011_01.py`. **From the moment that slice is `ready` until it is merged, nobody should start `hopper run` here:** it would take the slice, and pay for a worker that can't build it.
 
 ## Size
 
-`hopper/` has 1,648 lines, and the limit is 1,650. Reasoned, not tried: slice 01 needs about 130, and slice 02 takes about 200 out. So the limit is 1,800 for slice 01 and goes down again with slice 02, to what is there then. Slice 03 may need about 100 more, which is a guess. The number also stands in two
-of the owner's tests.
+`hopper/` has 1,648 lines, and the limit is 1,650. A version of slice 01 that was made only to try its tests, and isn't kept, took 146 and ended at 1,794. Slice 02 takes about 200 out, which is reasoned and not tried. So the limit is 1,800 for slice 01, which is tight, and goes down again with slice 02, to what is there then. Slice 03 may need about 100 more, which is a guess. The owner's two
+tests with that number hold 1,800 already. The slice changes it in `tests/test_all.py`, `docs/architecture.md` and `docs/product-vision.md`.
 
 ## Questions for the owner
 
-1. **May the limit rise to 1,800 lines** until slice 02?
-2. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
+1. **Does a project wait for real websites or an emulator?** If so, `"walls": false` gets a slice, after a trial in that project. Until then, those tests run on GitHub only.
 
-**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool. They also accepted [ADR-0009](../../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md), which lets hopper run a pushed commit, behind those walls and for pictures only.
+**Settled on 2026-12-30:** the owner accepted ADR-0008. It gives up the list of options that a worker may use, for walls that hold for every tool. They also accepted [ADR-0009](../../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md), which lets hopper run a pushed commit, behind those walls and for pictures only. And the limit may rise to 1,800 lines until slice 02.
 
 ## Not in it
 
