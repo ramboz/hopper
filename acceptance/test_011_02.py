@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,9 @@ class Beside:
         for one in [*self.asked, *([self.process] if hasattr(self, "process") else [])]:
             one.kill()
             one.wait()
+        for pid in [pid for x in self.browsers() for pid in x["pids"] if lives(pid)]:  # hopper does this, and the script can't once it is killed
+            with suppress(ProcessLookupError):  # a child ends by itself, with its browser
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.fixture
@@ -159,7 +163,8 @@ def test_each_test_gets_a_browser_and_a_folder_of_its_own(beside):
     folders = [Path(x.partition("=")[2]).resolve() for one in given for x in one]
     assert [len(x) for x in given] == [1, 1, 1] and len(set(folders)) == 3 and all(beside.own.resolve() in x.parents for x in folders)
     for call in beside.browsers():
-        assert [x for x in call["args"] if not x.startswith("--user-data-dir=")] == [x for x in OPTIONS if not x.startswith("--user-data-dir=")]
+        assert "--no-sandbox" in call["args"]  # without it, Chrome doesn't start in walls, and a test needn't know that
+        assert [x for x in call["args"] if not x.startswith(("--user-data-dir=", "--no-sandbox"))] == [x for x in OPTIONS if not x.startswith("--user-data-dir=")]
         assert beside.own.resolve() in [Path(call["env"]["MAC_CHROMIUM_TMPDIR"]).resolve(), *Path(call["env"]["MAC_CHROMIUM_TMPDIR"]).resolve().parents]
 
 

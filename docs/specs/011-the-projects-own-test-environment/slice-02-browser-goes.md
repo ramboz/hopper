@@ -16,7 +16,7 @@ hopper has two ways to the same thing after 011-01. The older one, `browser`, is
    - **One file with two sides.** hopper runs it as `command`, without options. The tests find the same file where they look for a browser, and Puppeteer runs it with a browser's options. It then asks the first side for a browser, and says what that browser says.
    - It runs with Node alone, without a package. The path of the browser stands in it once, as an example below `/Users/you/`. The variable for the tests is `PUPPETEER_EXECUTABLE_PATH`, until the owner writes another. Its value is a path from the root of the project.
    - As today, each test that starts a browser gets a fresh one, with a folder of its own. It ends with the test, however that ends, and the folder goes.
-   - There is no limit of six, and no list of options: the walls around the command hold.
+   - There is no limit of six, and no list of options: the walls around the command hold. The script passes on what a test asks for, and always adds `--no-sandbox`, as hopper's own did: Chrome can't set up its own walls inside these, and ends at once.
    - **Nothing that a test sends or does ends it,** such as a test that is killed, half a request or a wrong one.
    - It listens on this computer only. If the browser is missing or can't be run, it says so and ends, before a worker costs money.
 3. **`browser` is refused by name,** by `hopper run` and `hopper status`, with a sentence that says what to do instead, `command`, and where the script is.
