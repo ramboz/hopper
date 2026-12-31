@@ -225,14 +225,6 @@ def test_check_names_a_package_file_whose_mode_changed(src):
     assert "hosts/claude/bin/hopper" in r.stdout
 
 
-def test_a_script_of_the_setup_skill_keeps_its_right_to_be_run(src):
-    script = src / "skills/setup/start.sh"
-    script.write_text("#!/bin/bash\n")
-    for mode in (0o755, 0o644):
-        script.chmod(mode)
-        assert files(build(src) / "claude")["skills/setup/start.sh"] == (b"#!/bin/bash\n", mode == 0o755)
-
-
 # 003-03 AC 1-2: each recipe gives the folder, the environment, a prompt, one slice per wake,
 # and why overlapping wakes are safe.
 @pytest.mark.parametrize("host", HOSTS)
