@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_011_01.py
 ---
 
@@ -86,7 +86,7 @@ Built on 2026-12-30, on a Mac with macOS 27.2. The owner said that the slice is 
 
 - **Criterion 7:** the test with the real walls passed on this Mac. GitHub skips it.
 - **Criterion 8:** `bench/walls/run.py --command` ended with 0. Its [page](../../../bench/walls/README.md#a-projects-command-beside-a-worker) has the numbers.
-- **Criterion 11 is not met to the letter, so the owner decides.** The project is a larger web app with 2,246 browser tests. Its tests were not changed. 200 are skipped by the project itself. 2,026 passed behind the walls, some of them only when they ran
+- **Criterion 11 is not met to the letter.** The slice is `done` all the same, after the owner had seen the list below: tests that start their own browser are to be rewritten in time, and a way to single websites waits for a real need, see [the plan](spec.md#not-in-it). The project is a larger web app with 2,246 browser tests. Its tests were not changed. 200 are skipped by the project itself. 2,026 passed behind the walls, some of them only when they ran
   again without other work on the computer. The other 20:
   - 7 start a browser themselves with `chromium.launch()`, which can't work behind the worker's walls.
   - 7 need the project's fonts, which its page loads from the internet.
