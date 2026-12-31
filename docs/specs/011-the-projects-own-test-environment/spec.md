@@ -23,7 +23,7 @@ The third runs what a worker wrote, which is hard to take back once projects cou
 ## Who builds it
 
 A session on a Mac, not a worker of hopper: macOS doesn't start one sandbox inside another, so a worker can't try the walls. It was the same with [spec 008](../008-a-browser/spec.md). servo lets a slice become `done` only with acceptance tests that are
-on main. Those of slices 01 and 02 are in `acceptance/`. **From the moment that slice is `ready` until it is merged, nobody should start `hopper run` here:** it would take the slice, and pay for a worker that can't build it.
+on main. Those of slices 01 and 02 are in `acceptance/`. **From the moment one of them is `ready` until it is merged, nobody should start `hopper run` here:** it would take the slice, and pay for a worker that can't build it.
 
 ## Size
 
