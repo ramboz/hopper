@@ -38,7 +38,9 @@ tests with that number held 1,800. Once slice 01 was built and reviewed twice, i
 
 ## Not in it
 
-- `"walls": false`, Android, Apple's simulator, and a proxy for single websites. ADR-0008 says what each needs first.
+- `"walls": false`, Android and Apple's simulator. ADR-0008 says what each needs first.
+- **A proxy that lets a browser reach the websites on a list.** ADR-0008 rejects it as too much for a need that nobody has. On 2026-12-30 the owner called it a good way that waits until a real need shows. That is a project that has to test against a real website, such as its own test site. Fonts are no such need: a project can keep
+  them in its own files. The proxy then gets a decision of its own, which also says what a worker could send to a site on the list.
 - Linux: the walls are `sandbox-exec`, as for the browser.
 - Installing browsers or databases. The owner does that once.
 - More than one command for the same purpose. A script can start several things.
