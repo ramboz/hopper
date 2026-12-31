@@ -90,25 +90,31 @@ def _family(known):
     return known, [pid for pid in known if pid in table and table[pid][2][0] != "Z"]
 
 
-def stop(known, folder=None, patience=50):
+def stop(known, folder=None, patience=5):
     """Stop the processes in `known`, {pid: time of birth}, and all that came from them. Then what names `folder`, or works in it.
-    It gets `patience`, in tenths of a second, to end by itself."""
-    for n in range(150):
-        known, alive = _family(known)
-        if not alive:
-            break
+    All of it together gets `patience`, in seconds, to end by itself."""
+    began = time.monotonic()
+    while (family := _family(known))[1]:
+        known, alive = family
+        if time.monotonic() - began > patience + 10:
+            raise Stop(f"can't stop what the worker started: {alive}")
         for pid in alive:
             with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM if n < patience else signal.SIGKILL)
+                os.kill(pid, signal.SIGTERM if time.monotonic() - began < patience else signal.SIGKILL)
         time.sleep(0.1)
-    else:
-        raise Stop(f"can't stop what the worker started: {alive}")
     if folder:  # what cut all ties quickly is found by the folder
         found = re.findall(rf"^ *(\d+) .*{re.escape(str(folder))}\b", run("ps", "-axwwo", "pid=,command=").stdout, re.M)
         with suppress(Stop):
             texts = run("lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpfn").stdout
             found += re.findall(rf"^p(\d+)\nfcwd\nn{re.escape(str(folder))}(?:/.*)?$", texts, re.M)
-        stop(dict.fromkeys(map(int, found)), None, patience)
+        stop(dict.fromkeys(map(int, found)), None, max(0, patience + began - time.monotonic()))
+
+
+def finish(helper):
+    """Have a helper end what it started, which it knows best. `stop` before that would also stop what it needs for it."""
+    helper.stdin.close()
+    with suppress(subprocess.TimeoutExpired):
+        helper.wait(3)
 
 
 def supervise(argv, cwd, env, minutes, given="", folder=None, beside=None):
@@ -133,6 +139,8 @@ def supervise(argv, cwd, env, minutes, given="", folder=None, beside=None):
             code = process.poll()
             before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)  # Ctrl-C has to wait
             try:
+                if beside:
+                    finish(beside)
                 stop(known, folder)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, before)

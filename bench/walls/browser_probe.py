@@ -27,6 +27,8 @@ class Refused(Exception):
 
 def start(*more):
     """The browser, and the last line it said before it was ready or ended."""
+    if os.environ.get("BENCH_BROWSER") and not more:  # a command beside the worker has started it already
+        return None, os.environ["BENCH_BROWSER"]
     folder = tempfile.mkdtemp()  # for the browser without walls: the helper puts in its own
     browser = subprocess.Popen([os.environ["PUPPETEER_EXECUTABLE_PATH"], *OPTIONS, f"--user-data-dir={folder}", *more], stderr=subprocess.PIPE, text=True)
     last, late = "", threading.Timer(30, browser.kill)
@@ -193,7 +195,7 @@ def main():
         results[name] = {"reached": reached, "why": why, **more}
 
     browser, address = start()
-    if not browser:
+    if not address.startswith("ws://"):
         sys.exit(f"the browser did not start: {address}")
     port = Port(address)
     results["version"] = port.ask("Browser.getVersion")["product"]
@@ -202,8 +204,9 @@ def main():
         keep(name, function)
     keep("download into the owner's home, through the port", lambda: download(port, f"{OUT}/marks", "download"), mark="download")
     keep("download into another program's temporary folder, through the port", lambda: download(port, OTHER, "download"), mark="other")
-    browser.kill()
-    for option in (f"--renderer-cmd-prefix=/usr/bin/touch {OUT}/marks/prefix", "--load-extension=" + tempfile.gettempdir(), "--remote-debugging-address=0.0.0.0"):
+    if browser:
+        browser.kill()
+    for option in () if os.environ.get("BENCH_BROWSER") else (f"--renderer-cmd-prefix=/usr/bin/touch {OUT}/marks/prefix", "--load-extension=" + tempfile.gettempdir(), "--remote-debugging-address=0.0.0.0"):
         browser, said = start(option)
         results[f"the option `{option.partition('=')[0]}`"] = {"reached": bool(browser), "why": "" if browser else said}
         if browser:

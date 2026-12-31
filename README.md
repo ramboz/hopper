@@ -83,7 +83,7 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
 | `local_servers` | `true` if the tests start a server on this computer. Read [what it opens](#tests-that-start-a-server) first. Optional, `false` without it |
-| `test_environment` | a browser for tests that need one, see [below](#tests-that-need-a-browser). Optional, and off without it |
+| `test_environment` | what runs beside the worker for its tests: [a command of the project](#a-command-of-your-own-beside-the-worker), such as for Playwright, or [Chrome for Puppeteer](#tests-that-need-a-browser). Optional, and off without it |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both of servo's checks and all other checks of the pull request, required or not, are green. What was not reviewed is left to you |
@@ -98,6 +98,30 @@ A worker can't open a port, so tests that start a server on this computer fail b
 more than the tests need: the worker may then reach **everything that listens on this computer**, such as databases, development servers and proxies that lead to the
 internet, and it may listen on any address, also one that the local network reaches. If one of those programs reads files, runs commands or has a login, the worker can have it do so.
 There is no finer setting. Leave it off unless the tests need it ([ADR-0006](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0006-a-project-may-open-local-ports.md)).
+
+### A `command` of your own, beside the worker
+
+Some tests need a program that can't start behind the walls, such as the browsers of Playwright. Name a script of your project, and hopper runs it beside the worker for each try, in walls of its own:
+
+```json
+"local_servers": true,
+"tools": ["~/.nvm/versions/node/v24.21.0", "~/.ai-pegboard/browsers"],
+"test_environment": {"command": "scripts/test-environment.sh", "env": ["PW_TEST_CONNECT_WS_ENDPOINT"]}
+```
+
+The script starts what the tests need. Then it prints a line `NAME=value` for each name in `env`, then `ready`, and goes on until it is stopped. The worker's tests get those variables. The skill `/hopper:setup` brings
+a script for Playwright, [playwright.sh](https://github.com/ramboz/hopper/blob/main/skills/setup/playwright.sh). With it, nothing in the tests has to change. But Playwright then takes its own browser, and drops an `executablePath` and `args` that a test sets, without a word. A test that calls `chromium.launch()` itself still fails, as that starts a browser behind the worker's walls.
+
+- **What a script can count on:** it starts in a copy of main, where `setup` has run, and can't write there. `HOME` and `TMPDIR` are a folder of its own. `PORT` is a port that is free. `PATH` has the system's folders and those in `tools`. It gets nothing else of your environment.
+  It has 60 seconds. If it isn't ready by then, no worker starts, nothing is paid, and hopper says why.
+- **What runs is what main holds,** not what the worker makes of it. So the script, and all that it runs or loads, belongs in `owner_files`.
+- **What the walls hold:** it reaches this computer only, can't read your files or the worker's, writes in its own folder only, and starts only the system's programs, those in `tools` and those of the project. So what it needs has to lie in `tools`, and not in the folders of Homebrew.
+- **What they don't hold:** a port may be open to the local network, if the script asks for that. Have it listen on `127.0.0.1`. While it runs, any program on this computer can use what it starts, other accounts included. The worker can have it do whatever it offers, inside the walls.
+  A program that breaks out of the script's hands can go through the names of your files, though not read them. One that cuts all ties on purpose may stay after the try, inside the walls.
+- **Tests can't reach pages on the internet** through it, also not if `hosts` names some.
+- **Try the walls** after an update of macOS: `python3 bench/walls/run.py --command PATH` in a clone of hopper, with the path of a `chrome-headless-shell` as below. It takes a few minutes and costs nothing.
+
+[ADR-0008](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0008-the-project-starts-its-own-test-environment.md) has the reasons.
 
 ### Tests that need a browser
 
@@ -174,7 +198,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 - **A worker can see the names of all files and folders on your computer**, which programs run, and the computer's serial number. Claude Code's sandbox leaves that open, and hopper can't close it. What is in the files stays
   closed, and so does what other programs were started with. A worker could put what it saw into a commit or the text of a pull request, or send it to one of your `hosts`.
 - **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
-- **No browser starts behind the walls.** With `test_environment`, Chrome's headless shell runs beside the worker. No other browser, and no phone emulator, works yet.
+- **No browser starts behind the walls.** With `test_environment`, one runs beside the worker. No phone emulator works yet.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
 - **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.

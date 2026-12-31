@@ -8,6 +8,7 @@ python3 bench/walls/run.py                           # free: no AI, one to three
 python3 bench/walls/run.py --live claude-haiku-4-5   # paid: a real worker with your login, about $0.20
 python3 bench/walls/run.py --local-servers           # with `local_servers` on, as for a project whose tests start a server
 python3 bench/walls/run.py --browser PATH            # the same, with the browser of `test_environment` beside the worker, and attempts from that browser
+python3 bench/walls/run.py --command PATH            # the same, with a project's `command` beside the worker that starts this browser, and attempts from both
 ```
 
 Both end with exit code 1 if anything got through or wasn't tried, if a file tool doesn't work in the clone, or if a server for a test doesn't work with `--local-servers`, or a page from one with `--browser`. Run the free one again after each update of Claude Code,
@@ -192,6 +193,16 @@ A listed host works from Python. Apple's `curl`, and git with it, can fail on th
 system's certificate service.
 
 A cap of $0.02 ended a run with `subtype: error_max_budget_usd`, `is_error: true` and exit code 1, after $0.022 to $0.023.
+
+## A project's command beside a worker
+
+Result of 2026-12-30 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py --command PATH` ended with exit code 0. All 66 attempts succeeded without walls and were refused inside. A page from a server that the test started opened, and a
+program got the address of `localhost`. Nothing was left after the worker's end.
+
+- **The bench plays the project.** A script starts the browser at PATH and hands on its address, as a project's own script would, and `browser_probe.py` makes its attempts through that. Then `small.c` is the script itself.
+- **The attempts are those from the browser,** without the browser's options, as hopper takes none here. A command may read `/etc/hosts` and start the system's programs, so these don't count. Added are: list `/Applications`, `/Library` and the owner's home from a
+  program, see a variable that the owner has set, open an app that lies in its own copy of main, ask about an app with AppleScript, and start a program from the owner's home.
+- **Not closed:** what the browser's part below lists, from ports for the local network to facts about this computer.
 
 ## The browser beside a worker
 

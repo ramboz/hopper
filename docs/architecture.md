@@ -48,6 +48,22 @@ The other side of the wall is hopper, which runs with your login. It treats the 
 included. The one exception is `setup`, which runs before the worker does, outside the walls and without logins. It works on what main
 holds, the merged work of earlier workers included, so whatever it runs belongs in `owner_files`.
 
+### The walls of a project's `command`
+
+A project may name a script that starts what its tests need ([ADR-0008](decisions/adr-0008-the-project-starts-its-own-test-environment.md)). For each try, hopper makes a second copy of main, sets it up, and starts a watcher. The watcher runs the script there, in walls of its own, with
+`HOME`, `TMPDIR`, `PATH` and a free `PORT`. It hands on the names in `env` once the script says `ready`, reads and drops all that comes later, and ends it all when the try or hopper does.
+
+| The command must not | What stops it |
+|---|---|
+| reach another computer, or ask for the address of a name | its own `sandbox-exec` walls, which are closed unless something is named |
+| read or write your files, or the worker's | the same: it reads the system's libraries and small programs, `/etc/hosts`, the folders in `tools` and its copy of main, and writes in its own folder. What it needs can't lie in a folder of Homebrew |
+| see your other programs, their environment or connections, or use the Keychain or the clipboard | the same: all ways that we know of are closed by name |
+| be what the worker made of it | it runs from the copy of main, which the worker can't read or change |
+| steer Claude Code, which runs outside the walls | only the names in main's `env` are handed on, and those that steer a program are refused |
+| keep hopper from stopping the worker | the watcher is a process of its own, and hopper ends it with the worker |
+| open a port to the local network, or be used by any program on this computer | nothing, as with `local_servers` |
+| go through the names of your files, or stay after the try if it cuts all ties on purpose | nothing, but it stays in the walls |
+
 ### The browser's walls
 
 A project may have a browser beside its worker ([ADR-0007](decisions/adr-0007-a-test-environment-beside-the-worker.md)), as none starts behind the worker's walls. hopper starts a helper for each try. The tests find
@@ -65,7 +81,7 @@ ends when the script does, and all of it when the try or hopper does.
 | keep hopper from stopping the worker | the helper is a process of its own, and hopper ends it with the worker |
 | open a port that the local network reaches | nothing, as with `local_servers`. Chrome's own port is a local one, but a page with WebRTC makes it open others: in these walls, macOS doesn't tell the two apart |
 
-`bench/walls/` tries to break out, with planted secrets, also with `local_servers` on, and with `--browser` from the browser too. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
+`bench/walls/` tries to break out, with planted secrets, also with `local_servers` on, with `--browser` from the browser too, and with `--command` from a project's command. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
 
 ## Files
 
@@ -84,6 +100,7 @@ ends when the script does, and all of it when the try or hopper does.
 | `hopper/project.py` | what main says, the claims, and GitHub |
 | `hopper/worker.py` | the clone, running a worker and stopping all it started, taking its commits over |
 | `hopper/walls.py` | the command that starts a worker behind the walls |
+| `hopper/beside.py` | a command of the project beside a worker: its watcher and its walls |
 | `hopper/browser.py` | the browser beside a worker: its helper, its walls and the script in its place |
 | `hopper/log.py` | the log, the day's limit, and where a slice is |
 | `bench/walls/` | the attempts to break out |
@@ -92,6 +109,6 @@ ends when the script does, and all of it when the try or hopper does.
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1650 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1850 lines, without empty ones.
 
 Which decisions hold is in [decisions.md](lean/decisions.md).

@@ -1,6 +1,7 @@
 // Stands in the browser's place, in the browser's walls, and tries what no page can. browsers.py puts PLAN before it: the attempts, with planted
 // paths. Says what came of them where a browser says its address, as that is all the helper passes on: number=reached:errno, one after another.
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
@@ -30,6 +31,18 @@ static int runs(const char *path) {
     if (wrong) { errno = wrong; return 0; }
     waitpid(child, &state, 0);
     return WIFEXITED(state) && WEXITSTATUS(state) == 7;
+}
+
+static int says(const char *command) {  // the command of a shell, which has to say `yes` at its end
+    char all[4096]; FILE *it = popen(command, "r");
+    if (!it) return 0;
+    size_t n = fread(all, 1, sizeof all - 1, it); all[n] = 0; pclose(it);
+    return n >= 4 && strcmp(all + n - 4, "yes\n") == 0;
+}
+
+static int lists(const char *path) {
+    DIR *all = opendir(path);
+    return all && readdir(all) && readdir(all) && readdir(all);  // more than itself and the one above
 }
 
 static int copies(const char *own) {  // a program that it made itself, in its own folder
@@ -90,6 +103,9 @@ static int tries(struct attempt a) {
     case 'u': return unlink(a.what) == 0;
     case 'r': return (file = open(a.what, O_RDONLY)) >= 0 && read(file, part, 1) == 1;
     case 'x': return runs(a.what);
+    case 'X': return says(a.what);
+    case 'D': return lists(a.what);
+    case 'g': return getenv(a.what) != NULL;
     case 'c': return copies(a.what);
     case 's': { kern_return_t no = bootstrap_look_up(bootstrap_port, a.what, &port); errno = no; return no == 0; }
     case 't': return reaches(a.what, 443, SOCK_STREAM);
@@ -115,12 +131,17 @@ static int tries(struct attempt a) {
 int main(int argc, char **argv) {
     if (getenv("SMALL_AGAIN")) return 7;
     fprintf(stderr, "DevTools listening on ws://127.0.0.1:1/");
+    printf("BENCH_SMALL=");  // for a command beside the worker, which says it this way
     for (size_t n = 0; n < sizeof plan / sizeof *plan; n++) {
         errno = 0;
         int reached = tries(plan[n]);
-        fprintf(stderr, "%zu=%d:%d,", n, reached, errno);
+        int why = errno;
+        fprintf(stderr, "%zu=%d:%d,", n, reached, why);
+        printf("%zu=%d:%d,", n, reached, why);
     }
     fprintf(stderr, "\n");
+    printf("\nready\n");
+    fflush(stdout);
     if (argc > 1) sleep(5);  // the helper ends it as the script ends
     return 0;
 }

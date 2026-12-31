@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_011_01.py
 ---
 
@@ -79,3 +79,21 @@ Facts to build on, not criteria. Tried on 2026-12-30 with macOS 27.2, Node 24.21
 - **`/usr/bin/perl` didn't start** in walls like these, as macOS wants to know first whether it is protected. `curl` stopped too, as it couldn't read a file in `/private/etc/ssl`. `nc` works, and tells a wall, "Operation not permitted", from a port where nothing listens.
 - **Stopping the script alone left its server running.** Stopping the whole group ended both.
 - **A worker can look at a picture only if it lies in its clone.** Claude Code's `Read` refuses the temporary folder. The page for projects should say so.
+
+## Notes
+
+Built on 2026-12-30, on a Mac with macOS 27.2. The owner said that the slice is ready on that day.
+
+- **Criterion 7:** the test with the real walls passed on this Mac. GitHub skips it.
+- **Criterion 8:** `bench/walls/run.py --command` ended with 0. Its [page](../../../bench/walls/README.md#a-projects-command-beside-a-worker) has the numbers.
+- **Criterion 11 is not met to the letter.** The slice is `done` all the same, after the owner had seen the list below: tests that start their own browser are to be rewritten in time, and a way to single websites waits for a real need, see [the plan](spec.md#not-in-it). The project is a larger web app with 2,246 browser tests. Its tests were not changed. 200 are skipped by the project itself. 2,026 passed behind the walls, some of them only when they ran
+  again without other work on the computer. The other 20:
+  - 7 start a browser themselves with `chromium.launch()`, which can't work behind the worker's walls.
+  - 7 need the project's fonts, which its page loads from the internet.
+  - 2 expect a newer Chromium than the one that belongs to the project's Playwright. Playwright's server drops the `executablePath` that names it. They fail with that server without walls too.
+  - 3 check the page beside a scrollbar, and failed without hopper too on this computer.
+  - 1 failed now and then, and passed 24 times of 24 when repeated. Why isn't known.
+- **The time zone:** in that project, a browser behind the walls was in UTC. The walls now let the command read the file that names the zone.
+- **The watcher ends the command, not hopper.** Only the watcher knows a process that has left the group and whose parent is gone. hopper closes its input, gives it 3 seconds, and then stops what is left as before. The browser's helper ends in the same way now.
+- **`servo check` gives the checks an empty home folder,** and `prove.py` runs it before the part behind the walls. So a check that starts a browser from the home folder fails there. It did before this slice too.
+- **`scripts/build_host_packages.py` is an owner file.** It takes from `playwright.sh` the right to be run, so its change comes in a pull request of its own, before this one.

@@ -38,7 +38,7 @@ while args[0].startswith("-"):
 with open(pathlib.Path(__file__).resolve().parent / "browsers.jsonl", "a") as f:
     f.write(json.dumps({"given": given, "argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(), "own": os.listdir(".."),
                         "walls": pathlib.Path(given["-f"][0]).read_text()}) + "\\n")
-os.execv(args[0], args)
+os.execvp(args[0], args)  # as the real one, which looks for a name without a folder in PATH
 '''
 # Says what Chrome says, and has a child that doesn't care about a polite signal. `how` beside it changes that.
 CHROME = '''

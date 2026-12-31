@@ -152,7 +152,15 @@ a try instead of $0.25. That is a hint from one project. Without `escalate`, a s
 **`AGENTS.md` and `CLAUDE.md`** go into the worker's prompt, so the test commands in them have to work behind the walls: `.venv/bin/…`, not `uvx` or the system's
 pytest. Offer to correct them, in a pull request of its own if `owner_files` names them.
 
-**If tests start a browser** (Puppeteer, or anything else that takes the path of one from a variable), none starts behind the walls. Ask for `test_environment` only if the tests start a browser. Without it
+**If tests need a program that can't start behind the walls,** such as the browsers of Playwright, offer a `command` in `test_environment`: a script of the project that hopper runs beside the worker. Without it the worker can't run
+those tests, and servo's check on GitHub is the first to see them, which is fine for a few. Have the user read what it opens, in the README of hopper under
+[A command of your own](https://github.com/ramboz/hopper#a-command-of-your-own-beside-the-worker), and turn it on only after they say yes. Then:
+- For Playwright, copy `playwright.sh` from this folder to `scripts/test-environment.sh` in the project, keep its right to be run, and have the user install the browsers as it says and name their folder in it.
+- In `hopper.json` it needs `"local_servers": true`, the folders of Node and of the browsers in `tools`, and `"test_environment": {"command": "scripts/test-environment.sh", "env": ["PW_TEST_CONNECT_WS_ENDPOINT"]}`.
+- Put the script and all that it runs or loads in `owner_files`: with Playwright, `package.json` and the lockfile.
+- Tests that must reach the internet, an Android emulator or Apple's simulator can't use it. Leave those to GitHub. Step 3 runs the checks with it.
+
+**If tests start a browser with Puppeteer,** or with anything else that takes the path of one from a variable, none starts behind the walls. Ask for `test_environment` only if the tests start a browser. Without it
 the worker can't run those tests, and servo's check on GitHub is the first to see them, which is fine for a few. Have the user read what it opens, in the README of hopper under
 [Tests that need a browser](https://github.com/ramboz/hopper#tests-that-need-a-browser), and turn it on only after they say yes. It needs `"local_servers": true` as well, Chrome's headless shell in their home folder, which they
 install themselves with the command there, and tests that reach no page on the internet. Take the variable that the project's tests read for `env`. Step 3 then runs the checks with it.
