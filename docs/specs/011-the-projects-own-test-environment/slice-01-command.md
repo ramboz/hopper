@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready
 tests: acceptance/test_011_01.py
 ---
 
