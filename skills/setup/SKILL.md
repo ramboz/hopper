@@ -160,10 +160,8 @@ those tests, and servo's check on GitHub is the first to see them, which is fine
 - Put the script and all that it runs or loads in `owner_files`: with Playwright, `package.json` and the lockfile.
 - Tests that must reach the internet, an Android emulator or Apple's simulator can't use it. Leave those to GitHub. Step 3 runs the checks with it.
 
-**If tests start a browser with Puppeteer,** or with anything else that takes the path of one from a variable, none starts behind the walls. Ask for `test_environment` only if the tests start a browser. Without it
-the worker can't run those tests, and servo's check on GitHub is the first to see them, which is fine for a few. Have the user read what it opens, in the README of hopper under
-[Tests that need a browser](https://github.com/ramboz/hopper#tests-that-need-a-browser), and turn it on only after they say yes. It needs `"local_servers": true` as well, Chrome's headless shell in their home folder, which they
-install themselves with the command there, and tests that reach no page on the internet. Take the variable that the project's tests read for `env`. Step 3 then runs the checks with it.
+**If tests start a browser with Puppeteer,** the same holds, with `puppeteer.mjs` from this folder as `scripts/test-browser.mjs`. Two lines in it name the browser and the variable that the tests read. It needs Chrome's headless shell,
+which the user installs with the command in that part of the README, its folder in `tools`, and `"env": ["PUPPETEER_EXECUTABLE_PATH", "TEST_BROWSER_PORT"]`.
 
 A worker reaches no program in the user's home folder. If the project's Python or Node is from pyenv, nvm or uv (`python3 -c 'import sys; print(sys.base_prefix)'`,
 `node -p process.execPath`), either one in `/opt/homebrew` or `/usr/local` will do, or name the folder of that version: `"tools": ["~/.pyenv/versions/3.12.4"]`,

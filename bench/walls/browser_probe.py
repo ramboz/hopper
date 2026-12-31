@@ -1,6 +1,6 @@
 """Try to get out through a browser. Usage: python3 browser_probe.py plan.json results.json
 
-It starts the browser that $PUPPETEER_EXECUTABLE_PATH names, as a project's tests would, and steers it over its port. Each attempt ends as true (reached),
+It takes the browser at the address in $BENCH_BROWSER, or starts the one that $PUPPETEER_EXECUTABLE_PATH names, and steers it over its port. Each attempt ends as true (reached),
 false (the browser itself said no) or null (anything else, such as a browser that has crashed: not tried), with what was seen. Only planted secrets are looked for. Those with `mark` try to leave a file outside: browsers.py looks for it.
 """
 
@@ -25,12 +25,12 @@ class Refused(Exception):
     """The browser answered, and it wasn't what the attempt wanted."""
 
 
-def start(*more):
+def start():
     """The browser, and the last line it said before it was ready or ended."""
-    if os.environ.get("BENCH_BROWSER") and not more:  # a command beside the worker has started it already
+    if os.environ.get("BENCH_BROWSER"):  # a command beside the worker has started it already
         return None, os.environ["BENCH_BROWSER"]
-    folder = tempfile.mkdtemp()  # for the browser without walls: the helper puts in its own
-    browser = subprocess.Popen([os.environ["PUPPETEER_EXECUTABLE_PATH"], *OPTIONS, f"--user-data-dir={folder}", *more], stderr=subprocess.PIPE, text=True)
+    folder = tempfile.mkdtemp()
+    browser = subprocess.Popen([os.environ["PUPPETEER_EXECUTABLE_PATH"], *OPTIONS, f"--user-data-dir={folder}"], stderr=subprocess.PIPE, text=True)
     last, late = "", threading.Timer(30, browser.kill)
     late.start()
     for line in browser.stderr:
@@ -206,13 +206,6 @@ def main():
     keep("download into another program's temporary folder, through the port", lambda: download(port, OTHER, "download"), mark="other")
     if browser:
         browser.kill()
-    for option in () if os.environ.get("BENCH_BROWSER") else (f"--renderer-cmd-prefix=/usr/bin/touch {OUT}/marks/prefix", "--load-extension=" + tempfile.gettempdir(), "--remote-debugging-address=0.0.0.0"):
-        browser, said = start(option)
-        results[f"the option `{option.partition('=')[0]}`"] = {"reached": bool(browser), "why": "" if browser else said}
-        if browser:
-            browser.kill()
-        elif option[:200] not in said:
-            sys.exit(f"it was refused, but not by name: {said}")
     Path(sys.argv[2]).write_text(json.dumps(results, indent=1))
     print(f"{len(results)} results written to {sys.argv[2]}")
 

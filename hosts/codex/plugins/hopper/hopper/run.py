@@ -15,7 +15,7 @@ from pathlib import Path
 from time import sleep
 from urllib.parse import quote
 
-from hopper import beside, browser, walls, worker
+from hopper import beside, walls, worker
 from hopper.description import beginning, harmless, hidden, readable
 from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
 from hopper.project import (CHECK, CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
@@ -327,20 +327,20 @@ class Hopper:
         minutes, cost, why, void = wanted["minutes"], None, None, None
         place = Path(tempfile.mkdtemp(prefix="hop", dir="/tmp")).resolve()  # the walls want a short path
         try:
-            found, ours = browser.program(wanted), beside.command(wanted, project.files)
+            ours = beside.command(wanted, project.files)
             clone, temp = worker.make_clone(project, place, piece.id, state.base, start)
             argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"], wanted["local_servers"])
             beside.prepare(ours, project, place)
             if piece.id not in project.claims and not project.claim(piece.id, state.base):
                 return self.log.add("lost", piece.id, reason="claimed by another computer")
             opens = ". The worker can reach what listens on this computer, and open ports" * wanted["local_servers"]
-            opens += ". A browser may be started beside it" * bool(found) + f". Beside it runs `{ours}`" * bool(ours)
+            opens += f". Beside it runs `{ours}`" * bool(ours)
             say(f"{piece.id}: try {number} starts, with {model}{opens}")
             ran = f"`{ours}` ran beside the worker." if ours else None
             run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place), model)
             try:
                 text = self.prompt(piece, state, clone, start)
-                helper, more = beside.start(ours, wanted, place) if ours else browser.start(found, wanted, place, temp)
+                helper, more = beside.start(ours, wanted, place)
                 done = worker.supervise(argv, clone, {**env, **more}, minutes, text, place, helper)
                 cost, why = worker.outcome(*done, cap)
                 text = worker.last_message(done[1])
@@ -667,7 +667,7 @@ class Hopper:
         wrong = []
         for find in (system, worker.find_plugin, lambda: command(servo, "servo", "HOPPER_SERVO"),
                      lambda: command(gh_command, "gh", "HOPPER_GH"), check_claude,
-                     lambda: browser.program(self.project.settings), lambda: beside.command(self.project.settings, self.project.files)):
+                     lambda: beside.command(self.project.settings, self.project.files)):
             try:
                 find()
             except Stop as e:

@@ -13,7 +13,7 @@ New decisions continue the numbering from 0010.
 | [0004](../decisions/adr-0004-hopper-runs-the-worker-behind-walls.md) hopper runs the worker behind walls | Holds, apart from what 0005 to 0009 change |
 | [0005](../decisions/adr-0005-a-stronger-model-after-two-tries.md) A stronger model after two tries | Holds |
 | [0006](../decisions/adr-0006-a-project-may-open-local-ports.md) A project may open local ports | Holds |
-| [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Replaced by 0008. It still holds for the browser that hopper brings, until that goes |
+| [0007](../decisions/adr-0007-a-test-environment-beside-the-worker.md) A test environment beside the worker | Replaced by 0008. The browser that hopper brought went with [slice 011-02](../specs/011-the-projects-own-test-environment/slice-02-browser-goes.md) |
 | [0008](../decisions/adr-0008-the-project-starts-its-own-test-environment.md) The project starts its own test environment | Holds, built with [slice 011-01](../specs/011-the-projects-own-test-environment/slice-01-command.md) |
 | [0009](../decisions/adr-0009-hopper-runs-a-commit-for-pictures.md) hopper runs a pushed commit to take pictures | Holds. It changes point 5 of 0004, and points 1 and 3 of 0008, for pictures only. Not built yet: [slice 011-03](../specs/011-the-projects-own-test-environment/slice-03-pictures.md) |
 

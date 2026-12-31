@@ -31,7 +31,7 @@ describe the first version.** Don't follow them, and don't correct them.
 
 ## How to work here
 
-[Slice 011-02](docs/specs/011-the-projects-own-test-environment/slice-02-browser-goes.md) is ready to build, in a session on a Mac and not with `hopper run`. Those of specs 004 to 010 are done, and slice 011-03 is a draft. The next spec is 012. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
+No slice is ready to build: those of specs 004 to 010 are done, and of [spec 011](docs/specs/011-the-projects-own-test-environment/spec.md) only slice 03 is open, a draft that waits for the owner. The next spec is 012. A small request is built directly. Large work, or what the owner wants planned, gets a plan first. Every change comes to `main` in a pull request, which servo judges by the rules on `main`.
 
 1. Take a slice that is `ready`. Read it, its `spec.md` and the decisions it touches.
 2. Write a failing test for each criterion, see it fail for the right reason, then write the least code that passes it.

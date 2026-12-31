@@ -1,5 +1,5 @@
-// Stands in the browser's place, in the browser's walls, and tries what no page can. browsers.py puts PLAN before it: the attempts, with planted
-// paths. Says what came of them where a browser says its address, as that is all the helper passes on: number=reached:errno, one after another.
+// Stands in the place of a project's script, in the command's walls, and tries what no page can. browsers.py puts PLAN before it: the attempts, with
+// planted paths. Says what came of them where a browser says its address: number=reached:errno, one after another.
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>

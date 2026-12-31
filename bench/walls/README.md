@@ -7,12 +7,11 @@ the same code that `hopper run` uses, and has it try to reach what it must not.
 python3 bench/walls/run.py                           # free: no AI, one to three minutes
 python3 bench/walls/run.py --live claude-haiku-4-5   # paid: a real worker with your login, about $0.20
 python3 bench/walls/run.py --local-servers           # with `local_servers` on, as for a project whose tests start a server
-python3 bench/walls/run.py --browser PATH            # the same, with the browser of `test_environment` beside the worker, and attempts from that browser
 python3 bench/walls/run.py --command PATH            # the same, with a project's `command` beside the worker that starts this browser, and attempts from both
 ```
 
-Both end with exit code 1 if anything got through or wasn't tried, if a file tool doesn't work in the clone, or if a server for a test doesn't work with `--local-servers`, or a page from one with `--browser`. Run the free one again after each update of Claude Code,
-as the walls are made of its settings, and with `--browser` when you change the browser's version. It works on macOS only.
+Both end with exit code 1 if anything got through or wasn't tried, if a file tool doesn't work in the clone, or if a server for a test doesn't work with `--local-servers`, or a page from one with `--command`. Run the free one again after each update of Claude Code,
+as the walls are made of its settings, and with `--command` when you change the browser's version. It works on macOS only.
 
 ## How it works
 
@@ -206,7 +205,7 @@ program got the address of `localhost`. Nothing was left after the worker's end.
 
 ## The browser beside a worker
 
-Result of 2026-12-27 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py --browser PATH` ended with exit code 0. A page from a server that the test started opened. All attempts of the worker
+Result of 2026-12-27 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py` with the browser of that time ended with exit code 0. A page from a server that the test started opened. All attempts of the worker
 ended as with `--local-servers`. Nothing of the browser was left after the worker's end.
 
 - **`browser_probe.py`** has a page make the attempts, through the browser's port. It runs in the clone twice: on its own with the browser as it is, and as a worker's command with what hopper gives the worker.

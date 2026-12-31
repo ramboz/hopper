@@ -407,7 +407,7 @@ def test_not_set_up(ready):
 # 9. It stays small.
 def test_the_size():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
-    assert len(lines) <= 1850
+    assert len(lines) <= 1650
 
 
 # Slice 005-02: the branch of a merged slice goes.
