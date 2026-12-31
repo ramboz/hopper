@@ -34,10 +34,11 @@ WALLS = """(version 1)
 (allow process-fork)
 (allow process-exec (subpath "/bin") (subpath "/usr/bin") {programs})
 (allow signal process-info* (target same-sandbox))
-; files: the same, the system's libraries and fonts, and its own folder. Of a few others it can learn that they exist
+; files: the same, the system's libraries and fonts, the time zone, and its own folder. Of a few others it can learn that they exist
 (allow file-read-metadata (literal "/tmp") (literal "/var") (literal "/etc") (path-ancestors (param "OWN")) {above})
 (allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper"))
 (allow file-read* (literal "/private/etc/hosts") (subpath "/usr/share") (subpath (param "OWN")))
+(allow file-read* (literal "/private/etc/localtime") (subpath "/private/var/db/timezone"))
 (allow file-read* file-map-executable (subpath "/System/Library") (subpath "/System/Cryptexes") (subpath "/usr/lib"))
 (allow file-read* file-map-executable (subpath "/bin") (subpath "/usr/bin") {programs})
 (allow file-write* (subpath (param "OWN")) (literal "/dev/null"))

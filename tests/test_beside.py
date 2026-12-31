@@ -193,6 +193,18 @@ exec /bin/sleep 300
     assert env == {"A": "", "B": "there"} and not (place / "own").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the real sandbox-exec")
+def test_the_command_has_the_time_zone_of_this_computer(place, monkeypatch):
+    """Without the file that names it, a browser is in UTC, and a test of `today` fails for some hours of each day."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    script = place / "beside/clone/run.sh"
+    script.write_text('#!/bin/bash\n/usr/bin/readlink /etc/localtime > /dev/null && /bin/cat /etc/localtime > /dev/null && echo A=read\necho ready\nexec /bin/sleep 300\n')
+    script.chmod(0o755)
+    watcher, env = beside.start("run.sh", settings(json.dumps(on("run.sh", "A"))), place)
+    end(watcher, place)
+    assert env == {"A": "read"}
+
+
 def test_a_watcher_that_was_killed_is_said(place):
     place.run("print('ready', flush=True)")
     watcher = place.started[-1]
