@@ -1,6 +1,5 @@
 ---
 status: done
-tests: acceptance/test_008_01.py
 needs: [007-03, 007-04]
 ---
 
@@ -111,3 +110,5 @@ Built in a session on a Mac, on 2026-12-27.
 - **The browser can open a port that the local network reaches**, also from a page, with WebRTC. A broken one can tell which names exist, and leave a process behind. The slice doesn't ask for more, and the README says it.
 - **The bench is stricter than criterion 10:** it also ends with 1 if an attempt fails without walls, as that proves nothing.
 - **In the bench, "list" of the owner's home and of `/private/tmp`** counts as refused if the page has no name in it: Chrome opens an empty page there, as the walls let it learn that the folders above its own exist.
+
+**2026-12-31:** [011-02](../011-the-projects-own-test-environment/slice-02-browser-goes.md) takes this browser out of hopper. A finished slice's tests have to pass for each pull request, so those of this slice went with that plan.
