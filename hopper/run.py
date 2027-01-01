@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from hopper import beside, walls, worker
 from hopper.description import beginning, harmless, hidden, readable
-from hopper.log import DayIsFull, Log, Lost, NotStarted, Stop, is_amount, locked
+from hopper.log import DayIsFull, Log, Lost, NotStarted, Refused, Stop, is_amount, locked
 from hopper.project import (CHECK, CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
                             tries)
 
@@ -473,12 +473,13 @@ class Hopper:
         self.done("stopped" if stopped else "pr", piece, state.tries, words, pr=pull["html_url"], pull=pull["number"])
 
     def check(self, piece, state):
-        job = ended = trouble = None
+        job = ended = trouble = reasons = None
         head, name = state.heads[-1], CHECK[0]
         old = state.reruns.get(head)  # the job that hopper asked GitHub to run again
-        for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
+        looks = 1 if "hasn't ended" in (state.waits or "") else POLLS  # an earlier run has waited long enough
+        for n in range(looks):
             sleep(PAUSE * bool(n))
-            with suppress(Stop):  # GitHub may be back in a moment
+            with suppress(Stop if looks > 1 else ()):  # GitHub may be back in a moment
                 job, ended, name = self.github.check(head)
                 ended = None if job == old else ended  # for a moment GitHub shows only the old run
                 trouble = None if job else self.github.pull(state.pull)[1]
@@ -498,8 +499,7 @@ class Hopper:
             raise Stop(f"the job `{name}` ended as `{ended}`, which is no verdict: {AGAIN}")
         if ended == "success":
             return state.step == "reviewed" or self.done("checked", piece, state.tries, "the check has passed")
-        reasons = None
-        with suppress(Stop):
+        with suppress(Refused):
             reasons = self.github.refusals(job)
         self.failed(piece, state.tries, reasons or f"the check `{name}` has failed, and its reasons can't be read. Run all that servo.json "
                     "names, and compare the work with the slice again")
@@ -571,9 +571,7 @@ class Hopper:
                     self.github.api("PUT", f"/pulls/{state.pull}/merge", sha=state.heads[-1], merge_method="squash",
                                     commit_title=f"{self.title(piece)} (#{state.pull})", commit_message=text)
                     break
-            except Lost:  # it may have merged it, and only the answer is gone: `drive` looks
-                raise
-            except Stop as e:
+            except Refused as e:
                 why = e
         else:
             raise Stop(f"GitHub refuses it: {why}")

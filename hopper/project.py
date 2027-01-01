@@ -10,7 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from hopper import walls
-from hopper.log import Lost, Stop, is_amount, locked
+from hopper.log import Lost, Refused, Stop, is_amount, locked
 
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
 CHECK = ("servo", "servo-tests-and-rules")  # what the job of servo's check can be called: servo's decision 0057
@@ -297,7 +297,7 @@ class GitHub:
         done = run(*gh_command(), *args, **more)
         if done.returncode:
             lost = re.search(r'^((Get|Post|Put|Patch) "https?:|error connecting to )', done.stderr, re.M)  # else GitHub has answered
-            raise (Lost if lost else Stop)(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
+            raise (Lost if lost else Refused)(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
         return done.stdout
 
     def api(self, method, path="", **data):

@@ -620,3 +620,35 @@ if path.endswith("/pulls/1") and len((here / "again").read_text() if (here / "ag
 """)
     ready.run()
     assert ready.events("ready") and not ready.events("waits") and len(ready.lines()) == 1
+
+
+def test_the_next_worker_gets_the_reasons_though_one_call_for_them_is_lost(ready):
+    (ready.bin / "job.log").write_text(REFUSED)
+    ready.gh(ONE_FAILS + f"""
+if "jobs/41/logs" in path and not (here / "once").exists():
+    (here / "once").touch()
+    sys.exit({GONE!r})
+""")
+    ready.act(TWO)
+    ready.run()
+    assert "NOT KNOWN whether tests/test_b.py fails" in ready.lines()[1]["prompt"] and len(ready.lines()) == 2
+    assert len(ready.events("failed")) == 1 and ready.events("ready")
+
+
+def test_the_one_look_of_a_later_run_is_taken_again_if_it_is_lost(ready):
+    ready.gh("if 'check-runs' in path: answer['check_runs'] = []")
+    ready.run()
+    ready.gh(f"if 'check-runs' in path and not (here / 'once').exists(): (here / 'once').touch(); sys.exit({GONE!r})")
+    ready.run()
+    assert (ready.bin / "once").exists() and ready.events("ready") and len(ready.events("waits")) == 1
+
+
+def test_who_has_not_waited_for_the_job_yet_still_does(ready):
+    """GitHub was gone for longer, and that is no hour of waiting for a job that runs."""
+    ready.gh(f"if path.endswith('/pulls/1'): sys.exit({GONE!r})")
+    ready.run()
+    assert GONE in ready.events("waits")[0]["reason"]
+    before = sum("check-runs" in c[1] for c in ready.github["calls"])
+    ready.gh(f"if 'check-runs' in path and sum('check-runs' in c[1] for c in data['calls']) < {before + 3}: " + RED % None)
+    ready.run()
+    assert ready.events("ready") and len(ready.events("waits")) == 1
