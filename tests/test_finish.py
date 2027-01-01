@@ -425,15 +425,15 @@ def test_merge_is_read_when_it_is_needed(ready, before, after, merged):
 
 
 # 8. No job, or one that doesn't end.
-def test_half_an_hour():
-    assert hopper.run.PAUSE * hopper.run.POLLS == 1800
+def test_an_hour():
+    assert hopper.run.PAUSE * hopper.run.POLLS == 3600
 
 
 @pytest.mark.parametrize("runs", ["[]", "[{**answer['check_runs'][0], 'conclusion': None}]"])
 def test_a_job_that_does_not_end_is_neither_pass_nor_failure(ready, runs):
     ready.gh(f"if 'check-runs' in path: answer['check_runs'] = {runs}")
     out = ready.run()
-    assert "30 minutes" in out and "001-01: not finished" in out
+    assert "60 minutes" in out and "001-01: not finished" in out
     assert not ready.events("failed", "checked") and not reviews(ready) and ready.github["pulls"][0]["draft"]
     ready.gh("")
     ready.run()
@@ -447,7 +447,7 @@ ENDINGS = ["cancelled", "timed_out", "action_required", "startup_failure", "skip
 def test_a_job_that_ended_without_a_verdict_is_not_waited_for(ready, how):
     ready.gh("if 'check-runs' in path: " + RED % how + "\nif path.endswith('/rerun'): refuse('no')")  # some are asked to run again (006-03)
     out = ready.run()
-    assert f"the job `servo` ended as `{how}`" in out and "start it again on GitHub, then `hopper run`" in out and "30 minutes" not in out
+    assert f"the job `servo` ended as `{how}`" in out and "start it again on GitHub, then `hopper run`" in out and "60 minutes" not in out
     assert sum("check-runs" in c[1] for c in ready.github["calls"]) == 1
     assert "goes on when that is done" in ready.run("status")
     assert not ready.events("failed", "checked") and not reviews(ready) and ready.github["pulls"][0]["draft"]
@@ -486,7 +486,7 @@ if "mergeable_state" in answer and pull["number"] == 1: answer["mergeable_state"
     assert asked() == before + 1 and len(ready.lines()) == 2
 
 
-def test_after_half_an_hour_a_later_run_asks_once(ready):
+def test_after_an_hour_a_later_run_asks_once(ready):
     ready.gh("if 'check-runs' in path: answer['check_runs'] = []")
     ready.run()
     before = len(ready.github["calls"])
@@ -549,3 +549,106 @@ def test_public_leaves_what_is_no_path_of_this_computer():
         assert hopper.run.public(text) == text
     assert hopper.run.public("/Users/bob/x and docs/a.md:3") == "(a path) and docs/a.md:3"
     assert hopper.run.public("/Users/bob/x.py docs/a.md:3") == "(a path) docs/a.md:3"
+
+
+# GitHub can't be reached for a moment. These are the words of `gh` for it, and git's are made by a program that fails in the place of its own.
+GONE = """Get "https://api.github.com/repos/bob/shop/pulls/1": dial tcp 192.0.2.1:443: connect: operation timed out"""
+NO_NAME = "error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com"
+
+
+@pytest.mark.parametrize("when", ["asked", "answered"])
+@pytest.mark.parametrize("n", range(3, 16))
+def test_a_moment_without_github_ends_no_run(ready, n, when):
+    """One call fails: GitHub never got it, or did what it says and the answer is lost."""
+    ready.setting(merge="auto")
+    lose = f"\nif len(data['calls']) == {n}: sys.exit({GONE if n % 2 else NO_NAME!r})\n"
+    if when == "asked":
+        ready.gh(lose)
+    else:
+        with (ready.bin / "gh").open("a") as f:
+            f.write(lose)
+    ready.run()
+    assert not ready.events("waits") and len(ready.events("merged")) == 1
+    assert len(ready.lines()) == len(reviews(ready)) == len(ready.github["pulls"]) == 1
+
+
+def loses(world, service):
+    """The next time that git asks the remote for this after the file `lose` was made, there is no answer."""
+    trap = world.tmp / service
+    trap.write_text(f"#!/bin/sh\nif rm '{world.bin}/lose' 2>/dev/null; then exit 1; fi\nexec git {service} \"$@\"\n")
+    trap.chmod(0o755)
+    git("config", f"remote.origin.{service.replace('-', '')}", str(trap), cwd=world.work)
+
+
+def test_a_moment_without_the_remote_ends_no_run_either(ready):
+    loses(ready, "upload-pack")
+    ready.servo("if 'review' in given: (here / 'lose').touch()")
+    ready.run()
+    assert not (ready.bin / "lose").exists() and not ready.events("waits") and ready.events("ready") and len(reviews(ready)) == 1
+
+
+def test_nor_as_it_pushes(ready):
+    loses(ready, "receive-pack")
+    ready.gh("if 'pulls?head' in path and not (here / 'once').exists(): (here / 'once').touch(); (here / 'lose').touch()")
+    ready.run()
+    assert not (ready.bin / "lose").exists() and not ready.events("waits") and ready.events("ready")
+    assert len(ready.lines()) == len(ready.github["pulls"]) == 1
+
+
+@pytest.mark.parametrize("why,asked", [(GONE, 5), ("gh: Not Found (HTTP 404)", 1)])
+def test_github_is_asked_five_times_and_what_it_refuses_once(ready, why, asked):
+    ready.servo("if 'review' in given: (here / 'reviewed').touch()")
+    ready.gh(f"""
+if path.endswith("/pulls/1") and (here / "reviewed").exists():
+    (here / "asked").open("a").write("x")
+    sys.exit({why!r})
+""")
+    ready.run()
+    assert (ready.bin / "asked").read_text()[:-1] == "x" * asked  # once more at the end, to say how things are
+    assert why in ready.events("waits")[0]["reason"] and not ready.events("ready")
+    ready.gh("")
+    ready.run()
+    assert ready.events("ready") and len(ready.lines()) == len(reviews(ready)) == 1
+
+
+def test_only_times_in_a_row_count(ready):
+    ready.gh(f"""
+if "check-runs" in path or method == "READY": (here / "again").unlink(missing_ok=True)
+if path.endswith("/pulls/1") and len((here / "again").read_text() if (here / "again").exists() else "") < 4:
+    (here / "again").open("a").write("x")
+    sys.exit({GONE!r})
+""")
+    ready.run()
+    assert ready.events("ready") and not ready.events("waits") and len(ready.lines()) == 1
+
+
+def test_the_next_worker_gets_the_reasons_though_one_call_for_them_is_lost(ready):
+    (ready.bin / "job.log").write_text(REFUSED)
+    ready.gh(ONE_FAILS + f"""
+if "jobs/41/logs" in path and not (here / "once").exists():
+    (here / "once").touch()
+    sys.exit({GONE!r})
+""")
+    ready.act(TWO)
+    ready.run()
+    assert "NOT KNOWN whether tests/test_b.py fails" in ready.lines()[1]["prompt"] and len(ready.lines()) == 2
+    assert len(ready.events("failed")) == 1 and ready.events("ready")
+
+
+def test_the_one_look_of_a_later_run_is_taken_again_if_it_is_lost(ready):
+    ready.gh("if 'check-runs' in path: answer['check_runs'] = []")
+    ready.run()
+    ready.gh(f"if 'check-runs' in path and not (here / 'once').exists(): (here / 'once').touch(); sys.exit({GONE!r})")
+    ready.run()
+    assert (ready.bin / "once").exists() and ready.events("ready") and len(ready.events("waits")) == 1
+
+
+def test_who_has_not_waited_for_the_job_yet_still_does(ready):
+    """GitHub was gone for longer, and that is no hour of waiting for a job that runs."""
+    ready.gh(f"if path.endswith('/pulls/1'): sys.exit({GONE!r})")
+    ready.run()
+    assert GONE in ready.events("waits")[0]["reason"]
+    before = sum("check-runs" in c[1] for c in ready.github["calls"])
+    ready.gh(f"if 'check-runs' in path and sum('check-runs' in c[1] for c in data['calls']) < {before + 3}: " + RED % None)
+    ready.run()
+    assert ready.events("ready") and len(ready.events("waits")) == 1

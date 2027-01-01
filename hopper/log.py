@@ -23,6 +23,14 @@ class Stop(Exception):
     code = 2
 
 
+class Lost(Stop):
+    """GitHub can't be reached. It may be back in a moment, and `drive` takes the step again."""
+
+
+class Refused(Stop):
+    """GitHub has answered, and didn't do what was asked."""
+
+
 class NotStarted(Stop):
     """No worker or review ran, nothing was spent, and no other slice would do better."""
 
