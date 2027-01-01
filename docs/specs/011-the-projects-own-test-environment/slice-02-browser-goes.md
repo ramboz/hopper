@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_011_02.py
 needs: [011-01]
 ---
@@ -36,3 +36,11 @@ With all test files at once, `browser` failed 78 of these tests: it allows six a
 - `tests/test_browser.py` has a few things that stay: helpers that `tests/test_beside.py` takes from it, and the tests of `bench/walls/browser_probe.py`, which `--command` needs.
 - `python3 bench/walls/run.py --command PATH` has to end with 0 on a Mac, as the bench changes.
 - The owner took the tests of [008-01](../008-a-browser/slice-01-browser.md) away with this plan, as they hold what goes here. `tests/test_browser.py` covers the old browser until then.
+
+**Built on 2026-12-31,** in a session on a Mac.
+- **`--no-sandbox` is always added by the script.** Without it Chrome ends at once, as it can't set up its own walls inside these. The project of criterion 1 didn't show that, as its tests set the option themselves. The acceptance test forbade the option, and the
+  owner corrected it. hopper's own test holds it too. Tried in the real walls with a real browser: a page opened with and without the option in the test's own list.
+- **`"browser": null` is refused too.** It meant "no browser" before.
+- **The bench lost seven attempts:** three options that hopper's helper refused, and four that a command may do. Its result of this day is in its [README](../../../bench/walls/README.md).
+- **A script that is killed hard leaves its browsers behind,** if it runs without hopper. With hopper, the watcher ends them.
+- `hopper/` has 1,642 lines, so the limit is 1,650.

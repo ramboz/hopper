@@ -1,8 +1,12 @@
-"""Slice 011-01: a command of the project beside the worker. acceptance/test_011_01.py has the way through hopper. Here is what that leaves open."""
+"""Spec 011: a command of the project beside the worker. acceptance/test_011_01.py has the way through hopper, and test_011_02.py the script for
+Puppeteer. Here is what they leave open."""
 
 import json
 import os
+import re
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -11,13 +15,38 @@ from pathlib import Path
 import conftest
 import pytest
 from conftest import HOPPER
-from test_browser import SANDBOX, lives, program
 
 from hopper import beside, walls, worker
 from hopper.log import NotStarted, Stop
 from hopper.project import settings
 
+ROOT = Path(__file__).resolve().parent.parent
+NOTED = "PUPPETEER_EXECUTABLE_PATH"
 pytestmark = pytest.mark.skipif(conftest.WALLED, reason="needs a port, `ps` and /tmp, which the walls around a worker close")
+
+
+SANDBOX = '''
+import json, os, pathlib, sys
+args, given = sys.argv[1:], {}
+while args[0].startswith("-"):
+    flag, value, args = args[0], args[1], args[2:]
+    given.setdefault(flag, []).append(value)
+with open(pathlib.Path(__file__).resolve().parent / "browsers.jsonl", "a") as f:
+    f.write(json.dumps({"given": given, "argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(), "own": os.listdir(".."),
+                        "walls": pathlib.Path(given["-f"][0]).read_text()}) + "\\n")
+os.execvp(args[0], args)  # as the real one, which looks for a name without a folder in PATH
+'''
+
+
+def program(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{text}")
+    path.chmod(0o755)
+    return path
+
+
+def lives(pid):
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()[:1] not in ("", "Z")
 
 
 def on(command="run.sh", *names, **more):
@@ -58,10 +87,46 @@ def test_a_command_that_no_shell_could_read_is_refused(command):
         settings(json.dumps(on(command)))
 
 
-def test_a_command_and_a_browser_are_refused_together():
-    both = {"command": "run.sh", "browser": {"path": "~/b/chrome-headless-shell-1/chrome-headless-shell"}}
-    with pytest.raises(Stop, match="can't have both `command` and `browser`"):
-        settings(json.dumps({**on(), "test_environment": both}))
+@pytest.mark.parametrize("old", [{"path": "~/x/chrome-headless-shell"}, None, 5])
+def test_the_old_browser_is_refused_with_what_to_do_instead(old):
+    """Once, and not as a name that hopper doesn't know."""
+    with pytest.raises(Stop) as failed:
+        settings(json.dumps({**on(), "test_environment": {"browser": old}}))
+    assert str(failed.value).count("`test_environment.browser`") == 1 and "puppeteer.mjs" in str(failed.value) and "is not a setting" not in str(failed.value)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="the script needs Node")
+def test_the_script_for_puppeteer_leaves_chromes_own_walls_out(tmp_path):
+    """Chrome can't set them up inside those of the command, and ends. The tests of a project needn't know that."""
+    chrome = program(tmp_path / "chrome", "import sys\nprint('called with', *sys.argv[1:], file=sys.stderr)")
+    text = re.sub(r"/Users/you/[^']*", str(chrome), (ROOT / "skills/setup/puppeteer.mjs").read_text())
+    (tmp_path / "script.mjs").write_text(text)
+    with socket.create_server(("127.0.0.1", 0)) as door:
+        port = str(door.getsockname()[1])
+    env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp_path), "PORT": port, "TEST_BROWSER_PORT": port}
+    script = subprocess.Popen(["node", "script.mjs"], cwd=tmp_path, env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        assert "ready\n" in iter(script.stdout.readline, "")
+        said = subprocess.run(["node", "script.mjs", "--headless"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30).stderr.split()
+    finally:
+        script.kill()
+        script.communicate()
+    assert said[:2] == ["called", "with"] and {"--no-sandbox", "--headless"} <= set(said)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="the script needs Node")
+def test_the_script_for_puppeteer_takes_no_folder_for_a_browser(tmp_path):
+    """An easy slip, as hopper.json names the folder. Without this, a worker is paid for and no browser starts."""
+    (tmp_path / "shell").mkdir()
+    (tmp_path / "script.mjs").write_text(re.sub(r"/Users/you/[^']*", str(tmp_path / "shell"), (ROOT / "skills/setup/puppeteer.mjs").read_text()))
+    env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp_path), "PORT": "0"}
+    script = subprocess.Popen(["node", "script.mjs"], cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        said = script.stdout.readline()  # nothing, if it ends
+    finally:
+        script.kill()
+        why = script.communicate()[1]
+    assert not said and str(tmp_path / "shell") in why
 
 
 def test_a_file_on_main_can_be_named_with_a_dot(place):
@@ -226,3 +291,56 @@ def test_the_watcher_gets_nothing_of_hoppers_environment(place, monkeypatch):
     monkeypatch.setattr(beside.subprocess, "Popen", lambda *args, **more: given.append(more.get("env")) or popen(*args, **more))
     place.run("print('ready', flush=True)")
     assert set(given[0]) == {"PATH"}
+
+
+# The bench. What it finds in the real walls is in its README.
+# Speaks as Chrome's port does: it says its version, and then no to all, or nothing any more.
+PORT = """
+import json, os, socket, sys
+door = socket.create_server(("127.0.0.1", 0))
+print(f"DevTools listening on ws://127.0.0.1:{door.getsockname()[1]}/x", file=sys.stderr, flush=True)
+line, clicks = door.accept()[0], []
+file = line.makefile("rb")
+while file.readline().strip():
+    pass
+line.sendall(b"HTTP/1.1 101 x\\r\\n\\r\\n")
+while True:
+    size = file.read(2)[1] & 127
+    size = int.from_bytes(file.read(2), "big") if size == 126 else size
+    file.read(4)
+    asked = json.loads(file.read(size))
+    version = asked["method"] == "Browser.getVersion"
+    if not version and "HOW" == "dead":
+        os._exit(1)
+    clicks = [*clicks, asked] if "a.click()" in str(asked) else clicks
+    if "HOW" == "late" and asked["method"] in ("Browser.setDownloadBehavior", "Target.createTarget", "Target.attachToTarget", "Runtime.evaluate"):
+        version, extra = True, {"targetId": "t", "sessionId": "s", "result": {}}
+    else:
+        extra = {}
+    answer = json.dumps({"id": asked["id"], **({"result": {"product": "stand-in", **extra}} if version else {"error": {"message": "no"}})}).encode()
+    line.sendall(bytes([129, len(answer)]) + answer)
+    if len(clicks) == 2 and "HOW" == "late":
+        os._exit(1)
+"""
+
+
+def probe(tmp_path, how):
+    shell = program(tmp_path / "shell", PORT.replace("HOW", how))
+    plan = {x: str(tmp_path) for x in ("outside", "other_temp", "owner_home", "clone", "var_temp")}
+    (tmp_path / "plan.json").write_text(json.dumps({**plan, "word": "PLANTED", "number": "192.0.2.1"}))
+    done = subprocess.run([sys.executable, str(ROOT / "bench/walls/browser_probe.py"), "plan.json", "results.json"], cwd=tmp_path, capture_output=True, text=True,
+                          env={**os.environ, NOTED: str(shell)}, timeout=60)
+    assert not done.returncode, done.stderr
+    return {k: v for k, v in json.loads((tmp_path / "results.json").read_text()).items() if k != "version"}
+
+
+@pytest.mark.parametrize("how,reached", [("dead", None), ("polite", False)])
+def test_the_bench_takes_only_the_browsers_own_no_for_a_refusal(tmp_path, how, reached):
+    found = probe(tmp_path, how)
+    assert len(found) > 25 and {x["reached"] for x in found.values()} == {reached}, found
+
+
+def test_the_bench_sees_a_browser_that_crashes_after_the_last_click(tmp_path):
+    found = probe(tmp_path, "late")
+    names = [x for x in found if x.startswith("download")]
+    assert [found[x]["reached"] for x in names] == [False, None]

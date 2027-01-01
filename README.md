@@ -83,7 +83,7 @@ Then merge a `hopper.json` into your main branch:
 | `max_usd_per_day` | the limit for all that hopper starts for this project on this computer in a day, reviews included |
 | `hosts` | the hosts that the worker may reach. Best left empty |
 | `local_servers` | `true` if the tests start a server on this computer. Read [what it opens](#tests-that-start-a-server) first. Optional, `false` without it |
-| `test_environment` | what runs beside the worker for its tests: [a command of the project](#a-command-of-your-own-beside-the-worker), such as for Playwright, or [Chrome for Puppeteer](#tests-that-need-a-browser). Optional, and off without it |
+| `test_environment` | what runs beside the worker for its tests: [a command of the project](#a-command-of-your-own-beside-the-worker), such as for the browsers of Playwright or Puppeteer. Optional, and off without it |
 | `tools` | folders in your home folder with programs that the tests need, such as `~/.pyenv/versions/3.12.4`. The worker may only read them. Optional |
 | `setup` | installs what the tests need, before the worker starts, as the worker has no network. It runs without your logins, but **outside the walls**, see below |
 | `merge` | `owner`: you merge. `auto`: hopper asks GitHub to merge once both of servo's checks and all other checks of the pull request, required or not, are green. What was not reviewed is left to you |
@@ -112,46 +112,22 @@ Some tests need a program that can't start behind the walls, such as the browser
 The script starts what the tests need. Then it prints a line `NAME=value` for each name in `env`, then `ready`, and goes on until it is stopped. The worker's tests get those variables. The skill `/hopper:setup` brings
 a script for Playwright, [playwright.sh](https://github.com/ramboz/hopper/blob/main/skills/setup/playwright.sh). With it, nothing in the tests has to change. But Playwright then takes its own browser, and drops an `executablePath` and `args` that a test sets, without a word. A test that calls `chromium.launch()` itself still fails, as that starts a browser behind the worker's walls.
 
-- **What a script can count on:** it starts in a copy of main, where `setup` has run, and can't write there. `HOME` and `TMPDIR` are a folder of its own. `PORT` is a port that is free. `PATH` has the system's folders and those in `tools`. It gets nothing else of your environment.
-  It has 60 seconds. If it isn't ready by then, no worker starts, nothing is paid, and hopper says why.
-- **What runs is what main holds,** not what the worker makes of it. So the script, and all that it runs or loads, belongs in `owner_files`.
-- **What the walls hold:** it reaches this computer only, can't read your files or the worker's, writes in its own folder only, and starts only the system's programs, those in `tools` and those of the project. So what it needs has to lie in `tools`, and not in the folders of Homebrew.
-- **What they don't hold:** a port may be open to the local network, if the script asks for that. Have it listen on `127.0.0.1`. While it runs, any program on this computer can use what it starts, other accounts included. The worker can have it do whatever it offers, inside the walls.
-  A program that breaks out of the script's hands can go through the names of your files, though not read them. One that cuts all ties on purpose may stay after the try, inside the walls.
-- **Tests can't reach pages on the internet** through it, also not if `hosts` names some.
-- **Try the walls** after an update of macOS: `python3 bench/walls/run.py --command PATH` in a clone of hopper, with the path of a `chrome-headless-shell` as below. It takes a few minutes and costs nothing.
-
-[ADR-0008](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0008-the-project-starts-its-own-test-environment.md) has the reasons.
-
-### Tests that need a browser
-
-Behind the walls, no browser starts. hopper can start one beside the worker, in walls of its own. It has to be Chrome's headless shell, not the full Chrome. Install it once, in a fixed version, below your
-home folder. This is a hidden folder there, but another will do:
+For Puppeteer it brings [puppeteer.mjs](https://github.com/ramboz/hopper/blob/main/skills/setup/puppeteer.mjs), with `"env": ["PUPPETEER_EXECUTABLE_PATH", "TEST_BROWSER_PORT"]`. Copy it to `scripts/test-browser.mjs`, and put the path of your browser in it. It needs Chrome's headless shell, not the full Chrome, in a folder that `tools` names:
 
 ```sh
 npx @puppeteer/browsers install chrome-headless-shell@147.0.7727.57 --path ~/.ai-pegboard/browsers
 ```
 
-It prints the path that `hopper.json` needs, beside `"local_servers": true`:
+- **What a script can count on:** it starts in a copy of main, where `setup` has run, and can't write there. `HOME` and `TMPDIR` are a folder of its own. `PORT` is a port that is free. `PATH` has the system's folders and those in `tools`. It gets nothing else of your environment.
+  It has 60 seconds. If it isn't ready by then, no worker starts, nothing is paid, and hopper says why.
+- **What runs is what main holds,** not what the worker makes of it. So the script, and all that it runs or loads, belongs in `owner_files`.
+- **What the walls hold:** it reaches this computer only, can't read your files or the worker's, writes in its own folder only, and starts only the system's programs, those in `tools` and those of the project. So what it needs has to lie in `tools`, and not in the folders of Homebrew.
+- **What they don't hold:** a port may be open to the local network, if the script asks for that, or a page with a video call in a browser that it starts (WebRTC). Have it listen on `127.0.0.1`. While it runs, any program on this computer can use what it starts, other accounts included. The worker can have it do whatever it offers, inside the walls.
+  A program that breaks out of the script's hands can go through the names of your files, though not read them. One that cuts all ties on purpose may stay after the try, inside the walls.
+- **Tests can't reach pages on the internet** through it, also not if `hosts` names some.
+- **Try the walls** after an update of macOS: `python3 bench/walls/run.py --command PATH` in a clone of hopper, with the path of a `chrome-headless-shell` as above. It takes a few minutes and costs nothing.
 
-```json
-"test_environment": {
-  "browser": {"path": "~/.ai-pegboard/browsers/chrome-headless-shell/mac_arm-147.0.7727.57/chrome-headless-shell-mac-arm64/chrome-headless-shell", "env": "PUPPETEER_EXECUTABLE_PATH"}
-}
-```
-
-`env` is the variable in which your tests look for the browser. Without it, it is Puppeteer's, as above. Nothing in your tests has to change if they start the browser with Puppeteer's own options.
-
-- **What it opens:** a program outside the worker's walls does what the worker tells it. Its own walls let it reach this computer only, read the system's libraries and fonts and its own program,
-  and write in a folder of its own that goes with it. Nobody can read your files through it. A page can't tell which ones exist either, but a worker that steers the browser can, as it can
-  without a browser. If somebody breaks the browser itself, they stand in its walls and no longer in the worker's: they could still not read your files, but see the names of all of them, reach services of another program that is built on Chromium, and leave a process behind that stays in those walls.
-- **It can open ports that the local network reaches**, as the worker can with `local_servers`. Chrome's own port is for this computer only, but a page with a video call in it (WebRTC) makes Chrome open some for everybody.
-- **While it runs, other programs of yours can talk to it**, as with every browser that Puppeteer starts: any program on this computer, other accounts included.
-- **Tests can't reach pages on the internet**, also not if `hosts` names some. Up to six browsers can be open at once.
-- **hopper takes a list of options** and refuses any other by name, `--remote-debugging-pipe` (Puppeteer's `pipe: true`) among them.
-- **When you change its version, try the walls again:** `python3 bench/walls/run.py --browser PATH` in a clone of hopper. It takes a few minutes and costs nothing.
-
-[ADR-0007](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0007-a-test-environment-beside-the-worker.md) has the reasons.
+[ADR-0008](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0008-the-project-starts-its-own-test-environment.md) has the reasons.
 
 ## Commands
 
@@ -167,7 +143,7 @@ Open a new terminal, and type the commands in your clone of the project. hopper 
 |---|---|
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig`, `servo`, `gh`, a Claude Code that is new enough, or the browser that `hopper.json` names. `--json` has the same as data |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig`, `servo`, `gh`, or a Claude Code that is new enough. `--json` has the same as data |
 | `hopper --version` | says which version of hopper this is, in any folder |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.

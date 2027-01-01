@@ -64,24 +64,7 @@ A project may name a script that starts what its tests need ([ADR-0008](decision
 | open a port to the local network, or be used by any program on this computer | nothing, as with `local_servers` |
 | go through the names of your files, or stay after the try if it cuts all ties on purpose | nothing, but it stays in the walls |
 
-### The browser's walls
-
-A project may have a browser beside its worker ([ADR-0007](decisions/adr-0007-a-test-environment-beside-the-worker.md)), as none starts behind the worker's walls. hopper starts a helper for each try. The tests find
-a small script where they look for a browser. It asks the helper, over a local port and with a key of this try, and the helper starts the browser that `hopper.json` names. The browser
-ends when the script does, and all of it when the try or hopper does.
-
-| The browser must not | What stops it |
-|---|---|
-| reach another computer | its own `sandbox-exec` walls, which are closed unless something is named |
-| read or write your files, or the worker's | the same: it reads the system's libraries and fonts, its program and its own folder, and writes in that folder |
-| see your other programs, their environment or connections | the same: macOS leaves this open unless it is named, so all ways that we know of are |
-| go through the names of your files | nothing, once it is broken: Chrome doesn't start without the call that tells them. A page can't, and a worker can without a browser |
-| start another program, or use the Keychain or the clipboard | the same: only what lies in its program's folder, and only services with Chromium's name |
-| be started in another way | the helper takes options from a list, and chooses the port and the folder itself |
-| keep hopper from stopping the worker | the helper is a process of its own, and hopper ends it with the worker |
-| open a port that the local network reaches | nothing, as with `local_servers`. Chrome's own port is a local one, but a page with WebRTC makes it open others: in these walls, macOS doesn't tell the two apart |
-
-`bench/walls/` tries to break out, with planted secrets, also with `local_servers` on, with `--browser` from the browser too, and with `--command` from a project's command. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
+`bench/walls/` tries to break out, with planted secrets, also with `local_servers` on, and with `--command` from a project's command and a browser that it starts. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) has its last result.
 
 ## Files
 
@@ -101,7 +84,6 @@ ends when the script does, and all of it when the try or hopper does.
 | `hopper/worker.py` | the clone, running a worker and stopping all it started, taking its commits over |
 | `hopper/walls.py` | the command that starts a worker behind the walls |
 | `hopper/beside.py` | a command of the project beside a worker: its watcher and its walls |
-| `hopper/browser.py` | the browser beside a worker: its helper, its walls and the script in its place |
 | `hopper/log.py` | the log, the day's limit, and where a slice is |
 | `bench/walls/` | the attempts to break out |
 | `bench/lean/` | the comparison of 2026-12-25 that led to the lean version |
@@ -109,6 +91,6 @@ ends when the script does, and all of it when the try or hopper does.
 | `skills/`, `scripts/` | the skills `hopper` and `setup`, and the scripts that package and release |
 | `hosts/` | generated from `hopper/` and `skills/`; never edited by hand |
 
-Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1850 lines, without empty ones.
+Python 3.9 or later with only the standard library, plus `git`, `gh`, `claude` and `servo`. `hopper/` has at most 1650 lines, without empty ones.
 
 Which decisions hold is in [decisions.md](lean/decisions.md).

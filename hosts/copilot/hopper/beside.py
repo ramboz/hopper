@@ -23,7 +23,7 @@ from hopper.project import last_line
 
 PATIENCE, LONGEST = 60, 20_000  # seconds until it has to be ready, and the characters of a line, or of its errors, that are kept
 
-# As the browser's, with a little more: the system's small programs, the folders in `tools`, and the file that says what `localhost` is.
+# All that a script and Chromium need, found by leaving one thing out after another.
 WALLS = """(version 1)
 (deny default)
 ; macOS leaves these open unless they are named: other programs and their environment, the numbers that identify this Mac

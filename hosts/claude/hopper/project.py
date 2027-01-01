@@ -73,14 +73,9 @@ RULES = {
     "local_servers": (lambda v: type(v) is bool, "true or false"),
     "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
     "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
-    "test_environment": (lambda v: isinstance(v, dict), "an object with `command` or `browser`"),
+    "test_environment": (lambda v: isinstance(v, dict), "an object with `command`"),
 }
-SHELL = "chrome-headless-shell"  # so nobody opens a folder with other things in it to the browser
-BROWSER = {
-    "path": (lambda v: isinstance(v, str) and Path(v).name == SHELL and Path(v).parent.name.startswith(SHELL),
-             f"a file {SHELL}, in a folder whose name begins with that too"),
-    "env": (lambda v: _name(v), "a name in capital letters that hopper doesn't set itself"),
-}
+SCRIPT = "https://github.com/ramboz/hopper/blob/main/skills/setup/puppeteer.mjs"
 
 
 # Those reach Claude Code itself, which runs outside the walls
@@ -99,7 +94,6 @@ def _name(value):
 
 
 KINDS = {
-    "browser": (lambda v: v is None or isinstance(v, dict), "an object with `path`"),
     "command": (lambda v: v is None or isinstance(v, str) and _command(v), "a command"),
     "env": (lambda v: v is None or isinstance(v, list) and all(_name(x) and not STEERS.fullmatch(x) for x in v),
             "a list of names in capital letters that hopper doesn't set itself, and that steer no program"),
@@ -120,14 +114,12 @@ def settings(text, branch="main"):
     if isinstance(found["escalate"], dict):
         wrong += _wrong(found["escalate"], {k: RULES[k] for k in ("model", "max_usd")}, "escalate.")
     kinds = found["test_environment"]
-    if isinstance(kinds, dict):  # what may run beside a worker: ADR-0007 and 0008
-        wrong += _wrong(kinds, KINDS, "test_environment.")
-        if isinstance(kinds.get("browser"), dict):
-            kinds["browser"].setdefault("env", "PUPPETEER_EXECUTABLE_PATH")
-            wrong += _wrong(kinds["browser"], BROWSER, "test_environment.browser.")
-        named = [x for x in ("browser", "command") if kinds.get(x)]
-        wrong += [f"`test_environment.{x}` needs `local_servers`: true" for x in named if found["local_servers"] is not True]
-        wrong += ["`test_environment` can't have both `command` and `browser`"] * (len(named) == 2)
+    if isinstance(kinds, dict):  # what may run beside a worker: ADR-0008
+        if "browser" in kinds:
+            wrong.append(f"`test_environment.browser` is gone: use a `command` that starts the browser, such as {SCRIPT}")
+        wrong += _wrong({k: v for k, v in kinds.items() if k != "browser"}, KINDS, "test_environment.")
+        if kinds.get("command") and found["local_servers"] is not True:
+            wrong.append("`test_environment.command` needs `local_servers`: true")
     if wrong:
         raise Stop(f"hopper.json on {branch}: {', '.join(wrong)}")
     return found
