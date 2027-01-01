@@ -2,7 +2,6 @@
 The slice says what these can't show."""
 
 import json
-import os
 import re
 import shutil
 import subprocess
