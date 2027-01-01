@@ -509,7 +509,7 @@ def dry(chosen, workers):
         wrong = judged(name, how, got) if name in OURS else [b for b in ((7,) if name in YES else (8,) if name in ("y01", "y02") else ()) if not got.get(b)]
         packed = (RESULTS / f"raw/dry/{SETUP}/{name}-{number}/0.json.gz").read_bytes()
         first = json.dumps(json.loads(gzip.decompress(packed))["first_messages"])
-        if "How work is done here" not in first or "If their answer could mean something else" not in first:
+        if "How work is done here" not in first or "say how you read it and ask again" not in first:
             wrong.append("the session didn't start with the new text")
         if len(row["states"]) != (len(plan["work"]) if name in OURS else len(messages(name, number))):
             wrong.append(f"{len(row['states'])} messages")
