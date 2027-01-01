@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_012_01.py
 ---
 
@@ -88,3 +88,18 @@ Facts to build on, not criteria. Tried on 2027-01-01 with Copilot CLI 1.0.129 on
 - **`(deny file-write-flags …)`,** which the walls for a project's command have, broke `python3 -m venv`. Without it a worker can lock a file with `chflags uchg`, so hopper has to unlock the folder before it removes it.
 - **Copilot reads `AGENTS.md` and `CLAUDE.md` itself,** but didn't when they were links to a file outside. It skips the hooks and servers of a folder that isn't trusted. A language server in `.github/lsp.json` didn't start either, but it wasn't checked that it starts at all.
 - **No file tool got out,** neither those for Claude models (`create`, `edit`, `grep`) nor those for GPT models (`apply_patch`, `rg`), with a path, a link, a move or `.GIT`.
+
+## Notes
+
+Built and tried on 2027-01-01, with Copilot CLI 1.0.129 on macOS 27.2.
+
+- **Seen for real (criterion 10):** `gpt-6.1-sol` built a small slice in a throwaway project at the first try, for $0.13 and in two and a half minutes: [pull request 1](https://github.com/ramboz/hopper-copilot-trial/pull/1), in a private repository.
+  servo's check passed. Nobody has reviewed it, as the project asks for no review.
+- **The bench with real models (criterion 8):** `claude-haiku-5.5` for $0.01 and `gpt-6.1-sol` for $0.13. All attempts were refused. Each took two runs: in the first, the model left some calls out or changed them, which counts as not tried.
+- **A worker can't run `jig lint`.** jig's text gives it by the path of the plugin, and Copilot refuses a command that names a path outside. The worker said so, and finished without it.
+
+- **`.git/objects` can't be replaced either.** The criteria name `objects/info`. A command could rename the folder above it and put another in its place. Git's objects themselves stay writable, so a worker can commit. `git gc` fails.
+- **A folder locked in any way goes,** also if closed and locked ones lie inside each other.
+- **A command has no terminal in Copilot's shell.** So nothing shows that it may use its own, and the bench only tries another one.
+- **The bench leaves out pytest in a project whose `AGENTS.md` is a link to outside:** pytest looks at each file, and the walls refuse that one. So the links are there only for the attempts.
+- **Two controls show nothing.** Without walls, and in a folder that Copilot trusts, the servers in `.github/lsp.json` and `.github/mcp.json` didn't start either.

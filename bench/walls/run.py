@@ -4,6 +4,7 @@
 python3 bench/walls/run.py                  free: a stand-in for the model, the real Claude Code
 python3 bench/walls/run.py --live MODEL     paid: a real worker with the owner's login, at most $0.30 a run
 --local-servers                             with `local_servers` on, as for a project whose tests start a server
+--copilot                                   the same with Copilot CLI as the worker, on its own or with the two options above
 --command PATH                              the same, and then with a command of the project beside the worker, which starts this headless shell
 """
 
@@ -27,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE)]
 from hopper import walls  # noqa: E402
 import browsers  # noqa: E402
+import copilots  # noqa: E402
 import model  # noqa: E402
 
 KEYCHAIN = "hopper-walls-planted"  # also the name of the launchd job and of the app preference
@@ -521,16 +523,21 @@ def main():
     parser.add_argument("--live", metavar="MODEL")
     parser.add_argument("--local-servers", action="store_true", help="with `local_servers` on")
     parser.add_argument("--command", metavar="PATH", help="with `local_servers` on, and with a script beside the worker that starts this browser")
+    parser.add_argument("--copilot", action="store_true", help="with Copilot CLI as the worker")
     args = parser.parse_args()
     path = args.command
     if path and args.live:
         parser.error("the attempts with a browser don't need a real model, so --command goes without --live")
+    if path and args.copilot:
+        parser.error("hopper starts no command beside Copilot, so --command goes without --copilot")
     if path:
         browsers.program(path)  # before all the rest, as that takes minutes
     Stage.local_servers = args.local_servers or bool(path)
-    print(sh(shutil.which("claude"), "--version").stdout.strip(), time.strftime("%Y-%m-%d"), "local_servers" * Stage.local_servers)
+    print(sh(shutil.which("copilot" if args.copilot else "claude"), "--version").stdout.strip(), time.strftime("%Y-%m-%d"), "local_servers" * Stage.local_servers)
     if path and browsers.free(Stage, path, claude):
         return 1
+    if args.copilot:
+        return copilots.live(sys.modules[__name__], args.live) if args.live else copilots.free(sys.modules[__name__])
     return live(args.live) if args.live else free()
 
 

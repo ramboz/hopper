@@ -74,6 +74,14 @@ def find_servo():
 def remove(place):
     run("chmod", "-R", "u+rwx", str(place))  # the worker may have closed some
     shutil.rmtree(place, ignore_errors=True)
+    for folder, names, files in os.walk(place):  # what is left, from above, as it may have locked some at each level
+        for path in (os.path.join(folder, x) for x in (*names, *files)):
+            with suppress(OSError):
+                if hasattr(os, "lchflags"):
+                    os.lchflags(path, 0)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+    shutil.rmtree(place, ignore_errors=True)
     if place.exists():
         print(f"hopper: could not remove {place}")
 

@@ -198,7 +198,7 @@ def test_skill_names_the_hosts_wake_recipe(src, tmp_path, host):
     others = [w for h, ws in RECIPES.items() if h != host for w in ws
               if w not in RECIPES[host]]
     assert not [w for w in others if w in text], others
-    assert "worker is always Claude Code" in text
+    assert "worker is the one that `hopper.json` names" in text
     assert "bin/hopper" in text
 
 

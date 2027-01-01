@@ -6,7 +6,7 @@ description: Have the approved slices of this project built with nobody present,
 # hopper: build approved slices
 
 hopper takes the first slice that is `ready` on the main branch of the remote, claims it by pushing the branch `hopper/<slice id>`, has
-Claude Code build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo-tests-and-rules`, or `servo` in an older project, and then has servo review it. If one of
+Claude Code, or Copilot CLI, build it in a walled-off clone, and opens a draft pull request. It waits for the check `servo-tests-and-rules`, or `servo` in an older project, and then has servo review it. If one of
 them fails, a second worker gets the reasons, and then a stronger model gets two tries if `hopper.json` names one in `escalate`. It merges only if
 `hopper.json` on main says so, and never changes the user's checkout.
 
@@ -15,7 +15,7 @@ them fails, a second worker gets the reasons, and then a stronger model gets two
 ```
 
 In place of `run`: `run --all` takes one slice after the other until none can be started. `status` costs nothing and changes nothing: what is claimed,
-stopped or stuck and why, what is next, what was spent today, and what is missing on the computer: macOS, the plugin, `servo`, `gh`, or a Claude Code that is new enough.
+stopped or stuck and why, what is next, what was spent today, and what is missing on the computer: macOS, the plugin, `servo`, `gh`, or a Claude Code or Copilot CLI that is new enough.
 
 {{CLI_NOTE}}
 
@@ -24,6 +24,8 @@ stopped or stuck and why, what is next, what was spent today, and what is missin
 - **The project needs** `hopper.json` and `servo.json` on its main branch. hopper says which one is missing or wrong. Don't write or change
   them unless the user asks. In Claude Code, the skill `setup` does it with them.
 - **`local_servers` in `hopper.json`** lets the worker open a port, and so reach all that listens on this computer. Don't turn it on unless the user asks for it.
+- **`"worker": "copilot"` in `hopper.json`** has Copilot CLI build in place of Claude Code, on the user's Copilot plan. It needs Copilot CLI 1.0.129 or later, logged in. Don't change it unless the user asks: more is at
+  stake, as Copilot's login is one for GitHub. The README of hopper says what differs.
 - **The computer needs** macOS, `git`, a `gh` that is logged in, Claude Code 2.1.326 or later with the plugin `jig`, version 3 or later (or `jig-lean`, its older name), and servo: the command `servo`
   in the `PATH`, or else the plugin `servo`, version 1 or later. `$HOPPER_SERVO` names another command for servo, `$HOPPER_GH` one for `gh`, and `$HOPPER_JIG` another folder for the plugin.
 - It first looks after pull requests that wait for the user: if none can be merged and one is behind main, it merges main into the first one and pays for a new review.
@@ -40,5 +42,5 @@ stopped or stuck and why, what is next, what was spent today, and what is missin
 
 {{WAKE}}
 
-The worker is always Claude Code on this computer, whatever wakes hopper. One wake is one slice, or what was left of an
+The worker is the one that `hopper.json` names, Claude Code or Copilot CLI on this computer, whatever wakes hopper. One wake is one slice, or what was left of an
 earlier one. Overlapping wakes are safe: a second run that reaches the same slice finds it claimed, and takes the next.

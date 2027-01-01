@@ -2,7 +2,7 @@
 
 > *hopper (noun): the funnel on a machine that feeds stock in at a steady rate.*
 
-hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code build it in a closed-off copy
+hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code or GitHub Copilot CLI build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
 **This is a beta.** The [releases](https://github.com/ramboz/hopper/releases) have the versions to install, and `main` may be ahead of them. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
@@ -77,6 +77,7 @@ Then merge a `hopper.json` into your main branch:
 
 | Key | Meaning |
 |---|---|
+| `worker` | who builds: `claude` or `copilot`. Optional, `claude` without it. [What differs with Copilot](#copilot-as-the-worker) |
 | `model` | the worker's model, by its full name |
 | `max_usd`, `minutes` | the cap for one try. A slice gets two |
 | `escalate` | a stronger `model` with a `max_usd` of its own, for two more tries if both have failed. Optional. It needs `"rounds": 4` in `review` of `servo.json`, a review for each try |
@@ -91,6 +92,29 @@ Then merge a `hopper.json` into your main branch:
 **Whatever `setup` runs belongs in `owner_files` of `servo.json`**: scripts, `package.json`, `pyproject.toml`, `setup.py`, a `Makefile`, the lockfile, and also `.venv` or
 `node_modules`, as a committed one would be run. It runs on your computer, as you, on what main holds, the merged work of earlier workers included. This matters most
 with `"merge": "auto"`, as then nobody has looked at that code. `-I` keeps Python from taking a `venv.py` or `pip.py` of the project for its own.
+
+### Copilot as the worker
+
+```json
+"worker": "copilot",
+"model": "gpt-6.1-sol",
+"max_usd": 1.5
+```
+
+Each slice is then built by GitHub Copilot CLI, with the plan of the account that is logged in there. You need version 1.0.129 or later in your `PATH`, and to have logged in once with `copilot`.
+If you installed it with npm, a worker has to find `node` too: if that lies in your home folder, name its folder in `tools`. Claude Code is then needed for servo's review, and for the plugins.
+
+- **The model** has to be one that Copilot offers you, by its full name. `auto` is refused, as nobody could say then what built a slice.
+- **The cost** is what Copilot reports: one credit is $0.01. `max_usd` is at least 0.30, as Copilot takes no lower limit. Near the limit, Copilot has the worker stop by itself. If the slice isn't done by then, the try has failed.
+- **The walls are hopper's own.** Copilot's sandbox would leave too much open. All commands of the worker, and the `git` that Copilot runs by itself, start behind them: they reach no other
+  computer, none of your files, and no login. Copilot's file tools run outside them. Only Copilot's own rules hold those to the clone.
+- **Before each try, hopper tests the walls** with the real Copilot and no model. That is free and takes about ten seconds. If something gets through, or if that isn't known, no worker starts.
+- **More is at stake than with Claude Code.** Copilot itself runs outside the walls, and its login is one for GitHub. If the worker got hold of it, it might do on GitHub what that login may do.
+- **Two things stay open:** a command can list the names of all files on your computer, and it can change `.claude/`, `.mcp.json` and `.github/` in the clone. hopper never pushes a change to those.
+- **What a worker meets:** Copilot refuses a command that names a path outside the clone, such as `/etc/hosts`, before it runs. The same command in a script runs, in the walls. So a worker can't run `jig lint` itself.
+- `hosts` and `test_environment` don't work with it yet, and `/hopper:setup` doesn't offer it: that tries your tests behind Claude Code's walls.
+
+`escalate` uses the same worker. [ADR-0010](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0010-a-worker-may-be-copilot.md) has the reasons.
 
 ### Tests that start a server
 
@@ -143,7 +167,7 @@ Open a new terminal, and type the commands in your clone of the project. hopper 
 |---|---|
 | `hopper run` | goes on with what was left, or builds the next slice |
 | `hopper run --all` | builds one after the other until nothing can be started |
-| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig`, `servo`, `gh`, or a Claude Code that is new enough. `--json` has the same as data |
+| `hopper status` | shows what is claimed, stopped or stuck and why, what is next, what was spent today, and what is missing on this computer: macOS, `jig`, `servo`, `gh`, or a Claude Code or Copilot that is new enough. `--json` has the same as data |
 | `hopper --version` | says which version of hopper this is, in any folder |
 
 The exit code is 0 when hopper did what it could, also if a slice is stuck, and 2 when it couldn't work: something isn't set up, no login, no network.
@@ -172,17 +196,17 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 
 ## Honest limits
 
-- **The walls are Claude Code's sandbox**, tried on macOS. They are not a separate machine.
-- **A worker can see the names of all files and folders on your computer**, which programs run, and the computer's serial number. Claude Code's sandbox leaves that open, and hopper can't close it. What is in the files stays
+- **The walls are Claude Code's sandbox**, or hopper's own [around Copilot](#copilot-as-the-worker), tried on macOS. They are not a separate machine.
+- **A worker can see the names of all files and folders on your computer**, which programs run, and the computer's serial number. Behind Copilot's walls it is only the names. Claude Code's sandbox leaves that open, and hopper can't close it. What is in the files stays
   closed, and so does what other programs were started with. A worker could put what it saw into a commit or the text of a pull request, or send it to one of your `hosts`.
 - **A worker can't open a port** unless `local_servers` is on, and then it can also reach all that listens on your computer.
 - **No browser starts behind the walls.** With `test_environment`, one runs beside the worker. No phone emulator works yet.
 - **Good tests are up to you.** What neither your tests nor the review notices gets through.
-- **The costs are those that Claude Code reports.** With a Claude plan that is an estimate, not a bill.
+- **The costs are those that Claude Code or Copilot reports.** With a Claude plan that is an estimate, not a bill.
 - **The limit per day counts one computer.** Two computers have a limit each.
 - **The work reaches GitHub before a person has seen it**, as a draft. In a public repo everyone can see it.
 - **Several projects in one repo aren't supported yet.** hopper reads slices from `docs/specs/` only, and ignores jig's `.jig/projects`.
-- **Only GitHub, only Claude Code as the worker, and only one repo at a time.**
+- **Only GitHub, only Claude Code or Copilot CLI as the worker, and only one repo at a time.**
 - **It doesn't wake up by itself.** A scheduler has to start it.
 
 ## Read more
@@ -195,6 +219,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 | [ADR-0005](docs/decisions/adr-0005-a-stronger-model-after-two-tries.md) | Why a stronger model gets the later tries |
 | [ADR-0006](docs/decisions/adr-0006-a-project-may-open-local-ports.md) | What it means to let workers open local ports |
 | [ADR-0007](docs/decisions/adr-0007-a-test-environment-beside-the-worker.md) | Why a browser runs beside the worker, and what else could |
+| [ADR-0010](docs/decisions/adr-0010-a-worker-may-be-copilot.md) | Why a worker may be Copilot, and why in walls of hopper's own |
 | [AGENTS.md](AGENTS.md) | How to work on hopper |
 
 License: [MIT](LICENSE).

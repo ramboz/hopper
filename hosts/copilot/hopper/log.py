@@ -2,7 +2,7 @@
 
 `what` is, in the order of a slice's way: `claim` (with `base`), or then `lost`; for each worker and review `start` (with `run`, `job`,
 `cap`, `until`, and for a worker `place` and `model`) and `end`; `taken` (with `head`; with `beside`, what ran beside the worker; with `text`, the worker's last
-message, or with `base` if it is main that was merged in), and `failed` if it can't go on; `pr` or `stopped` (with `pr`, `pull`); `checked`;
+message; with `near`, that it came near its limit; or with `base` if it is main that was merged in), and `failed` if it can't go on; `pr` or `stopped` (with `pr`, `pull`); `checked`;
 `reviewed`; and at last `ready`, `merged`, `closed` or `stuck`. A line that is there again, with `rerun`, says that GitHub was asked to
 run a commit's job once more: {commit: job}, with 0 for the job once hopper doesn't wait for a new one. `waits` says why it didn't go on. `ended` has no slice: it says why a whole
 run did. What a line lacks is None.
