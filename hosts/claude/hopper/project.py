@@ -10,7 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from hopper import walls
-from hopper.log import Stop, is_amount, locked
+from hopper.log import Lost, Refused, Stop, is_amount, locked
 
 SLICE = re.compile(r"docs/specs/(\d+)-[^/]+/slice-(\d+[a-z]?)-[^/]*\.md")
 CHECK = ("servo", "servo-tests-and-rules")  # what the job of servo's check can be called: servo's decision 0057
@@ -31,13 +31,13 @@ def last_line(text):
     return (text.strip() or "no reason given").splitlines()[-1]
 
 
-def git(*args, repo=None, closed=False, check=True, around=(), **more):
-    """Run git without hooks: as the owner, or with `closed` without any setting of theirs."""
+def git(*args, repo=None, closed=False, check=Stop, around=(), **more):
+    """Run git without hooks: as the owner, or with `closed` without any setting of theirs. `check` is what it raises if git fails."""
     env = {k: v for k, v in os.environ.items() if not (closed and k.startswith("GIT_"))}
     env.update(CLOSED if closed else {"GIT_TERMINAL_PROMPT": "0"}, **dict(around))
     done = run("git", *QUIET, *(["-c", "core.bare=true", f"--git-dir={repo}"] if repo else []), *args, env=env, **more)
     if check and done.returncode:
-        raise Stop(f"git {args[0]}: {last_line(done.stderr)}")
+        raise check(f"git {args[0]}: {last_line(done.stderr)}")
     return done.stdout if check else done
 
 
@@ -166,14 +166,14 @@ class Project:
 
     def read(self):
         with locked(self.home / "repo.lock"):
-            found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*").splitlines()]
+            found = [x.split("\t") for x in self.git("ls-remote", "--symref", "origin", "HEAD", CLAIMS + "*", check=Lost).splitlines()]
             self.claims = {name[len(CLAIMS):]: tip for tip, name in found if name.startswith(CLAIMS)}
             default = next((what[16:] for what, _ in found if what.startswith("ref: refs/heads/")), "")
             self.branch = os.environ.get("HOPPER_BRANCH") or default  # another one for a pilot
             if not self.branch or self.branch.startswith("hopper/"):  # those are the claims, and hopper pushes to them
                 raise Stop(f"{self.branch} is a claim, so $HOPPER_BRANCH can't name it" if self.branch else "origin has no default branch")
             self.git("fetch", "-q", "--no-tags", "--no-filter", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
-                     "origin", f"+refs/heads/{self.branch}:refs/heads/{self.branch}")
+                     "origin", f"+refs/heads/{self.branch}:refs/heads/{self.branch}", check=Lost)
             self.main = self.git("rev-parse", f"refs/heads/{self.branch}").strip()
         listed = (x.partition("\t") for x in self.git("ls-tree", "-r", "-z", self.main).split("\0") if x)
         self.files = {path: about.split()[2] for about, _, path in listed if about.startswith("100")}  # no links
@@ -247,7 +247,7 @@ class Project:
             if f":{ref}\t" in line:
                 self.claims.update({slice_id: what} if what and line[0] != "!" else {})
                 return line[0], line.split("\t")[2]
-        raise Stop(f"can't push hopper/{slice_id}: {last_line(done.stderr)}")
+        raise (Lost if slice_id in self.claims else Stop)(f"can't push hopper/{slice_id}: {last_line(done.stderr)}")  # a second claim would find the first
 
     def claim(self, slice_id, base):
         """Create the slice's branch. False if somebody else has: the server decides."""
@@ -296,7 +296,8 @@ class GitHub:
     def gh(self, *args, **more):
         done = run(*gh_command(), *args, **more)
         if done.returncode:
-            raise Stop(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
+            lost = re.search(r'^((Get|Post|Put|Patch) "https?:|error connecting to )', done.stderr, re.M)  # else GitHub has answered
+            raise (Lost if lost else Refused)(f"GitHub, {' '.join(args[:4])}: {last_line(done.stderr)}")
         return done.stdout
 
     def api(self, method, path="", **data):
