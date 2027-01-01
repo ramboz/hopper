@@ -112,7 +112,7 @@ Some tests need a program that can't start behind the walls, such as the browser
 The script starts what the tests need. Then it prints a line `NAME=value` for each name in `env`, then `ready`, and goes on until it is stopped. The worker's tests get those variables. The skill `/hopper:setup` brings
 a script for Playwright, [playwright.sh](https://github.com/ramboz/hopper/blob/main/skills/setup/playwright.sh). With it, nothing in the tests has to change. But Playwright then takes its own browser, and drops an `executablePath` and `args` that a test sets, without a word. A test that calls `chromium.launch()` itself still fails, as that starts a browser behind the worker's walls.
 
-For Puppeteer it brings [puppeteer.mjs](https://github.com/ramboz/hopper/blob/main/skills/setup/puppeteer.mjs), with `"env": ["PUPPETEER_EXECUTABLE_PATH", "TEST_BROWSER_PORT"]`. It needs Chrome's headless shell, not the full Chrome, in a folder that `tools` names:
+For Puppeteer it brings [puppeteer.mjs](https://github.com/ramboz/hopper/blob/main/skills/setup/puppeteer.mjs), with `"env": ["PUPPETEER_EXECUTABLE_PATH", "TEST_BROWSER_PORT"]`. Copy it to `scripts/test-browser.mjs`, and put the path of your browser in it. It needs Chrome's headless shell, not the full Chrome, in a folder that `tools` names:
 
 ```sh
 npx @puppeteer/browsers install chrome-headless-shell@147.0.7727.57 --path ~/.ai-pegboard/browsers

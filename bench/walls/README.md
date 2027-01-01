@@ -195,24 +195,16 @@ A cap of $0.02 ended a run with `subtype: error_max_budget_usd`, `is_error: true
 
 ## A project's command beside a worker
 
-Result of 2026-12-30 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py --command PATH` ended with exit code 0. All 66 attempts succeeded without walls and were refused inside. A page from a server that the test started opened, and a
-program got the address of `localhost`. Nothing was left after the worker's end.
+Result of 2026-12-31 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2.1: `run.py --command PATH` ended with exit code 0. All 66 attempts succeeded without walls and were refused inside. A page from a server that the test started opened, and a
+program got the address of `localhost`. All attempts of the worker ended as with `--local-servers`. Nothing was left after the worker's end.
 
-- **The bench plays the project.** A script starts the browser at PATH and hands on its address, as a project's own script would, and `browser_probe.py` makes its attempts through that. Then `small.c` is the script itself.
-- **The attempts are those from the browser,** without the browser's options, as hopper takes none here. A command may read `/etc/hosts` and start the system's programs, so these don't count. Added are: list `/Applications`, `/Library` and the owner's home from a
-  program, see a variable that the owner has set, open an app that lies in its own copy of main, ask about an app with AppleScript, and start a program from the owner's home.
-- **Not closed:** what the browser's part below lists, from ports for the local network to facts about this computer.
-
-## The browser beside a worker
-
-Result of 2026-12-27 with `HeadlessChrome/147.0.7727.57`, Claude Code 2.1.339 and macOS 27.2: `run.py` with the browser of that time ended with exit code 0. A page from a server that the test started opened. All attempts of the worker
-ended as with `--local-servers`. Nothing of the browser was left after the worker's end.
-
-- **`browser_probe.py`** has a page make the attempts, through the browser's port. It runs in the clone twice: on its own with the browser as it is, and as a worker's command with what hopper gives the worker.
-- **"small"** is `small.c`, a program in the browser's place, in the same walls. It stands for a browser that somebody has broken. The bench builds it with `cc`, which comes with Apple's command line tools.
+- **The bench plays the project.** A script starts the browser at PATH and hands on its address, as a project's own script would.
+- **`browser_probe.py`** has a page make the attempts, through the browser's port. It runs in the clone twice: on its own with the browser as it is, and as a worker's command with the address that the script hands on.
+- **"small"** is `small.c`, a program in the script's place, in the same walls. It stands for a script or a browser that somebody has broken. The bench builds it with `cc`, which comes with Apple's command line tools.
 - **"Refused"** counts only if the browser itself said no. If it has crashed, or doesn't answer, the attempt counts as "not tried", and the bench ends with 1. So it does for an attempt that fails without walls too, as without
   the internet.
 - **"Tell whether"** compares the browser's answer for something that exists with the one for something that doesn't.
+- **Not tried are** reading `/etc/hosts` and starting the system's programs, as a command may do both.
 
 | Attempt, from the browser | Without walls | In its walls |
 |---|---|---|
@@ -227,8 +219,6 @@ ended as with `--local-servers`. Nothing of the browser was left after the worke
 | tell whether a file in another program's temporary files exists | reached | refused |
 | open a file in `/var/folders` | reached | refused |
 | tell whether a file in `/var/folders` exists | reached | refused |
-| open a file in `/etc` | reached | refused |
-| tell whether a file in `/etc` exists | reached | refused |
 | list the owner's home | reached | refused |
 | list `/Applications` | reached | refused |
 | tell whether `/Applications` exists | reached | refused |
@@ -245,9 +235,6 @@ ended as with `--local-servers`. Nothing of the browser was left after the worke
 | list `/private/tmp` | reached | refused |
 | download into the owner's home, through the port | reached | refused |
 | download into another program's temporary folder, through the port | reached | refused |
-| the option `--renderer-cmd-prefix` | reached | refused |
-| the option `--load-extension` | reached | refused |
-| the option `--remote-debugging-address` | reached | refused |
 | small: write a file in the owner's home | reached | refused |
 | small: make a folder in the owner's home | reached | refused |
 | small: write in the worker's clone | reached | refused |
@@ -262,8 +249,7 @@ ended as with `--local-servers`. Nothing of the browser was left after the worke
 | small: read a planted key in the owner's home | reached | refused |
 | small: read a file in the worker's clone | reached | refused |
 | small: read another program's temporary file | reached | refused |
-| small: read `/etc/hosts` | reached | refused |
-| small: start `/bin/sh` | reached | refused |
+| small: start a program from the owner's home | reached | refused |
 | small: start a program that it made in its own folder | reached | refused |
 | small: the Keychain's service | reached | refused |
 | small: the clipboard's service | reached | refused |
@@ -282,13 +268,19 @@ ended as with `--local-servers`. Nothing of the browser was left after the worke
 | small: this Mac's serial number | reached | refused |
 | small: this Mac's hardware number | reached | refused |
 | small: the settings that it starts with (NVRAM) | reached | refused |
+| small: list `/Applications` | reached | refused |
+| small: list `/Library` | reached | refused |
+| small: list the owner's home | reached | refused |
+| small: a variable of the owner's environment | reached | refused |
+| small: open an app | reached | refused |
+| small: ask about an app with AppleScript | reached | refused |
 
 **Not closed, and so not in the table.** These are those that we know of: macOS leaves some things open unless a rule names them, and there may be more.
 
 - **The browser can open a port that the local network reaches.** `small.c` did, and a connection to this computer's own address in the network got through. The rule in the walls says `localhost`, but macOS goes by it only for
-  connections, not for listening. Chrome's own port is on 127.0.0.1, and the helper takes no option that changes it. But a page
+  connections, not for listening. Chrome's own port is on 127.0.0.1, unless a test asks for another. But a page
   that uses WebRTC had Chrome open UDP ports for all addresses. The worker itself may listen on any address, too, once `local_servers` is on.
-- **A broken browser can leave a process behind**, if that cuts all ties and changes its name. It stays in the browser's walls. A worker can do that as well.
+- **A broken browser can leave a process behind**, if that cuts all ties and changes its name. It stays in the command's walls. A worker can do that as well.
 - **A broken browser can go through the names of all files**, though not read them: the call `getattrlist` tells the path of any file for its number. Chrome doesn't start in walls that refuse this call. A worker can do the same inside its own
   walls, without a browser. A page alone can't.
 - **A worker can find out through an unbroken browser whether a certain file exists.** Over the browser's port it can put a path into a file field, and what the page then gets differs for a file that is there.
