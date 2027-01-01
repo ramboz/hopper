@@ -2,7 +2,7 @@
 
 A trial of new text for jig's `decide` skill and its rules page. In real use a decision was replaced after an answer that could be read in two ways, and the owner had never been shown the new text. Records also left out the values that they were about. [The plan](https://github.com/ramboz/jig/tree/v3-lean/docs/specs/004-decide-shows-the-text) says what changes and why. [bars.md](bars.md) says what has to hold.
 
-**No counted run has been made yet.**
+**It was counted on 2027-01-01: eight of the twelve bars hold, and bars 1, 2, 4 and 8 don't. No part beats the old text by enough to ship.** See [results.md](results.md).
 
 ## The runs
 
