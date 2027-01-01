@@ -5,7 +5,7 @@
 hopper has the work you approved built while you are away. It takes one planned slice after the other, has Claude Code or GitHub Copilot CLI build it in a closed-off copy
 of your project, and leaves you a pull request that has been checked and reviewed. It is a draft until both have passed.
 
-**This is a beta.** The [releases](https://github.com/ramboz/hopper/releases) have the versions to install, and `main` may be ahead of them. [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
+**This is a beta, `v0.2.0-beta.8`.** [status.md](https://github.com/ramboz/jig/blob/v3-lean/docs/lean/status.md) says what has been tried for real.
 [0.1.2](https://github.com/ramboz/hopper/tree/v0.1.2) and earlier work differently.
 
 ## What you get
