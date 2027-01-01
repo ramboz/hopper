@@ -2,7 +2,7 @@
 
 The first trial of jig's text on decisions ([results](../results.md)) missed four of its twelve bars. The owner then cut the plan down to one thing: the owner of a project sees the new decision before they say yes to it. [The plan](https://github.com/ramboz/jig/tree/v3-lean/docs/specs/004-decide-shows-the-text) says what the text is and what the bars are. [bars.md](bars.md) has the bars and how they are read.
 
-**Nothing has been counted yet. The paid runs start only when the owner says so.**
+**It was counted on 2027-01-01: eleven of the twelve bars hold, and bar 3 doesn't. By the rule set before, nothing ships.** The miss comes from a question of this bench that was worded too widely. See [results.md](results.md).
 
 ## The runs
 
