@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.2.0](https://github.com/ramboz/hopper/compare/v0.1.2...v0.2.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **beside:** take the built-in browser out, and bring a script for Puppeteer (011-02) ([#73](https://github.com/ramboz/hopper/issues/73))
+* **run:** the commands next, claim, claims, release and run --once are gone. Use hopper status and hopper run.
+
+### Features
+
+* **beside:** a command of the project beside the worker (011-01) ([#70](https://github.com/ramboz/hopper/issues/70)) ([9713c4b](https://github.com/ramboz/hopper/commit/9713c4b40ce0eff1f998c7590946a031d97beccd))
+* **beside:** take the built-in browser out, and bring a script for Puppeteer (011-02) ([#73](https://github.com/ramboz/hopper/issues/73)) ([d334361](https://github.com/ramboz/hopper/commit/d3343613d58ce9ad2e7b4892cf06e2cac3651017))
+* **browser:** run tests that need a browser in an unattended worker (008-01) ([#40](https://github.com/ramboz/hopper/issues/40)) ([96c0433](https://github.com/ramboz/hopper/commit/96c04338aca630ad50ceddda677f73a0de9acc89))
+* **github:** take servo's check by its old or its new name (009-01) ([#45](https://github.com/ramboz/hopper/issues/45)) ([c7cf188](https://github.com/ramboz/hopper/commit/c7cf1880f212044a1a1f1ed9e394c1b92a83ad3b))
+* **plugins-by-their-names:** jig under its plain name (010-01) ([#50](https://github.com/ramboz/hopper/issues/50)) ([39cf4e3](https://github.com/ramboz/hopper/commit/39cf4e300d5cc361c3bf837f58a0f82ed0baf160))
+* **plugins-by-their-names:** servo from its plugin (010-02) ([#51](https://github.com/ramboz/hopper/issues/51)) ([df6a773](https://github.com/ramboz/hopper/commit/df6a773145b86fa02d8e63ea192e2a0ddffbd2bf))
+* **release-candidate:** add `hopper --version`, and plain words for the commands of 0.1 (007-04) ([#29](https://github.com/ramboz/hopper/issues/29)) ([b0b7c38](https://github.com/ramboz/hopper/commit/b0b7c382bf87bfe55dea27310273500baacf776a))
+* **release-candidate:** add pull request descriptions that explain the change (007-08) ([#34](https://github.com/ramboz/hopper/issues/34)) ([1404d1c](https://github.com/ramboz/hopper/commit/1404d1caf02d94ae65977526d861dcfa37521a40))
+* **release-candidate:** an untried version of Claude Code is named (007-02) ([#26](https://github.com/ramboz/hopper/issues/26)) ([3a176a3](https://github.com/ramboz/hopper/commit/3a176a3665a31e076cb4da108549fd8a0664b1d2))
+* **release-candidate:** the guide for a new project closes two more ways around the tests (007-05) ([#30](https://github.com/ramboz/hopper/issues/30)) ([10a8531](https://github.com/ramboz/hopper/commit/10a853181e12a88d8dc81d31c64fdd61a8b3bdbb))
+* **release-candidate:** what is missing is said before anything is claimed (007-01) ([#25](https://github.com/ramboz/hopper/issues/25)) ([95cc9cd](https://github.com/ramboz/hopper/commit/95cc9cd1fd5bc8291c44b9eec74cd4905cf1d932))
+* **run:** run workers behind walls and leave the verdict to servo ([#19](https://github.com/ramboz/hopper/issues/19)) ([a8d77d0](https://github.com/ramboz/hopper/commit/a8d77d0d8855c16ad871b53a187685422986117f))
+* **setup:** give a new project the new names of the checks (009-02) ([#48](https://github.com/ramboz/hopper/issues/48)) ([129eb1a](https://github.com/ramboz/hopper/commit/129eb1aee952177a30ffc1f474054f1ca144fd30))
+* **worker:** a project can have Copilot build its slices (012-01) ([#80](https://github.com/ramboz/hopper/issues/80)) ([01c3479](https://github.com/ramboz/hopper/commit/01c34798326eeefdf264bfeba91e0ebe8ee3a647))
+
+
+### Bug Fixes
+
+* **behind:** take a moved file with a worker's change as a conflict, with any git ([#60](https://github.com/ramboz/hopper/issues/60)) ([07f02ab](https://github.com/ramboz/hopper/commit/07f02ab6f6477cafef37d2debab49b93c920ccdd))
+* **browser:** keep a broken browser from reading other programs' environment (008-01) ([#41](https://github.com/ramboz/hopper/issues/41)) ([41b6db6](https://github.com/ramboz/hopper/commit/41b6db6b266b02bd743fd9916ede7c8a61da030e))
+* **packages:** a script of the setup skill keeps its right to be run ([#69](https://github.com/ramboz/hopper/issues/69)) ([8006f68](https://github.com/ramboz/hopper/commit/8006f6802854769398bb5a42af191b1a83cea6e0))
+* **publish:** say in the draft when the slice was left unfinished ([84bf0c4](https://github.com/ramboz/hopper/commit/84bf0c412ac7b90ccc4a24b3725153c105af766e))
+* **release-candidate:** pull request titles that the usual check refuses (007-07) ([#36](https://github.com/ramboz/hopper/issues/36)) ([7bd4e05](https://github.com/ramboz/hopper/commit/7bd4e053e64d87f93fd7c376ac96d84e8d2cb0e4))
+* **release-candidate:** the advice to merge while another check on GitHub fails or runs (007-06) ([#35](https://github.com/ramboz/hopper/issues/35)) ([fb39ad9](https://github.com/ramboz/hopper/commit/fb39ad9fae04a42e33d77d71a401da60a15d13f1))
+* **release-candidate:** the missing reason in `hopper status` when a worker didn't start (007-03) ([#27](https://github.com/ramboz/hopper/issues/27)) ([863c323](https://github.com/ramboz/hopper/commit/863c3232922108e1f30632c68599c5b4cecf4ea1))
+* **run:** say what to do if the project has no remote origin ([#57](https://github.com/ramboz/hopper/issues/57)) ([24927e5](https://github.com/ramboz/hopper/commit/24927e5798541d8ccd66eca0fbbfaa1de4f05f45))
+* **run:** wait an hour for a check, and take a step again when GitHub can't be reached ([#75](https://github.com/ramboz/hopper/issues/75)) ([f072c2f](https://github.com/ramboz/hopper/commit/f072c2f53ab115ebcb765292171aabdeefa384cc))
+* **setup:** suggest .claude/ and .mcp.json as the owner's files ([#61](https://github.com/ramboz/hopper/issues/61)) ([707a56a](https://github.com/ramboz/hopper/commit/707a56a652cba834dbcbb779f78d155b35b67003))
+* **status:** forget the reason of a failed start once the slice is no longer ready ([#53](https://github.com/ramboz/hopper/issues/53)) ([82d4667](https://github.com/ramboz/hopper/commit/82d466710a822d2740046d9315c10e967d13edd8))
+
+
+### Documentation
+
+* **agents:** say that no slice is ready to build ([#63](https://github.com/ramboz/hopper/issues/63)) ([b5fd302](https://github.com/ramboz/hopper/commit/b5fd302b8c35e93252f474b32aea635103eb112a))
+* **decisions:** a worker may be Copilot (0010) ([#77](https://github.com/ramboz/hopper/issues/77)) ([35b2a18](https://github.com/ramboz/hopper/commit/35b2a18af90d8173e39f70c66fa310b041e14719))
+* **decisions:** say in 0007 that a broken browser sees the names of all files ([#42](https://github.com/ramboz/hopper/issues/42)) ([b2dd058](https://github.com/ramboz/hopper/commit/b2dd058d10bcfe8c820b8ab8b073f8d032931ef4))
+* **lean:** say what is true now ([#43](https://github.com/ramboz/hopper/issues/43)) ([4f92ea3](https://github.com/ramboz/hopper/commit/4f92ea3f6d9494cb82ed985774b0ba786255db46))
+* **readme:** install from the pegboard, and run hopper in a terminal ([#56](https://github.com/ramboz/hopper/issues/56)) ([4d6efab](https://github.com/ramboz/hopper/commit/4d6efabe36fff08c2c12061eca8c87422691040b))
+* **readme:** plugins first, and a hidden folder for what a terminal needs ([#55](https://github.com/ramboz/hopper/issues/55)) ([2968431](https://github.com/ramboz/hopper/commit/2968431d8d043e23feefc5ffb3c8eed885dbac1a))
+* **runs:** draft the 003-03 host check report ([6d4a5f1](https://github.com/ramboz/hopper/commit/6d4a5f11ca6600b7149ed00e91613029635b4af3))
+* **runs:** record the Copilot CLI and Codex wakes for 003-03 ([3be6912](https://github.com/ramboz/hopper/commit/3be691278d5697681a38f164f71e68199804b79a))
+* **setup:** say when turning an old plugin off is enough ([#52](https://github.com/ramboz/hopper/issues/52)) ([6ba30e8](https://github.com/ramboz/hopper/commit/6ba30e85b9a422f187089f7131dafd9686a6a927))
+* **skill:** say a passed-on token must be set in Codex's config too ([bd2d07a](https://github.com/ramboz/hopper/commit/bd2d07a744a54406ee30ba909f23c1cd323cc658))
+* **skill:** say Codex schedules from the desktop app, with env in config.toml ([243856b](https://github.com/ramboz/hopper/commit/243856b21919a7e733513a4f59b73a47cfb819ad))
+* **specs:** add the acceptance tests for tests that need a browser (008-01) ([#39](https://github.com/ramboz/hopper/issues/39)) ([4105b55](https://github.com/ramboz/hopper/commit/4105b55369c2c0aac7c1b9055b0a572d0c5788c3))
+* **specs:** correct a number in the notes of slice 011-02 ([#74](https://github.com/ramboz/hopper/issues/74)) ([7a58740](https://github.com/ramboz/hopper/commit/7a587408bcdbe144120e7ae216c6e7d5d3f89cf9))
+* **specs:** mark 003-03 done on the owner's acceptance ([0e2f72d](https://github.com/ramboz/hopper/commit/0e2f72df8d30f6b40fe597c1bd2bb225971f3a5d))
+* **specs:** pictures for the review (011-03) ([#67](https://github.com/ramboz/hopper/issues/67)) ([3451e4b](https://github.com/ramboz/hopper/commit/3451e4b4f8288dd53990e300fdf9ca4ab347493f))
+* **specs:** plan a browser beside the worker ([#24](https://github.com/ramboz/hopper/issues/24)) ([195a8a4](https://github.com/ramboz/hopper/commit/195a8a4db2faace254fe86856510d2271dc600a3))
+* **specs:** plan Copilot as a worker (012) ([#79](https://github.com/ramboz/hopper/issues/79)) ([06222fd](https://github.com/ramboz/hopper/commit/06222fdf95cc72c2f243f487f90a431a97f4979c))
+* **specs:** plan pull requests that explain themselves, and two fixes (007-06 to 007-08) ([#28](https://github.com/ramboz/hopper/issues/28)) ([780ec1c](https://github.com/ramboz/hopper/commit/780ec1c969a98987d0d21e4fd8529e05cbbccfff))
+* **specs:** plan the first wave of the release candidate ([#21](https://github.com/ramboz/hopper/issues/21)) ([dc76541](https://github.com/ramboz/hopper/commit/dc76541c319d57758e18d8b71776e0bd26553e07))
+* **specs:** plan the new names of servo's results, and name the checks ([#44](https://github.com/ramboz/hopper/issues/44)) ([1378fd0](https://github.com/ramboz/hopper/commit/1378fd0fde56ddf9c3139c624688016430bde2f2))
+* **specs:** plan the new names of the checks for new projects (009-02) ([#47](https://github.com/ramboz/hopper/issues/47)) ([fe2ce83](https://github.com/ramboz/hopper/commit/fe2ce83cea75787cce7a093ab75d720f3d8d8b68))
+* **specs:** plan to find jig by its plain name, and servo as a plugin (010) ([#49](https://github.com/ramboz/hopper/issues/49)) ([1e322b2](https://github.com/ramboz/hopper/commit/1e322b287fee2b075c03a766254109b5b556a921))
+* **specs:** plan to take out the line about an untried Claude Code (007-02) ([#32](https://github.com/ramboz/hopper/issues/32)) ([ef462bc](https://github.com/ramboz/hopper/commit/ef462bc483f3b8a44c27f6d27160caddda7c976c))
+* **specs:** plan to take out the plain words for hopper 0.1 (007-04) ([#33](https://github.com/ramboz/hopper/issues/33)) ([453659f](https://github.com/ramboz/hopper/commit/453659f38442dc5d6b2ba57176574374526ac3ef))
+* **specs:** raise the size limit of hopper to 1550 lines (008-01) ([#37](https://github.com/ramboz/hopper/issues/37)) ([174f3fa](https://github.com/ramboz/hopper/commit/174f3fa7021b2b279e73ae04d94128e7540d12d2))
+* **specs:** raise the size limit of hopper to 1650 lines (008-01) ([#38](https://github.com/ramboz/hopper/issues/38)) ([f08c40b](https://github.com/ramboz/hopper/commit/f08c40bb05ac8f1e9d588a99a7a713888dff906f))
+* **specs:** the browser goes out of hopper, with its acceptance tests (011-02) ([#71](https://github.com/ramboz/hopper/issues/71)) ([60ba43b](https://github.com/ramboz/hopper/commit/60ba43ba02d4ccf331a8f20decb0d0c862614801))
+* **specs:** the project starts its own test environment (011) ([#65](https://github.com/ramboz/hopper/issues/65)) ([2cb2f3e](https://github.com/ramboz/hopper/commit/2cb2f3ea02c9c87340485e4ac674ae1ba6367f21))
+
 ## [0.1.2](https://github.com/ramboz/hopper/compare/v0.1.1...v0.1.2) (2026-12-23)
 
 
