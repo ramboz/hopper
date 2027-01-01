@@ -4,7 +4,7 @@ A trial of new text for jig's `decide` skill and its rules page. In real use a d
 
 **The first trial was counted on 2027-01-01: eight of the twelve bars hold, and no part beats the old text by enough to ship.** See [results.md](results.md). Its bars are in [bars.md](bars.md), its text in `text.patch`, its rows in `results/`. What this page says about it is as it was then. To work out its bars again, take `decide.py` and `config.json` from commit cd2f2f8.
 
-**A second trial is ready, and no run of it has been made yet.** [The plan](https://github.com/ramboz/jig/blob/aa64e47f/docs/specs/004-decide-shows-the-text/spec.md) was cut down to what worked. The bars are in [bars-2.md](bars-2.md), the text in `text-2.patch`, and the rows go into `results-2/`. See the end of this page.
+**The second trial was counted on 2027-01-01: eleven of its twelve bars hold, and bar 3 doesn't.** The six misses come from a gap that was in the starting program before. See [results-2.md](results-2.md). [The plan](https://github.com/ramboz/jig/blob/aa64e47f/docs/specs/004-decide-shows-the-text/spec.md) was cut down to what worked. The bars are in [bars-2.md](bars-2.md), the text in `text-2.patch`, and the rows are in `results-2/`. See the end of this page.
 
 ## The runs
 
