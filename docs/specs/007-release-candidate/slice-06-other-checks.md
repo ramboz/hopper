@@ -60,5 +60,6 @@ Where the slice was silent:
 - With a conflict, `auto` doesn't wait for the checks: nothing could be merged.
 - "An earlier run has waited" means that it ended on a check that ran or on no answer. After a failed check, a later run waits again if one runs.
 - What GitHub says of merging is asked before the checks, for `behind` and `dirty`, and once more after them, as the wait can be long and GitHub lets some admins merge what is blocked. That is one more call in every merge. So `test_killed_as_it_talks_to_github` in `tests/test_all.py` kills hopper at one call more: the slice said that no other test would have to change, and was wrong there.
+- Since 2027-01-01 the 30 minutes are 60, as for the job `servo`: see the notes of [004-03](../004-unattended-run/slice-03-checked.md#notes).
 - A green look as the 30 minutes end gets its second look, 15 seconds later. One green look never merges.
 - With `"merge": "owner"`, a pull request with a failed check still counts as one that can be merged, so hopper brings no other one up to date meanwhile.

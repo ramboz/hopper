@@ -17,20 +17,21 @@ from urllib.parse import quote
 
 from hopper import beside, walls, worker
 from hopper.description import beginning, harmless, hidden, readable
-from hopper.log import DayIsFull, Log, NotStarted, Stop, is_amount, locked
+from hopper.log import DayIsFull, Log, Lost, NotStarted, Stop, is_amount, locked
 from hopper.project import (CHECK, CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
                             tries)
 
 # Never pushed, whatever servo.json says. A name also stands for all below it, and many disks don't care about letter case.
 TOOL_SETTINGS = re.compile(r"((.*/)?(\.claude|\.mcp\.json)|\.github|servo\.json|hopper\.json)(/.*)?", re.I | re.S)
 OVER = {"ready": "waiting for the owner", "stopped": "stopped at a decision", "stuck": "stuck", "merged": "merged", "closed": "closed"}
+STEPS = {"claim": "attempt", "start": "clear", "failed": "attempt", "taken": "publish", "pr": "check", "checked": "review", "reviewed": "finish"}
 TROUBLE = {"dirty": "it conflicts with main", "behind": "it is behind main"}
 PREFIX = re.compile(r"(feat|fix|perf|docs|chore|refactor|test|build|ci|style|revert)(\([^)]*\))?!?\s*:(?!:)\s*(?=\S)", re.I)
 LONGEST_TITLE = 256  # GitHub refuses a longer one
 FOREIGN = "somebody else has pushed to its branch"
 AGAIN = "start it again on GitHub, then `hopper run`"
 NO_VERDICT = ("cancelled", "timed_out", "startup_failure", "stale")  # GitHub ended the job, not servo
-PAUSE, POLLS = 15, 120  # seconds between two questions to GitHub, and how often: half an hour
+PAUSE, POLLS = 15, 240  # seconds between two questions to GitHub, and how often: an hour
 OLDEST = (2, 1, 326)  # of Claude Code: older ones had holes in the walls
 
 
@@ -276,24 +277,14 @@ class Hopper:
 
     def drive(self, piece):
         """Go on with a slice until it is over: True, or has to wait: False."""
-        steps = {"claim": self.attempt, "start": self.clear, "failed": self.attempt, "taken": self.publish, "pr": self.check,
-                 "checked": self.review, "reviewed": self.finish}
+        lost = 0  # how often in a row GitHub couldn't be reached
         try:
-            while (state := self.log.state(piece.id)) and state.step in steps:
-                for n in range(5):
-                    sleep(PAUSE * bool(n))
-                    how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
-                    if trouble != "unknown" or state.step != "checked":  # before it pays for a review, GitHub gets a moment to know
-                        break
-                if how:
-                    self.done(how, piece, state.tries, f"its pull request was {how}")
-                    break
-                if trouble == "dirty" and state.step == "checked":  # a review holds for one commit, and this one can't be merged
-                    raise Stop(TROUBLE["dirty"])
-                if trouble == "behind" and state.step in ("pr", "checked", "reviewed") and self.update(piece.id, state):
-                    continue
-                again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
-                steps["pr" if again else state.step](piece, state)
+            while (state := self.log.state(piece.id)) and state.step not in OVER:
+                sleep(PAUSE * bool(lost))
+                lost += 1
+                with suppress(Lost if lost < 5 else ()):
+                    self.step(piece, state)
+                    lost = 0
             return bool(state)
         except DayIsFull:  # it may be free again tomorrow
             raise
@@ -305,6 +296,20 @@ class Hopper:
             say(f"{piece.id} waits: {e}")
             self.prepare()  # this ends it all if the trouble isn't with this slice alone
             return False
+
+    def step(self, piece, state):
+        for n in range(5):
+            sleep(PAUSE * bool(n))
+            how, trouble = self.github.pull(state.pull) if state.pull and state.step != "start" else (None, None)
+            if trouble != "unknown" or state.step != "checked":  # before it pays for a review, GitHub gets a moment to know
+                break
+        if how:
+            return self.done(how, piece, state.tries, f"its pull request was {how}")
+        if trouble == "dirty" and state.step == "checked":  # a review holds for one commit, and this one can't be merged
+            raise Stop(TROUBLE["dirty"])
+        if trouble != "behind" or state.step not in ("pr", "checked", "reviewed") or not self.update(piece.id, state):
+            again = state.step in ("checked", "reviewed") and self.github.check(state.heads[-1])[1] != "success"  # it was started again
+            getattr(self, STEPS["pr" if again else state.step])(piece, state)
 
     def clear(self, piece, state):
         """The hopper that started this worker was killed. Stop what it left."""
@@ -469,8 +474,7 @@ class Hopper:
 
     def check(self, piece, state):
         job = ended = trouble = None
-        name = CHECK[0]
-        head = state.heads[-1]
+        head, name = state.heads[-1], CHECK[0]
         old = state.reruns.get(head)  # the job that hopper asked GitHub to run again
         for n in range(1 if state.waits and AGAIN not in state.waits else POLLS):  # an earlier run has waited long enough
             sleep(PAUSE * bool(n))
@@ -486,7 +490,7 @@ class Hopper:
             self.rerun(piece, state, 0)
             raise Stop(f"GitHub hasn't started the job `{name}` again: {AGAIN}")
         if not ended:
-            why = TROUBLE.get(trouble, "hopper waits for it 30 minutes, and asks once in each later run")
+            why = TROUBLE.get(trouble, "hopper waits for it 60 minutes, and asks once in each later run")
             raise Stop(f"the job `{name}` hasn't ended, or there is none: {why}")
         if ended in NO_VERDICT and old is None:
             return self.restart(piece, state, job, ended, name)
@@ -567,6 +571,8 @@ class Hopper:
                     self.github.api("PUT", f"/pulls/{state.pull}/merge", sha=state.heads[-1], merge_method="squash",
                                     commit_title=f"{self.title(piece)} (#{state.pull})", commit_message=text)
                     break
+            except Lost:  # it may have merged it, and only the answer is gone: `drive` looks
+                raise
             except Stop as e:
                 why = e
         else:

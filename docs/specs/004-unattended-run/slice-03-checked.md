@@ -44,3 +44,5 @@ status: done
 - **A pull request that somebody closed** ends its slice as `closed`, without a second worker, and gets no second one.
 - **No path of this computer** is in the comment, and nobody is called by an at sign.
 - A branch that someone else has pushed to is left alone.
+- **60 minutes instead of 30 (8)**, since 2027-01-01: in a larger project the job took 35 minutes, so hopper gave up each time and had to be started again.
+- **If GitHub can't be reached**, hopper takes the step again, 5 times in all, since the same day: a single call without an answer had ended a run just before the merge.

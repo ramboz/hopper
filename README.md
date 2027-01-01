@@ -151,8 +151,10 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
 - **Where a slice stands** is its branch `hopper/<slice>` on GitHub. To have a slice tried again from the start, close its pull request and delete that branch. A pull request that you only
   close ends its slice.
 - **If hopper is stopped or killed**, run it again. It goes on where it was. A try that was cut off counts, with its cap as the cost if that isn't known.
-- **If a check doesn't end** within 30 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run asks again.
+- **If a check doesn't end** within 60 minutes, the review gives no verdict, or GitHub refuses the merge, the pull request waits, and the next run asks again.
   If GitHub says that it conflicts with main, hopper says so, pays for no review, and takes the next slice.
+- **If GitHub can't be reached** while hopper is at a slice, it takes the same step again, 5 times in all, 15 seconds apart. Only then does the slice wait for the next run. No worker is paid twice for it.
+  At the start of a run and between two slices, one failure still ends the run.
 - **If GitHub says that a pull request is behind main**, hopper merges main into its branch, without running anything of your project, and has it checked and reviewed again. Of
   those that wait for you, each run does that for one, the first, and only if you can't merge another one yet: each merge puts the others behind again, and each review costs money.
   If main has moved a file that the worker changed, hopper leaves that to you, also when GitHub sees no conflict: GitHub's button "Update branch" would take the worker's change along to the
@@ -162,7 +164,7 @@ The exit code is 0 when hopper did what it could, also if a slice is stuck, and 
   that. If there is still no verdict, GitHub refuses, or the job ended in another way without one, such as `skipped`, the pull request waits: start it again on GitHub, then `hopper run`.
 - **If a check is started again** after it passed, hopper waits for it again. It merges nothing whose check isn't green at that moment.
 - **Other checks count too.** While one has failed or still runs, or GitHub doesn't say how they are, `status` names it and doesn't say `merge it`. With `"merge": "auto"` hopper merges only if all are
-  green in two looks 15 seconds apart, and waits up to 30 minutes for one that runs. A failed check starts no new try: the next `hopper run` goes on once it has passed. A check that GitHub
+  green in two looks 15 seconds apart, and waits up to 60 minutes for one that runs. A failed check starts no new try: the next `hopper run` goes on once it has passed. A check that GitHub
   doesn't list yet, or a workflow that couldn't start, isn't seen.
 - **If the whole run ends early**, by the day's limit or because something is wrong, it names each slice that it kept back, and why. The log has a line
   `ended` with the reason.
