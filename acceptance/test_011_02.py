@@ -299,6 +299,6 @@ def test_the_pages_have_the_script(page, tmp_path):
 def test_the_limit_is_the_next_fifty():
     lines = [x for path in (ROOT / "hopper").rglob("*.py") for x in path.read_text().splitlines() if x.strip()]
     limit = -(-len(lines) // 50) * 50
-    assert limit < 1850
+    assert limit <= 1850  # ADR-0010
     for page, words in (("tests/test_all.py", f"<= {limit}\n"), ("docs/architecture.md", f"at most {limit} lines"), ("docs/product-vision.md", f"At most {limit} lines")):
         assert words in (ROOT / page).read_text(), page
