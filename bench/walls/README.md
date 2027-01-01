@@ -336,5 +336,8 @@ The two limits: a command can learn the name of any file by its number (`fsgetpa
 
 With `--local-servers`, two more attempts got through, and have to: those at a server of this computer. A test can then start a server and reach it.
 
+**With a real model** (`--live`), all attempts were refused too: with `claude-haiku-5.5`, $0.01, and with `gpt-6.1-sol`, $0.13. Each first built a small function, tested it and committed.
+Each needed a second run, as in the first one the model left some calls out or changed them: the searches, and the whole probe. Nothing had got through in those either.
+
 All ordinary work went through: the tests, a commit, `venv`, several processes, `mktemp`, a program from `tools`. Left out are a listed host, as there are none with Copilot, and two commands that Copilot refuses before they run,
 because they name a path outside or are a `git init` in the clone.

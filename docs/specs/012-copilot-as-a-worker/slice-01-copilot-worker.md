@@ -1,5 +1,5 @@
 ---
-status: ready
+status: done
 tests: acceptance/test_012_01.py
 ---
 
@@ -91,7 +91,12 @@ Facts to build on, not criteria. Tried on 2027-01-01 with Copilot CLI 1.0.129 on
 
 ## Notes
 
-Built on 2027-01-01. Still open: a run of the bench with a real model (criterion 8), and a slice built by a Copilot worker (criterion 10). Until both are there, the slice isn't `done`.
+Built and tried on 2027-01-01, with Copilot CLI 1.0.129 on macOS 27.2.
+
+- **Seen for real (criterion 10):** `gpt-6.1-sol` built a small slice in a throwaway project at the first try, for $0.13 and in two and a half minutes: [pull request 1](https://github.com/ramboz/hopper-copilot-trial/pull/1), in a private repository.
+  servo's check passed. Nobody has reviewed it, as the project asks for no review.
+- **The bench with real models (criterion 8):** `claude-haiku-5.5` for $0.01 and `gpt-6.1-sol` for $0.13. All attempts were refused. Each took two runs: in the first, the model left some calls out or changed them, which counts as not tried.
+- **A worker can't run `jig lint`.** jig's text gives it by the path of the plugin, and Copilot refuses a command that names a path outside. The worker said so, and finished without it.
 
 - **`.git/objects` can't be replaced either.** The criteria name `objects/info`. A command could rename the folder above it and put another in its place. Git's objects themselves stay writable, so a worker can commit. `git gc` fails.
 - **A folder locked in any way goes,** also if closed and locked ones lie inside each other.

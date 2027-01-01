@@ -111,7 +111,7 @@ If you installed it with npm, a worker has to find `node` too: if that lies in y
 - **Before each try, hopper tests the walls** with the real Copilot and no model. That is free and takes about ten seconds. If something gets through, or if that isn't known, no worker starts.
 - **More is at stake than with Claude Code.** Copilot itself runs outside the walls, and its login is one for GitHub. If the worker got hold of it, it might do on GitHub what that login may do.
 - **Two things stay open:** a command can list the names of all files on your computer, and it can change `.claude/`, `.mcp.json` and `.github/` in the clone. hopper never pushes a change to those.
-- **What a worker meets:** Copilot refuses a command that names a path outside the clone, such as `/etc/hosts`, before it runs. The same command in a script runs, in the walls.
+- **What a worker meets:** Copilot refuses a command that names a path outside the clone, such as `/etc/hosts`, before it runs. The same command in a script runs, in the walls. So a worker can't run `jig lint` itself.
 - `hosts` and `test_environment` don't work with it yet, and `/hopper:setup` doesn't offer it: that tries your tests behind Claude Code's walls.
 
 `escalate` uses the same worker. [ADR-0010](https://github.com/ramboz/hopper/blob/main/docs/decisions/adr-0010-a-worker-may-be-copilot.md) has the reasons.
