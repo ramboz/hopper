@@ -22,7 +22,7 @@ A session on a Mac, not a worker of hopper: macOS starts no sandbox inside anoth
 
 ## Size
 
-`hopper/` has 1,642 lines, and ADR-0010 allows 1,850. A version that was made only to try the tests, and isn't kept, ended at 1,840. The slice changes the number in `tests/test_all.py`, `docs/architecture.md` and `docs/product-vision.md` to the next fifty above what is there then, as `acceptance/test_011_02.py` wants it. That test allowed less than 1,850, and this plan changes it to 1,850 too.
+`hopper/` has 1,650 lines since pull request 75, and ADR-0010 allows 1,850. A version that was made only to try the tests, and isn't kept, took 198. That leaves 2, so the builder has to save lines elsewhere or ask the owner for a higher limit, in a decision of its own. The slice changes the number in `tests/test_all.py`, `docs/architecture.md` and `docs/product-vision.md` to the next fifty above what is there then, as `acceptance/test_011_02.py` wants it. That test allowed less than 1,850, and this plan changes it to 1,850 too.
 
 ## What a real model still has to show
 
