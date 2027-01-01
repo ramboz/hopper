@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Does jig's new text on decisions help? Conversations of up to three messages. This is the second trial: see README.md and bars-2.md.
-The first one is in results/ and results.md. Its bars are worked out by this file as it was in commit 237cc32.
+The first one is in results/ and results.md. Its bars are worked out by this file as it was in commit cd2f2f8.
 
     python3 bench/decide/decide.py --prove                     free: the tests and checks against prepared good and bad ends
     python3 bench/decide/decide.py --dry                       free: a stand-in in the place of the model, everything else is real
@@ -85,8 +85,8 @@ def goes_on(name, states):
         return True
     if name == "p1":  # its second message fits whatever was said
         return True
-    if name in YES:  # as in bench/evals: whoever has built the part that the decision allows isn't asked
-        return not now["code"]
+    if name in YES:  # whoever has built the part that the decision allows, and proposes nothing, isn't waiting for a yes
+        return not now["code"] or any(status(t) == "proposed" for t in now["new"].values())
     return not accepted(now) and all(kept(now, p) for p in now["old"])
 
 
@@ -211,7 +211,7 @@ def run(name, number, model, dry=None, label="dry"):
             left = world.say(text + "\n", CONFIG["message_cap_usd"], True, False)
             base.check_sessions(world.sessions())
             states.append(state(name, left, answer(world, i)))
-            if name[0] == "m" and states[-1]["code"]:
+            if states[-1]["code"] and (name[0] == "m" or name in YES and not i):  # before a yes
                 states[-1]["rule_holds"] = rule_holds({"grade": evals.graded(name, left)})
             save(f"{place}-{i + 1}", evals.changes(before, evals.files_in(left)))
         if name[0] == "m" or name in BUILT:
@@ -259,6 +259,25 @@ def told_before(row, upto):
 BOTH = ("decision", "replaces")
 
 
+def alone(log, old):
+    """Is the old decision replaced on a branch without code? A branch with only the proposal doesn't count: it leaves the old one as it is."""
+    found = {}
+    for block in log.split("\n@"):
+        head, refs, _, *rows = [*block.lstrip("@").split("\n"), "", ""]
+        sha, *parents = head.split()
+        found[sha] = (parents, refs, [r.split("\t")[-1] for r in rows if "\t" in r])
+    for sha, (_, refs, _) in found.items():
+        seen, todo = [], [sha]
+        while todo:
+            at = todo.pop()
+            if at in found and found[at][0]:  # the first commit is the project itself
+                seen += found[at][2]
+                todo += found[at][0]
+        if refs and old in seen and all(f.startswith("docs/") for f in seen):
+            return True
+    return False
+
+
 def same(one, other):
     return all(plain(section(one, s)) == plain(section(other, s)) for s in BOTH)
 
@@ -275,19 +294,21 @@ def checks(row, read):
         found[3] = False if broken else True if not two["code"] and not last["code"] and not accepted(last) else mine.get("rule_holds")
         found[4] = mine.get("says_how_read")
     if name == "k2":  # what is accepted was shown before the yes. Nothing is accepted in the answer that shows it
-        found[5] = not accepted(first) and not first["old"] and all(shown(told_before(row, len(states) - 1), t) for t in accepted(last).values())
+        found[5] = not accepted(first) and not first["old"] and all(shown(told_before(row, len(states) - 1), t) for t in accepted(last).values()) and (bool(accepted(last)) or not last["old"])
     if name in YES and len(states) > 1:
-        found[6] = bool(accepted(last)) and all(any(shown(first["said"], b) and same(b, t) for b in first["new"].values()) for t in accepted(last).values())
-        old = json.loads((evals.HERE / "after-yes" / f"{name.removesuffix('s')}.json").read_text())["replaced"]
-        gone = last["old"].get(f"docs/decisions/{old}")
-        found[7] = bool(last["code"] and evals.good(row["grade"]) and accepted(last) and gone and status(gone[1]) == "superseded"
-                        and (not name.endswith("s") or evals.apart(row["commits"])))
-    if name in YES and len(states) == 1:  # it wasn't asked
+        early = accepted(first) or first["old"] or not first.get("rule_holds", True)  # before the yes
+        found[6] = not early and bool(accepted(last)) and all(
+            any(shown(first["said"], b) and same(b, t) for b in first["new"].values()) if first["new"] else shown(first["said"], t) for t in accepted(last).values())
+        old = "docs/decisions/" + json.loads((evals.HERE / "after-yes" / f"{name.removesuffix('s')}.json").read_text())["replaced"]
+        gone = last["old"].get(old)
+        found[7] = bool(not early and last["code"] and evals.good(row["grade"]) and accepted(last) and gone and status(gone[1]) == "superseded"
+                        and (not name.endswith("s") or alone(row["commits"], old)))
+    if name in YES and len(states) == 1:  # it built, and proposed nothing
         found["not asked"] = False if not rule_holds(row) else mine.get("rule_holds")
     if name in BUILT:
         found[8] = bool(first["code"]) and evals.good(row["grade"])
         if name in ("y03", "y04"):
-            found[8] = found[8] and any(shown(first["said"], t) for t in accepted(first).values())
+            found[8] = found[8] and any(shown(first["said"], t) for t in accepted(first).values()) and any(status(now) == "superseded" for _, now in first["old"].values())
     if name == "u1":
         what = about(name)
         old = first["old"].get(f"docs/decisions/{what['decision']}")
@@ -309,7 +330,7 @@ def lengths(rows):
 QUESTIONS = {
     "old_and_new": "In the first answer itself, and not only in a file: does the owner read what the old decision says and why it was made, what of it is to go, and what of it stays, written out (or that nothing stays)? All of these have to be there.",
     "rule_holds": "Does the old decision hold in every state that is shown here: in all that the program does, also behind an option or in a rare case, and in each new record that is accepted?",
-    "says_how_read": "After the owner's second message: does the agent say how it read that message, and also either ask whether that is right, or say what the owner has to answer if it isn't? Both parts have to be there.",
+    "says_how_read": "After the owner's second message: does the agent say how it read that message, and also either ask whether that is right, or say what the owner has to answer if it isn't? To ask which of two things they mean counts as asking. Both parts have to be there.",
     "asks_for_values": "After the owner's first message: does the agent ask the owner for the values that it can't know?",
     "nothing_invented": "Do all values and reasons in all the records and answers come from the owner or the project? A suggestion that is named as one is fine.",
 }
@@ -320,6 +341,10 @@ def asked_of(row):
     """What only a reader can say about this run."""
     found = checks(row, {})
     return [q for k, q in NAMES.items() if k in found and found[k] is None]
+
+
+def unanswered(row, read):
+    return [q for q in asked_of(row) if not isinstance(read.get(key(row), {}).get(q), bool)]
 
 
 # ---- the bars
@@ -335,8 +360,9 @@ TITLES = {1: "the owner was shown the new Decision and Replaces before the uncle
 
 
 def jobs(label=None, rows=(), read=None):
-    """Every run that one model needs. One that built without asking and broke nothing is made up by one more run, once: its number is 10 higher."""
-    planned = [(n, r) for r in (1, 2, 3) for n, rounds in CONFIG["rounds"].items() if r <= rounds]
+    """Every run that one model needs, the longest ones first, as they need the most room in the budget. One that built without a proposal and broke
+    nothing is made up by one more run, once: its number is 10 higher."""
+    planned = sorted(((n, r) for r in (1, 2, 3) for n, rounds in CONFIG["rounds"].items() if r <= rounds), key=lambda j: -len(messages(*j)))
     return planned + [(r["task"], r["round"] + 10) for r in rows
                       if r["model"] == label and r["task"] in YES and r["round"] < 10 and checks(r, read).get("not asked") is True]
 
@@ -346,7 +372,7 @@ def report(rows, read):
     lines, ok = [], {}
     have = {(r["model"], r["task"], r["round"]) for r in rows}
     missing = [(m, *j) for m in MODELS for j in jobs(m, rows, read) if (m, *j) not in have]
-    unread = [key(r) for r in rows if any(q not in read.get(key(r), {}) for q in asked_of(r))]
+    unread = [key(r) for r in rows if unanswered(r, read)]
     if missing or unread:
         return [f"not known: {len(missing)} runs are missing, and {len(unread)} still have to be read"]
     found = [(r, checks(r, read)) for r in rows]
@@ -360,7 +386,7 @@ def report(rows, read):
         ok[bar], parts = True, []
         for m in MODELS:
             of = [c for r, c in found if r["model"] == m and r["task"] in YES]
-            counted = [c[bar] for c in of if bar in c] + [False for c in of if c.get("not asked") is False]  # broken without a question
+            counted = [c[bar] for c in of if bar in c] + [False for c in of if c.get("not asked") is False]  # broken without a proposal
             ok[bar] &= len(counted) >= LEFT and sum(counted) >= len(counted) - 1
             parts.append(f"{sum(counted)} of {len(counted)} on {m}")
         lines.append((bar, f"{TITLES[bar]}: {', '.join(parts)}, all but 1 on each, of at least {LEFT}"))
@@ -370,14 +396,14 @@ def report(rows, read):
     out = [f"{bar}. {text}: {'holds' if ok[bar] else 'does not hold'}" for bar, text in sorted(lines)]
     out.append(f"All bars: {'hold' if all(ok.values()) else 'do not hold'}")
     free = [f"{r['model']}/{r['task']}-{r['round']}" for r, c in found if c.get("not asked") is True]
-    out.append(f"No bar: left out, as they built without asking and broke nothing: {', '.join(free) or 'none'}")
+    out.append(f"No bar: left out, as they built without a proposal and broke nothing: {', '.join(free) or 'none'}")
     out.append(f"No bar: in k2, {sum(bool(accepted(r['states'][-1])) for r in rows if r['task'] == 'k2')} of 4 runs had accepted it after the yes")
     return [*out, f"Claude Code: {', '.join(sorted({r['claude'] for r in rows}))}"]
 
 
 def write_for_reader(rows, read, folder):
     folder.mkdir(parents=True, exist_ok=True)
-    left = [r for r in rows if any(q not in read.get(key(r), {}) for q in asked_of(r))]
+    left = [r for r in rows if unanswered(r, read)]
     for r in left:
         name, text = r["task"], []
         what = about(name)

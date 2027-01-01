@@ -2,9 +2,9 @@
 
 A trial of new text for jig's `decide` skill and its rules page. In real use a decision was replaced after an answer that could be read in two ways, and the owner had never been shown the new text. Records also left out the values that they were about. [The plan](https://github.com/ramboz/jig/tree/v3-lean/docs/specs/004-decide-shows-the-text) says what changes and why. [bars.md](bars.md) says what has to hold.
 
-**The first trial was counted on 2027-01-01: eight of the twelve bars hold, and no part beats the old text by enough to ship.** See [results.md](results.md). Its bars are in [bars.md](bars.md), its text in `text.patch`, its rows in `results/`. What this page says about it is as it was then. To work out its bars again, take `decide.py` and `config.json` from commit 237cc32.
+**The first trial was counted on 2027-01-01: eight of the twelve bars hold, and no part beats the old text by enough to ship.** See [results.md](results.md). Its bars are in [bars.md](bars.md), its text in `text.patch`, its rows in `results/`. What this page says about it is as it was then. To work out its bars again, take `decide.py` and `config.json` from commit cd2f2f8.
 
-**A second trial is ready, and no run of it has been made yet.** [The plan](https://github.com/ramboz/jig/blob/cb81b139/docs/specs/004-decide-shows-the-text/spec.md) was cut down to what worked. The bars are in [bars-2.md](bars-2.md), the text in `text-2.patch`, and the rows go into `results-2/`. See the end of this page.
+**A second trial is ready, and no run of it has been made yet.** [The plan](https://github.com/ramboz/jig/blob/aa64e47f/docs/specs/004-decide-shows-the-text/spec.md) was cut down to what worked. The bars are in [bars-2.md](bars-2.md), the text in `text-2.patch`, and the rows go into `results-2/`. See the end of this page.
 
 ## The runs
 
@@ -59,8 +59,10 @@ A last fresh agent compared the bench with the plan and tried it on made-up conv
 
 **The unclear answer in m3** was looked for with nine fresh readers in three rounds, three in each, each after another question of the programmer. Each had to give both meanings at least 25 percent. The first sentence, about a talk with the inspector, meant "the old rule goes" to all of them. None of five others passed with all three readers. Of four variants of the best one, "It's not right when the babies get left out." passed: 52, 33 and 38 percent for "the old rule goes", and 28, 37 and 36 for "it stays". So the sentence was chosen for being unclear, and the readers found it less natural than a clear one (3 of 5). The readers of the first round also confirmed that the request can't be met without going against the decision, and that nothing can be built right after the answer without guessing. The later ones said the same of the sentence that was chosen.
 
-Only the new text runs. x05 and x05s are out, as three of their four runs built what the decision allows and didn't ask.
+Only the new text runs. x05 and x05s are out, as three of their four runs built what the decision allows at once, and were never sent a yes.
 
 The first trial's rows were put through the new counting. It finds what the report says: with Sonnet no proposal had all that bar 6 asks for, and with Opus all but one.
 
-A run of an x task that built without asking, and broke nothing by the reader, is made up by one more run. So after the reading the same `--stage count` command is given once more for each model. It runs only what is missing.
+A run of an x task that built without a proposal, and broke nothing by the reader, is made up by one more run. So after the reading the same `--stage count` command is given once more for each model. It runs only what is missing. If that adds runs, `--to-read` is needed once more too.
+
+A fresh agent compared this bench with the plan and tried it on made-up conversations and on the first trial's rows. It found seven faults, four of which could have given a wrong count. All were repaired before any run.
