@@ -57,11 +57,19 @@ def read_slice(path, text):
                  front.get("status", "").lower(), names(front.get("tests", "")), names(front.get("needs", "[]") or "(nothing named)"))
 
 
+COPILOT = {  # what differs with "worker": "copilot", ADR-0010
+    "model": (lambda v: isinstance(v, str) and re.fullmatch(r"(?=.*\d)[a-z][a-z0-9.-]*", v), "a full model name, such as gpt-6.1-sol"),
+    "max_usd": (lambda v: is_amount(v) and v >= 0.3, "at least 0.30 with Copilot, which takes no lower limit"),
+    "hosts": (lambda v: v == [], "left out with Copilot"),
+    "test_environment": (lambda v: v == {}, "left out with Copilot"),
+}
+
+
 def _texts(value):
     return isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value)
 
 
-DEFAULTS = {"escalate": None, "minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner", "local_servers": False}
+DEFAULTS = {"escalate": None, "minutes": 30, "hosts": [], "tools": [], "setup": None, "merge": "owner", "local_servers": False, "worker": "claude"}
 RULES = {
     "model": (lambda v: isinstance(v, str) and re.search(r"claude-.*\d", v), "a full model name, such as claude-haiku-4-5"),
     "max_usd": (lambda v: is_amount(v) and v >= 0.01, "a number of dollars above 0"),
@@ -73,6 +81,7 @@ RULES = {
     "local_servers": (lambda v: type(v) is bool, "true or false"),
     "setup": (lambda v: v is None or isinstance(v, str) and v.strip(), "a command"),
     "merge": (lambda v: v in ("owner", "auto"), "`owner` or `auto`"),
+    "worker": (lambda v: v in ("claude", "copilot"), "`claude` or `copilot`"),
     "test_environment": (lambda v: isinstance(v, dict), "an object with `command`"),
 }
 SCRIPT = "https://github.com/ramboz/hopper/blob/main/skills/setup/puppeteer.mjs"
@@ -110,9 +119,10 @@ def settings(text, branch="main"):
         found = {**DEFAULTS, "test_environment": {}, **json.loads(text)}
     except (ValueError, TypeError, RecursionError):
         raise Stop(f"hopper.json on {branch} is not a JSON object") from None
-    wrong = _wrong(found, RULES)
+    rules = {**RULES, **(COPILOT if found["worker"] == "copilot" else {})}
+    wrong = _wrong(found, rules)
     if isinstance(found["escalate"], dict):
-        wrong += _wrong(found["escalate"], {k: RULES[k] for k in ("model", "max_usd")}, "escalate.")
+        wrong += _wrong(found["escalate"], {k: rules[k] for k in ("model", "max_usd")}, "escalate.")
     kinds = found["test_environment"]
     if isinstance(kinds, dict):  # what may run beside a worker: ADR-0008
         if "browser" in kinds:

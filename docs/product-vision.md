@@ -34,12 +34,12 @@ It is not for exploring what to build, for work without tests, or for people who
 3. **Git and GitHub hold the state.** A claim is a branch and a result is a pull request. The one thing hopper keeps itself is a log.
 4. **Unknown is not a pass, and not free.** A run that reports no cost counts as its whole cap. A check that never ended is not green.
 5. **The owner decides** on merging, on decisions and on spending.
-6. **Small.** At most 1650 lines of Python, without empty ones.
+6. **Small.** At most 1850 lines of Python, without empty ones.
 
 ## What hopper will not become
 
 - A judge of the work. That is servo.
-- An agent framework, or a tool that steers a worker while it runs. That is Claude Code.
+- An agent framework, or a tool that steers a worker while it runs. That is Claude Code, or Copilot.
 - A service, a queue or a scheduler. Your computer's or your agent's scheduler can start it.
 - A dashboard. That is gauge.
 

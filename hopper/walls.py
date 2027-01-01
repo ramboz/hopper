@@ -169,24 +169,14 @@ def check_clone(clone):
         raise WallsError("the clone shares files with another repository: clone with --no-hardlinks")
 
 
-def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=(), local_servers=False):
-    """Return (argv, env) for a worker. Run it in `clone`, with the prompt on stdin.
-
-    --restricted keeps the project's hooks, settings and MCP servers out, and with them its CLAUDE.md. A prompt
-    that names `@CLAUDE.md` and `@AGENTS.md` brings the text back. `tools` are folders in the owner's home whose
-    programs the worker's commands may run, and can't change. With `local_servers` they may listen on any address, and reach this computer's.
-    """
+def prepare(clone, temp, plugin, tools):
+    """A look at the clone, and a home for the worker. Returns the four as full paths, which are apart."""
     clone, temp = Path(clone).resolve(), Path(temp).resolve()
     plugin = Path(plugin).resolve() if plugin else None
-    claude = shutil.which("claude")
-    if not claude:
-        raise WallsError("claude is not installed")
     if clone in (temp, *temp.parents) or temp in clone.parents:
         raise WallsError("the clone and the temporary folder must be apart")
     if plugin and {clone, temp} & {plugin, *plugin.parents}:
         raise WallsError("the plugin's hooks run outside the sandbox, so it can't be where the worker writes")
-    if len(str(temp / "tmp")) > LONGEST_TMP:
-        raise WallsError(f"the path of the temporary folder is too long: {temp}")
     tools = [tool_folder(text) for text in tools]
     for tool in tools:
         if {clone, temp} & {tool, *tool.parents} or tool in (*clone.parents, *temp.parents):
@@ -195,12 +185,28 @@ def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=(), local_
         raise WallsError(f"Claude Code would read this path as a pattern: {clone}")
     check_clone(clone)
     (temp / "tmp").mkdir(parents=True, exist_ok=True)
-    # A home of its own, so that no setting, memory, skill or shell profile of the owner is there. Only Claude
-    # Code itself, outside the sandbox, can use the link to the Keychain, and it needs that to log in.
+    # A home of its own, so that no setting, memory, skill or shell profile of the owner is there. Only the host
+    # itself, outside the sandbox, can use the link to the Keychain, and it needs that to log in.
     (temp / "home/Library").mkdir(parents=True, exist_ok=True)
     keychains = temp / "home/Library/Keychains"
     if not keychains.is_symlink():
         keychains.symlink_to(owner_home() / "Library/Keychains")
+    return clone, temp, plugin, tools
+
+
+def command(clone, temp, model, cap_usd, hosts=(), plugin=None, tools=(), local_servers=False):
+    """Return (argv, env) for a worker. Run it in `clone`, with the prompt on stdin.
+
+    --restricted keeps the project's hooks, settings and MCP servers out, and with them its CLAUDE.md. A prompt
+    that names `@CLAUDE.md` and `@AGENTS.md` brings the text back. `tools` are folders in the owner's home whose
+    programs the worker's commands may run, and can't change. With `local_servers` they may listen on any address, and reach this computer's.
+    """
+    claude = shutil.which("claude")
+    if not claude:
+        raise WallsError("claude is not installed")
+    clone, temp, plugin, tools = prepare(clone, temp, plugin, tools)
+    if len(str(temp / "tmp")) > LONGEST_TMP:
+        raise WallsError(f"the path of the temporary folder is too long: {temp}")
     argv = [claude, "-p", "--restricted", "--setting-sources", "", "--strict-mcp-config", "--no-chrome",
             "--no-session-persistence", "--permission-mode", "dontAsk", "--tools", ",".join(TOOLS),
             "--settings", json.dumps(settings(clone, temp, hosts, plugin, tools, local_servers)),

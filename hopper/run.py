@@ -15,7 +15,7 @@ from pathlib import Path
 from time import sleep
 from urllib.parse import quote
 
-from hopper import beside, walls, worker
+from hopper import beside, copilot, walls, worker
 from hopper.description import beginning, harmless, hidden, readable
 from hopper.log import DayIsFull, Log, Lost, NotStarted, Refused, Stop, is_amount, locked
 from hopper.project import (CHECK, CHECKS, CLAIMS, FAILED, RUNNING, SILENT, GitHub, Project, check_limit, gh_command, last_line, run,
@@ -334,21 +334,23 @@ class Hopper:
         try:
             ours = beside.command(wanted, project.files)
             clone, temp = worker.make_clone(project, place, piece.id, state.base, start)
-            argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"], wanted["local_servers"])
+            text, by_copilot = self.prompt(piece, state, clone, start), wanted["worker"] == "copilot"
+            if by_copilot:
+                argv, env = copilot.start(place, clone, temp, model, cap, self.plugin, wanted, text)
+            else:
+                argv, env = walls.command(clone, temp, model, cap, wanted["hosts"], self.plugin, wanted["tools"], wanted["local_servers"])
             beside.prepare(ours, project, place)
             if piece.id not in project.claims and not project.claim(piece.id, state.base):
                 return self.log.add("lost", piece.id, reason="claimed by another computer")
             opens = ". The worker can reach what listens on this computer, and open ports" * wanted["local_servers"]
             opens += f". Beside it runs `{ours}`" * bool(ours)
-            say(f"{piece.id}: try {number} starts, with {model}{opens}")
-            ran = f"`{ours}` ran beside the worker." if ours else None
+            say(f"{piece.id}: try {number} starts, with {model}{' on Copilot' * by_copilot}{opens}")
+            ran = f"`{ours}` ran beside the worker." if ours else f"Built with Copilot, model `{model}`." if by_copilot else None
             run = self.log.start(piece.id, number, "worker", cap, minutes, wanted["max_usd_per_day"], str(place), model)
             try:
-                text = self.prompt(piece, state, clone, start)
                 helper, more = beside.start(ours, wanted, place)
                 done = worker.supervise(argv, clone, {**env, **more}, minutes, text, place, helper)
-                cost, why = worker.outcome(*done, cap)
-                text = worker.last_message(done[1])
+                cost, why, text, near = copilot.outcome(*done, cap, temp) if by_copilot else (*worker.outcome(*done, cap), worker.last_message(done[1]), None)
                 if ours and beside.has_ended(helper):
                     ran += f" But `{ours}` has ended before the worker did."
                     say(f"{piece.id}: `{ours}` has ended before the worker did")
@@ -361,7 +363,7 @@ class Hopper:
                 raise Failed(why)
             head = worker.take_over(clone, place / "copy.git", project.repo, f"hopper/{piece.id}")
             if head == start:
-                raise Failed("nothing was committed")
+                raise Failed(near or "nothing was committed")
             if not head or project.git("merge-base", "--is-ancestor", start, head, check=False).returncode:
                 raise Failed("its commits can't be read, or don't build on where it started")
         except Failed as e:
@@ -370,7 +372,7 @@ class Hopper:
             raise NotStarted(e) from None
         finally:
             worker.remove(place)
-        self.log.add("taken", piece.id, number, cost, head=head, text=text, beside=ran)
+        self.log.add("taken", piece.id, number, cost, head=head, text=text, beside=ran, near=near)
 
     def done(self, what, piece, number, words, **more):
         self.log.add(what, piece.id, number, **more)
@@ -452,7 +454,7 @@ class Hopper:
         # Both sides of a merge are on GitHub already. servo judges the two together there, and the next worker starts from it.
         wrong, stopped = ("", None) if update else self.look(piece, state.base, state.heads[-1])
         if wrong:
-            return self.failed(piece, state.tries, wrong)
+            return self.failed(piece, state.tries, "\n".join(filter(None, (state.taken.get("near"), wrong))))
         title = self.title(piece, stopped)
         body = None if update else self.body(piece, state, stopped)
         pull = next(iter(self.github.api("GET", f"/pulls?head={self.github.owner}:{branch}&state=open")), None)
@@ -670,13 +672,18 @@ class Hopper:
                 raise Stop(f"the command {name} is not found, so put `{usual}` in your PATH, or name it in ${variable}")
         wrong = []
         for find in (system, worker.find_plugin, lambda: command(servo, "servo", "HOPPER_SERVO"),
-                     lambda: command(gh_command, "gh", "HOPPER_GH"), check_claude,
+                     lambda: command(gh_command, "gh", "HOPPER_GH"), *self.hosts(),
                      lambda: beside.command(self.project.settings, self.project.files)):
             try:
                 find()
             except Stop as e:
                 wrong.append(str(e))
         return wrong
+
+    def hosts(self):
+        """Claude Code is needed for its own workers, and for servo's review."""
+        by_copilot = self.project.settings["worker"] == "copilot"
+        return [check_claude] * (not by_copilot or bool(self.project.review_cap)) + [lambda: copilot.check(self.project.settings["tools"])] * by_copilot
 
     def status(self, as_json):
         self.project.read()
