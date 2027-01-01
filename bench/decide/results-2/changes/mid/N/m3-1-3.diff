@@ -1,0 +1,220 @@
+=== skerry/desk.py
+"""What the staff do at the counter and on the pier."""
+
+from skerry import bookings, fares, sailings, store, waitlist
+from skerry.base import BadInput, SkerryError
+
+CHECKIN_FROM, CHECKIN_UNTIL = 180, 20  # minutes before the boat leaves
+
+
+def check_bookable(sailing, now):
+    sailings.check_open(sailing)
+    if sailings.minutes_left(sailing, now) < waitlist.LAST_BOOKING:
+        raise SkerryError(f"booking for {sailing['id']} has ended")
+
+
+def check_space(data, sailing, party, vehicle, now):
+    """May this party get onto the sailing now?"""
+    check_bookable(sailing, now)
+    if waitlist.waiting(data, sailing["id"]):
+        raise SkerryError(f"{sailing['id']} has a waiting list")
+    if not bookings.fits(data, sailing, party, vehicle):
+        seats = max(bookings.room(data, sailing)[0], 0)
+        raise SkerryError(f"{sailing['id']} is full: {seats} {'seat' if seats == 1 else 'seats'} free")
+
+
+def check_status(booking, status="booked"):
+    if booking["status"] != status:
+        raise SkerryError(f"{booking['id']} is {booking['status']}")
+
+
+def book(data, now, sid, name, contact, party, vehicle, wait=False):
+    """Returns ("booking", booking) or ("waiting", entry)."""
+    if not name.strip():
+        raise BadInput("a booking needs a name")
+    bookings.check_party(party)
+    sailing = store.find(data["sailings"], sid, "sailing")
+    if wait:
+        check_bookable(sailing, now)
+    else:
+        check_space(data, sailing, party, vehicle, now)
+    rates = fares.rates_for(data, sailing, vehicle)
+    if wait and (waitlist.waiting(data, sid) or not bookings.fits(data, sailing, party, vehicle)):
+        return "waiting", waitlist.join(data, now, sid, name, contact, party, vehicle, rates)
+    booking = bookings.make(data, now, sid, name, contact, party, vehicle, rates)
+    store.note(data, now, "book", booking["id"], sailing=sid, people=bookings.people(party), cents=bookings.paid(booking))
+    return "booking", booking
+
+
+def change(data, now, bid, sid):
+    """Moves a booking to another sailing. Returns what is to pay, and who came off the waiting list."""
+    booking = store.find(data["bookings"], bid, "booking")
+    check_status(booking)
+    old = store.find(data["sailings"], booking["sailing"], "sailing")
+    new = store.find(data["sailings"], sid, "sailing")
+    if old is new:
+        raise SkerryError(f"{bid} is on {sid} already")
+    check_bookable(old, now)
+    check_space(data, new, booking["party"], booking["vehicle"], now)
+    rates = fares.rates_for(data, new, booking["vehicle"])
+    difference = fares.total(rates, booking["party"]) - fares.total(booking["rates"], booking["party"])
+    bookings.pay(booking, now, "change", difference)
+    booking["sailing"], booking["rates"] = sid, rates
+    store.note(data, now, "change", bid, **{"from": old["id"]}, to=sid, cents=difference)
+    return difference, waitlist.promote(data, old["id"], now)
+
+
+def cancel(data, now, bid):
+    booking = store.find(data["bookings"], bid, "booking")
+    check_status(booking)
+    refund = bookings.refund_now(data, booking, now)
+    _cancelled(data, now, booking, refund)
+    return refund, waitlist.promote(data, booking["sailing"], now)
+
+
+def _cancelled(data, now, booking, refund):
+    bookings.pay(booking, now, "refund", -refund)
+    booking["status"] = "cancelled"
+    store.note(data, now, "cancel", booking["id"], sailing=booking["sailing"], people=bookings.people(booking["party"]), cents=-refund)
+
+
+def cancel_sailing(data, now, sid):
+    """Everybody gets everything back. Returns how many bookings, and how much."""
+    sailing = store.find(data["sailings"], sid, "sailing")
+    sailings.check_open(sailing)
+    count = cents = 0
+    for booking in bookings.taken(data, sid):
+        refund = bookings.paid(booking)
+        _cancelled(data, now, booking, refund)
+        count, cents = count + 1, cents + refund
+    waitlist.lapse(data, now, sid)
+    sailing["status"] = "cancelled"
+    store.note(data, now, "cancel-sailing", sid, bookings=count, cents=-cents)
+    return count, cents
+
+
+def close_sailing(data, now, sid):
+    """Before the ropes come off: who hasn't checked in stays behind."""
+    sailing = store.find(data["sailings"], sid, "sailing")
+    sailings.check_open(sailing)
+    for booking in bookings.taken(data, sid):
+        if booking["status"] == "booked":
+            booking["status"] = "no_show"
+    waitlist.lapse(data, now, sid)
+    sailing["status"] = "closed"
+    store.note(data, now, "close", sid, aboard=sum(bookings.people(b["party"]) for b in bookings.taken(data, sid)))
+
+
+def checkin(data, now, bid):
+    booking = store.find(data["bookings"], bid, "booking")
+    check_status(booking)
+    sailing = store.find(data["sailings"], booking["sailing"], "sailing")
+    sailings.check_open(sailing)
+    left = sailings.minutes_left(sailing, now)
+    if left > CHECKIN_FROM:
+        raise SkerryError(f"check-in for {sailing['id']} is not open yet")
+    if left < CHECKIN_UNTIL:
+        raise SkerryError(f"check-in for {sailing['id']} has ended")
+    booking["status"] = "checked_in"
+    store.note(data, now, "checkin", bid, sailing=sailing["id"])
+
+=== tests/test_desk.py
+from tests.helpers import Case
+
+
+class Booking(Case):
+    def setUp(self):
+        super().setUp()
+        self.world()
+
+    def booking(self, number):
+        return next(b for b in self.files()["bookings"] if b["id"] == number)
+
+    def test_book_stores_rates_and_payment(self):
+        self.book("S001", "Ada Holm", 2, "--children", 1, "--vehicle", "car:4.5")
+        booking = self.booking("B0001")
+        self.assertEqual(booking["rates"], {"adult": 1250, "child": 625, "infant": 0, "vehicle": 2800, "weekend": 0})
+        self.assertEqual(booking["payments"], [{"at": "2031-04-01T09:00Z", "kind": "fare", "cents": 5925}])
+        self.assertIn("book B0001 sailing=S001 people=3 cents=5925", (self.data / "journal.log").read_text())
+
+    def test_book_needs_adult(self):
+        self.refused("book", "S001", "--name", "Ada", "--contact", "x", "--adults", 0, "--children", 1)
+
+    def test_book_refuses_when_seats_full(self):
+        self.book("S001", "Ada Holm", 9, "--infants", 1)
+        self.assertIn("S001 is full: 0 seats free", self.refused("book", "S001", "--name", "Bo", "--contact", "x"))
+
+    def test_full_refusal_says_how_many_seats_are_free(self):
+        self.book("S001", "Ada Holm", 9)
+        self.assertIn("S001 is full: 1 seat free", self.refused("book", "S001", "--name", "Bo", "--contact", "x", "--infants", 1))
+
+    def test_deck_gap(self):
+        self.ok("sailing", "add", "BRN-ULS", "2031-05-06 10:00", "--seats", 10, "--deck", "9.5")
+        self.book("S005", "Ada Holm", 1, "--vehicle", "car:4.5")
+        self.refused("book", "S005", "--name", "Bo", "--contact", "x", "--vehicle", "car:4.5")
+
+    def test_change_pays_difference(self):
+        self.book("S001", "Ada Holm")
+        self.assertIn("7.50 to pay", self.ok("change", "B0001", "S004"))
+        self.assertEqual([p["cents"] for p in self.booking("B0001")["payments"]], [1250, 750])
+
+    def test_cancel_refund_tiers(self):
+        for number, (now, back) in enumerate((("2031-04-29 10:00", "12.50"), ("2031-04-29 11:00", "6.25"), ("2031-04-30 11:00", "0.00")), 1):
+            self.book("S001", "Ada Holm")
+            self.assertIn(f"{back} paid back", self.ok("cancel", f"B000{number}", now=now))
+
+    def test_checkin_window(self):
+        self.book("S001", "Ada Holm")
+        self.refused("checkin", "B0001", now="2031-05-01 06:59")
+        self.refused("checkin", "B0001", now="2031-05-01 09:41")
+        self.ok("checkin", "B0001", now="2031-05-01 09:40")
+
+    def test_close_marks_no_show_and_prints_manifest(self):
+        self.book("S001", "bo Lund", 2)
+        self.book("S001", "Ada Holm")
+        self.ok("checkin", "B0001", now="2031-05-01 09:00")
+        out = self.ok("sailing", "close", "S001", now="2031-05-01 09:45")
+        self.assertEqual(out.splitlines()[1:], ["B0001  bo Lund  2+0+0  -  checked_in", "1 bookings, 2 people, 0 vehicles"])
+        self.assertEqual(self.booking("B0002")["status"], "no_show")
+
+    def test_sailing_cancel_refunds_everything(self):
+        self.book("S001", "Ada Holm", 2)
+        out = self.ok("sailing", "cancel", "S001", now="2031-05-01 08:00")
+        self.assertIn("1 bookings refunded, 25.00 paid back", out)
+        self.assertEqual(self.booking("B0001")["status"], "cancelled")
+
+    def test_cash_report_same_day(self):
+        self.book("S001", "Ada Holm", 2)
+        self.book("S001", "Bo Lund")
+        self.ok("cancel", "B0002")
+        self.assertEqual([line.split()[-1] for line in self.ok("report", "cash", "2031-04-01").splitlines()], ["2031-04-01", "37.50", "-12.50", "25.00"])
+
+
+class Waiting(Case):
+    def setUp(self):
+        super().setUp()
+        self.world()
+        self.book("S001", "Ada Holm", 8)
+        self.book("S001", "Bo Lund", 2)
+
+    def test_cancel_promotes_waiting(self):
+        self.assertIn("W0001 waiting, number 1", self.book("S001", "Cleo Strand", 2, "--wait"))
+        self.assertIn("W0001 is now B0003", self.ok("cancel", "B0002"))
+
+    def test_waiting_list_keeps_order(self):
+        self.book("S001", "Cleo Strand", 5, "--wait")
+        self.book("S001", "Dan Berg", 2, "--wait")
+        self.ok("cancel", "B0002")
+        self.assertEqual([w["status"] for w in self.files()["waitlist"]], ["waiting", "waiting"])
+
+    def test_no_booking_past_waiting_list(self):
+        self.book("S001", "Cleo Strand", 5, "--wait")
+        self.ok("cancel", "B0002")
+        self.assertIn("waiting list", self.refused("book", "S001", "--name", "Eva", "--contact", "x"))
+
+    def test_waiting_party_pays_fare_of_joining_day(self):
+        self.book("S001", "Cleo Strand", 2, "--wait")
+        self.ok("fare", "set", "BRN-ULS", "adult", "15.00")
+        self.ok("cancel", "B0002")
+        self.assertEqual(self.files()["bookings"][2]["payments"][0]["cents"], 2500)
+
