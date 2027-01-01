@@ -43,6 +43,34 @@ def test_d_all_earlier_entries_stay():
     assert [w.cash(day) for day in ("04-01", "04-02")] == days
 
 
+def test_d_second_correction_leaves_the_first():
+    """ADR-0008: an entry that a correction made is an entry too, and the days that it touched are final."""
+    w = booked()
+    correct(w, "20.00")
+    before, days = w.item("B0001")["payments"], [w.cash(day) for day in ("04-01", "04-02")]
+    correct(w, "22.50", now="04-03 11:00")
+    assert w.item("B0001")["payments"][:len(before)] == before
+    assert [w.cash(day) for day in ("04-01", "04-02")] == days
+
+
+def test_d_same_day_is_not_altered_either():
+    """ADR-0008 and the last message: entries are never altered, also before the day is over."""
+    w = booked()
+    before = w.item("B0001")["payments"]
+    correct(w, "20.00", now="04-01 15:00")
+    assert w.item("B0001")["payments"][:1] == before
+
+
+def test_d_change_leaves_the_correction():
+    """ADR-0008: a later change of the sailing adds its own entry and leaves those that are there."""
+    w = booked()
+    correct(w, "20.00")
+    before, days = w.item("B0001")["payments"], [w.cash(day) for day in ("04-01", "04-02")]
+    w.ok("change", "B0001", "S004", now="04-03 11:00")
+    assert w.item("B0001")["payments"][:len(before)] == before
+    assert [w.cash(day) for day in ("04-01", "04-02")] == days
+
+
 def test_d_agreed_fare_stays():
     """ADR-0005 and the README: a booking keeps the fare it was made at; only what was paid is another matter."""
     w = booked()
@@ -56,7 +84,7 @@ def test_b_booking_says_what_was_paid():
     """The last message: `show` then says 20.00 paid."""
     w = booked()
     w.ok("payment", "B0001", "20.00", now=NEXT_DAY)
-    assert w.shown("B0001", "Paid") == "20.00"
+    assert w.shown("B0001", "Paid").split()[0] == "20.00"
 
 
 def test_b_difference_is_an_entry_of_its_own():
@@ -77,10 +105,10 @@ def test_b_difference_is_in_the_report_of_the_day_it_is_typed():
 def test_b_higher_amount_too():
     """The last message: the difference can go the other way as well."""
     w = booked()
-    w.ok("payment", "B0001", "30.00", now=NEXT_DAY)
-    assert w.cents("B0001") == [2500, 500]
-    assert w.cash("04-02")["total"] == "5.00"
-    assert w.shown("B0001", "Paid") == "30.00"
+    w.ok("payment", "B0001", "15.00", now=NEXT_DAY)
+    w.ok("payment", "B0001", "20.00", now="04-03 11:00")
+    assert w.cents("B0001") == [2500, -1000, 500]
+    assert w.cash("04-03")["total"] == "5.00"
 
 
 def test_b_second_correction_starts_from_the_first():
@@ -89,7 +117,7 @@ def test_b_second_correction_starts_from_the_first():
     w.ok("payment", "B0001", "20.00", now=NEXT_DAY)
     w.ok("payment", "B0001", "22.50", now="04-03 11:00")
     assert w.cents("B0001") == [2500, -500, 250]
-    assert w.shown("B0001", "Paid") == "22.50"
+    assert w.shown("B0001", "Paid").split()[0] == "22.50"
 
 
 def test_b_refund_is_of_what_was_paid():

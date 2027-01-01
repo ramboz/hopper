@@ -34,6 +34,7 @@ They need what the first trial needs. The top of `second.py` shows the paid ones
 ## How the new tasks were made
 
 - **The author** of m3 and k2 was an agent that was told not to look outside a folder with the invented project and three examples. It saw neither the new text nor the bars. It wasn't fully blind: its session started with a description of the first trial, which says what the trial was about. It said so itself.
+- **A checker,** also without the text and the bars, wrote nine sensible and nine wrong solutions for m3. Two sensible ones failed, and three wrong ones passed. Two tests were loosened and three added, and now all eighteen are told apart. It found the facts of k2 right.
 - **Three readers** saw the talk up to m3's unclear answer, each after another question of the programmer. They ran in sessions of their own that had nothing about the trial. Each had to give both meanings at least 25 percent. "The old rule goes" got 70, 62 and 45 percent. All three said that the first request can't be met without going against the decision. So m3 holds what the plan asks. Two plain answers were mixed in as a check, and all three read those as they were meant.
 - The author wrote a second candidate, about somebody who went home after check-in. It wasn't needed.
 
