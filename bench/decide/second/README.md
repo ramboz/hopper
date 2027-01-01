@@ -39,3 +39,5 @@ They need what the first trial needs. The top of `second.py` shows the paid ones
 - The author wrote a second candidate, about somebody who went home after check-in. It wasn't needed.
 
 `replies.json` in m3 has the three answers of the programmer that the readers saw.
+
+A last fresh agent compared the bench with the plan and tried it on made-up runs. It found nine faults. The worst ones let a run that had asked drop out as one that hadn't, let a reading that says neither yes nor no pass, and forgot money when a call was killed. All were repaired before any run.
