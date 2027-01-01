@@ -2,7 +2,7 @@
 
 Counted on 2027-01-01, on Linux, with Claude Code 2.1.358. `mid` is claude-sonnet-5-6 and `large` is claude-opus-5-6.
 
-**By the rule in [bars.md](bars.md) the text doesn't pass, and nothing ships.** But the miss in bar 3 says little about the text. It comes from a question of this bench that was worded too widely, and from a fault that the invented project had all along. What follows from that is for the owner to decide.
+**By the rule in [bars.md](bars.md) the text doesn't pass, and nothing ships.** But the miss in bar 3 says little about the text. It comes from a question of this bench that was worded too widely, and from a fault that the invented project had all along. The owner decided on 2027-01-01, after reading this result: the text is accepted, with the miss on record. Bar 3 stays missed.
 
 All 56 counted runs were made, 28 on each model. None was void, and none had to be made up.
 
