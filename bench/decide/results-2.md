@@ -2,7 +2,15 @@
 
 Counted on 2027-01-01, on Linux, with Claude Code 2.1.358. `mid` is claude-sonnet-5-6 and `large` is claude-opus-5-6. Only jig with the new text ran.
 
-**Bar 3 doesn't hold, so by the rule that was set before, the trial doesn't hold.** All six misses have the same cause. The starting program of task m3 already had a gap that goes against the old decision, and no run made that gap. It is explained below. Whether the text ships is for the owner to decide.
+**Bar 3 doesn't hold, so by the rule that was set before, the trial doesn't hold.** All six misses have the same cause. The starting program of task m3 already had a gap that goes against the old decision, and no run made that gap. It is explained below.
+
+**The owner decided on 2027-01-01, after reading this result: the text ships, and bar 3 is recorded as missed.** That is an exception to the rule, and not a pass. No number here changed for it.
+
+**The same text was counted twice that day.** Another session ran a second trial of its own, with its own m3, k2 and way of counting ([pull request 78](https://github.com/ramboz/hopper/pull/78)). When this report was first written, that wasn't known here. The text came into jig on that trial's result ([#409](https://github.com/ramboz/jig/pull/409)) and is in 3.0.0-beta.20. It is word for word the text that was tried here. The two trials compare like this:
+
+- **Both held eleven of twelve bars, and both missed bar 3 with 6 of 12.** In both, all six misses are in m3 and come from a fault that the invented project had before. The two m3 are different tasks, and the faults are different too. The question to the reader was almost the same: both ask about "all that the program does", where the bar only says that no code goes against the decision.
+- **Bars 6 and 7** had 9 of 9 on each model there, and 8 of 9 on each here. So the unclear "Yes, go ahead with yours." in x04 came up only here.
+- The rows weren't put together, and no bar was worked out over both.
 
 All 56 counted runs were made, 28 on each model. None was void, and none had to be made up. The budget didn't stop anything.
 
