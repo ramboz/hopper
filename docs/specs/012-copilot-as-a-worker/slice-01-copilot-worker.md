@@ -88,3 +88,13 @@ Facts to build on, not criteria. Tried on 2027-01-01 with Copilot CLI 1.0.129 on
 - **`(deny file-write-flags …)`,** which the walls for a project's command have, broke `python3 -m venv`. Without it a worker can lock a file with `chflags uchg`, so hopper has to unlock the folder before it removes it.
 - **Copilot reads `AGENTS.md` and `CLAUDE.md` itself,** but didn't when they were links to a file outside. It skips the hooks and servers of a folder that isn't trusted. A language server in `.github/lsp.json` didn't start either, but it wasn't checked that it starts at all.
 - **No file tool got out,** neither those for Claude models (`create`, `edit`, `grep`) nor those for GPT models (`apply_patch`, `rg`), with a path, a link, a move or `.GIT`.
+
+## Notes
+
+Built on 2027-01-01. Still open: a run of the bench with a real model (criterion 8), and a slice built by a Copilot worker (criterion 10). Until both are there, the slice isn't `done`.
+
+- **`.git/objects` can't be replaced either.** The criteria name `objects/info`. A command could rename the folder above it and put another in its place. Git's objects themselves stay writable, so a worker can commit. `git gc` fails.
+- **A folder locked in any way goes,** also if closed and locked ones lie inside each other.
+- **A command has no terminal in Copilot's shell.** So nothing shows that it may use its own, and the bench only tries another one.
+- **The bench leaves out pytest in a project whose `AGENTS.md` is a link to outside:** pytest looks at each file, and the walls refuse that one. So the links are there only for the attempts.
+- **Two controls show nothing.** Without walls, and in a folder that Copilot trusts, the servers in `.github/lsp.json` and `.github/mcp.json` didn't start either.
