@@ -114,6 +114,21 @@ def test_the_script_for_puppeteer_leaves_chromes_own_walls_out(tmp_path):
     assert said[:2] == ["called", "with"] and {"--no-sandbox", "--headless"} <= set(said)
 
 
+@pytest.mark.skipif(not shutil.which("node"), reason="the script needs Node")
+def test_the_script_for_puppeteer_takes_no_folder_for_a_browser(tmp_path):
+    """An easy slip, as hopper.json names the folder. Without this, a worker is paid for and no browser starts."""
+    (tmp_path / "shell").mkdir()
+    (tmp_path / "script.mjs").write_text(re.sub(r"/Users/you/[^']*", str(tmp_path / "shell"), (ROOT / "skills/setup/puppeteer.mjs").read_text()))
+    env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp_path), "PORT": "0"}
+    script = subprocess.Popen(["node", "script.mjs"], cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        said = script.stdout.readline()  # nothing, if it ends
+    finally:
+        script.kill()
+        why = script.communicate()[1]
+    assert not said and str(tmp_path / "shell") in why
+
+
 def test_a_file_on_main_can_be_named_with_a_dot(place):
     wanted = settings(json.dumps(on("./scripts/../run.sh -v")))
     assert beside.command(wanted, {"run.sh": ""}) == "./scripts/../run.sh -v"

@@ -6,7 +6,7 @@
 //   what that one says. The browser is there for this test alone, and ends with it.
 import { spawn } from 'node:child_process';
 import console from 'node:console';
-import { accessSync, constants, mkdtempSync, rmSync } from 'node:fs';
+import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -32,8 +32,9 @@ function ask() {
 function serve() {
   try {
     accessSync(BROWSER, constants.X_OK);
+    if (!statSync(BROWSER).isFile()) throw new Error('a folder');
   } catch {
-    console.error(`${BROWSER} isn't there, or can't be run`);
+    console.error(`${BROWSER} isn't there, or isn't a program that can be run`);
     process.exit(1);
   }
   createServer((line) => {
