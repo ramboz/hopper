@@ -1,8 +1,10 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR-0010: a worker may be Copilot, in walls that hopper makes
+
+Accepted by the owner on 2027-01-01, who had said: "workers should be copilot as well".
 
 ## Context
 
