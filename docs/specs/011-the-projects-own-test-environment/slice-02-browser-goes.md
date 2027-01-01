@@ -25,7 +25,7 @@ hopper has two ways to the same thing after 011-01. The older one, `browser`, is
 
 ## Notes
 
-**Criterion 1, tried on 2026-12-31** in a copy of that project, with the released 0.2.0-beta.5 in its real walls and without a paid worker. 321 of its 322 tests in this trial passed with the script, and neither they nor the app changed. The other one looks for a browser that the project
+**Criterion 1, tried on 2026-12-31** in a copy of that project, with the released 0.2.0-beta.5 in its real walls and without a paid worker. 320 of its 321 tests in this trial passed with the script, and neither they nor the app changed. The other one looks for a browser that the project
 installs in its own folder, which a clone doesn't have, so it fails with `browser` too. The time is about the same. The project has changed to the script since.
 
 With all test files at once, `browser` failed 78 of these tests: it allows six at a time, and the tests don't say so.
