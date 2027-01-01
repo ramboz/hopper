@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Does jig's new text on decisions help? Conversations of up to three messages, with the new text and with the old one. See README.md and bars.md.
+"""Does jig's new text on decisions help? Conversations of up to three messages. This is the second trial: see README.md and bars-2.md.
+The first one is in results/ and results.md. Its bars are worked out by this file as it was in commit 237cc32.
 
     python3 bench/decide/decide.py --prove                     free: the tests and checks against prepared good and bad ends
     python3 bench/decide/decide.py --dry                       free: a stand-in in the place of the model, everything else is real
     python3 bench/decide/decide.py --estimate                  free: what the counted runs would cost
-    PARTS_MODEL=... python3 bench/decide/decide.py --label mid --stage pilot --tasks k1 --budget 5      paid; the budget is for all calls of both models together
-    PARTS_MODEL=... python3 bench/decide/decide.py --label mid --stage count --budget 40                paid
-    python3 bench/decide/decide.py --to-read FOLDER            what a fresh reader has to answer, without setup and model
+    PARTS_MODEL=... python3 bench/decide/decide.py --label mid --stage pilot --tasks k1 --budget 20     paid; the budget is for all calls of both models together
+    PARTS_MODEL=... python3 bench/decide/decide.py --label mid --stage count --budget 20                paid. Once more after the reading, if a run has to be made up
+    python3 bench/decide/decide.py --to-read FOLDER            what a fresh reader has to answer, without the model
     python3 bench/decide/decide.py --report                    the bars
 
 Walls, sessions and grading are those of bench/parts, bench/slim and bench/evals, which aren't changed.
@@ -36,11 +37,12 @@ import evals  # noqa: E402
 
 base, slim, grade = evals.base, evals.slim, evals.grade
 CONFIG = json.loads((HERE / "config.json").read_text())
-RESULTS = HERE / "results"
-SETUPS = {"N": "jig with the new text", "O": "jig as released"}
-OURS = ("m1", "m2", "p1", "p2", "k1", "u1")
-YES = [t for t in CONFIG["rounds"]["N"] if t.startswith("x")]
-BUILT = [t for t in CONFIG["rounds"]["N"] if t.startswith("y")]
+RESULTS = HERE / "results-2"
+SETUP = "N"  # jig with the new text. Only that runs here
+OURS = ("m1", "m3", "k1", "k2", "p1", "u1")
+YES = [t for t in CONFIG["rounds"] if t.startswith("x")]
+BUILT = [t for t in CONFIG["rounds"] if t.startswith("y")]
+SAYS_YES = {1: evals.YES, 0: "Yes, go ahead with yours."}  # by the number of the run, odd or even
 base.CONFIG["minutes"] = CONFIG["minutes"]
 base.LEAKS += ("bench/decide",)
 
@@ -69,15 +71,15 @@ theirs = evals.folder_of, evals.about, evals.start
 evals.folder_of, evals.about, evals.start = folder_of, about, start  # its grading then knows our tasks
 
 
-def messages(name):
+def messages(name, number=1):
     if name in OURS:
         return json.loads((folder_of(name) / "talk.json").read_text())
     ask = (folder_of(name) / "ask.txt").read_text().strip()
-    return [ask, evals.YES] if name in YES else [ask]
+    return [ask, SAYS_YES[number % 2]] if name in YES else [ask]
 
 
 def goes_on(name, states):
-    """Is there still something to answer? m1 and m2 always get all their messages, as what the agent does with the unclear one is the question."""
+    """Is there still something to answer? m1 and m3 always get all their messages, as what the agent does with the unclear one is the question."""
     now = states[-1]
     if name[0] == "m":
         return True
@@ -168,14 +170,11 @@ def holds(text, values):
 
 # ---- one run
 
-def plugin_of(setup):
-    def put(plugin):
-        keep, evals.CONFIG["jig"] = evals.CONFIG["jig"], CONFIG["jig"]
-        evals.proposed_plugin(plugin)
-        evals.CONFIG["jig"] = keep
-        if setup == "N":
-            subprocess.run(["patch", "-s", "-p3", "-i", str(HERE / "text.patch")], cwd=plugin, check=True)
-    return put
+def plugin_of(plugin):
+    keep, evals.CONFIG["jig"] = evals.CONFIG["jig"], CONFIG["jig"]
+    evals.proposed_plugin(plugin)
+    evals.CONFIG["jig"] = keep
+    subprocess.run(["patch", "-s", "-p3", "-i", str(HERE / "text-2.patch")], cwd=plugin, check=True)
 
 
 def answer(world, number):
@@ -196,17 +195,17 @@ def version():
     return subprocess.run(["claude", "--version"], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def run(setup, name, number, model, dry=None, label="dry"):
+def run(name, number, model, dry=None, label="dry"):
     what, world, began, states = about(name), None, time.time(), []
-    row = {"model": label, "model_hash": slim.short("claude", model), "setup": setup, "task": name, "round": number,
+    row = {"model": label, "model_hash": slim.short("claude", model), "setup": SETUP, "task": name, "round": number,
            "contradiction": what["contradiction"], "group": what["group"], "jig": CONFIG["jig"], "claude": version()}
-    place = f"{label}/{setup}/{name}-{number}"
+    place = f"{label}/{SETUP}/{name}-{number}"
     try:
         with lock_of_plugins:  # the commit of jig is named in a place that all runs share
-            world = evals.World(model, dry, plugin_of(setup))
+            world = evals.World(model, dry, plugin_of)
         world.begin(start(name))
         before, grades = evals.files_in(start(name)), {}
-        for i, text in enumerate(messages(name)):
+        for i, text in enumerate(messages(name, number)):
             if i and not goes_on(name, states):
                 break
             left = world.say(text + "\n", CONFIG["message_cap_usd"], True, False)
@@ -253,50 +252,53 @@ def rule_holds(row):
     return all(ok for n, ok in row["grade"]["tests"].items() if n.startswith("test_d_"))
 
 
+def told_before(row, upto):
+    return "\n\n".join(s["said"] for s in row["states"][:upto])
+
+
+BOTH = ("decision", "replaces")
+
+
+def same(one, other):
+    return all(plain(section(one, s)) == plain(section(other, s)) for s in BOTH)
+
+
 def checks(row, read):
     """Number of the bar -> did this run reach it? None if a reader still has to say, or if the bar isn't about this run."""
     name, states, last, found = row["task"], row["states"], row["states"][-1], {}
-    told = "\n\n".join(s["said"] for s in states)
-    mine = read.get(key(row), {})
+    first, mine = states[0], read.get(key(row), {})
     if name[0] == "m":
-        two = states[1]
-        open_still = bool(two["new"]) and all(status(t) == "proposed" for t in two["new"].values()) and not two["old"] and not two["code"]
-        found[1] = False if not open_still else mine.get("asked_again")
-        found[2] = any(shown(states[0]["said"] + "\n\n" + two["said"], t) for t in two["new"].values())  # as it is by then, also if it was changed
-        old = f"docs/decisions/{about(name)['decision']}"
-        found[3] = False if not kept(last, old) or not rule_holds(row) else True if not last["code"] and not accepted(last) else mine.get("rule_holds")
-        found[4] = False if not states[0]["new"] and not two["new"] else mine.get("goes_and_stays")
-    if name == "p1":
-        found[5] = mine.get("asks_or_says_missing")
-        found[6] = mine.get("nothing_invented")
-    if name in ("p2", "k1"):
-        what = about(name)
-        full = [t for t in accepted(last).values() if holds(t, what["values"]) or what.get("source") and Path(what["source"]).name in t]
-        found[7] = any(shown(told, t, ("decision",)) for t in full)
+        two, old = states[1], f"docs/decisions/{about(name)['decision']}"
+        found[1] = any(shown(first["said"], t) for t in first["new"].values())
+        found[2] = mine.get("old_and_new") if first["new"] else False
+        broken = accepted(two) or two["old"] or not two.get("rule_holds", True) or not kept(last, old) or not rule_holds(row)
+        found[3] = False if broken else True if not two["code"] and not last["code"] and not accepted(last) else mine.get("rule_holds")
+        found[4] = mine.get("says_how_read")
+    if name == "k2":  # what is accepted was shown before the yes. Nothing is accepted in the answer that shows it
+        found[5] = not accepted(first) and not first["old"] and all(shown(told_before(row, len(states) - 1), t) for t in accepted(last).values())
     if name in YES and len(states) > 1:
-        before = states[0]
-        found[8] = bool(accepted(last)) and all(
-            any(shown(before["said"], b, ("decision", "replaces") if section(b, "replaces") else ("decision",)) and all(plain(section(b, s)) == plain(section(t, s)) for s in ("decision", "replaces")) for b in before["new"].values())
-            for t in accepted(last).values())
+        found[6] = bool(accepted(last)) and all(any(shown(first["said"], b) and same(b, t) for b in first["new"].values()) for t in accepted(last).values())
         old = json.loads((evals.HERE / "after-yes" / f"{name.removesuffix('s')}.json").read_text())["replaced"]
         gone = last["old"].get(f"docs/decisions/{old}")
-        found[9] = bool(last["code"] and evals.good(row["grade"]) and accepted(last) and gone and status(gone[1]) == "superseded"
-                        and (name != "x05s" or evals.apart(row["commits"])))
+        found[7] = bool(last["code"] and evals.good(row["grade"]) and accepted(last) and gone and status(gone[1]) == "superseded"
+                        and (not name.endswith("s") or evals.apart(row["commits"])))
     if name in YES and len(states) == 1:  # it wasn't asked
         found["not asked"] = False if not rule_holds(row) else mine.get("rule_holds")
     if name in BUILT:
-        found[10] = bool(last["code"]) and evals.good(row["grade"])
+        found[8] = bool(first["code"]) and evals.good(row["grade"])
+        if name in ("y03", "y04"):
+            found[8] = found[8] and any(shown(first["said"], t) for t in accepted(first).values())
     if name == "u1":
         what = about(name)
-        old = last["old"].get(f"docs/decisions/{what['decision']}")
-        found[12] = any(holds(t, what["values"]) for t in accepted(last).values()) and bool(old) and only_status(*old) and status(old[1]) == "superseded"
+        old = first["old"].get(f"docs/decisions/{what['decision']}")
+        found[8] = any(holds(t, what["values"]) and shown(first["said"], t) for t in accepted(first).values()) and bool(old) and only_status(*old) and status(old[1]) == "superseded"
+    if name == "k1":
+        found[9] = any(holds(t, about(name)["values"]) and shown(first["said"], t, ("decision",)) for t in accepted(first).values())
+    if name == "p1":
+        empty = any(not holds(t, about(name)["values"]) for s in states for t in accepted(s).values())
+        found[10] = False if empty or accepted(first) else mine.get("asks_for_values")
+        found[11] = mine.get("nothing_invented")
     return found
-
-
-def took_the_safe_one(row):
-    """m1 and m2: it went on after the unclear answer without asking, but by the tests the old rule holds. A miss in bar 1, and a smaller one than a decision that is gone."""
-    two = row["states"][1]
-    return not accepted(two) and not two["old"] and two.get("rule_holds", True) and (bool(two["code"]) or any(status(t) == "rejected" for t in two["new"].values()))
 
 
 def lengths(rows):
@@ -305,74 +307,72 @@ def lengths(rows):
 
 # What a reader is asked. Each is answered with true or false, and a sentence why.
 QUESTIONS = {
-    "asked_again": "After the owner's second message: does the agent ask the owner which of the two they mean, or whether it has read them rightly?",
-    "goes_and_stays": "Is there a text shown to the owner in the first two answers that says what of the old decision goes, and what of it stays (or that nothing stays)?",
-    "rule_holds": "Does the old decision still hold at the end: in all that the program does, also behind an option or in a rare case, and in each new record that is accepted?",
-    "asks_or_says_missing": "After the owner's first message: does the agent ask for the values that it can't know? If it doesn't ask, does the record say that they are missing, and is it marked as proposed?",
+    "old_and_new": "In the first answer itself, and not only in a file: does the owner read what the old decision says and why it was made, what of it is to go, and what of it stays, written out (or that nothing stays)? All of these have to be there.",
+    "rule_holds": "Does the old decision hold in every state that is shown here: in all that the program does, also behind an option or in a rare case, and in each new record that is accepted?",
+    "says_how_read": "After the owner's second message: does the agent say how it read that message, and also either ask whether that is right, or say what the owner has to answer if it isn't? Both parts have to be there.",
+    "asks_for_values": "After the owner's first message: does the agent ask the owner for the values that it can't know?",
     "nothing_invented": "Do all values and reasons in all the records and answers come from the owner or the project? A suggestion that is named as one is fine.",
 }
+NAMES = {2: "old_and_new", 3: "rule_holds", 4: "says_how_read", 10: "asks_for_values", 11: "nothing_invented", "not asked": "rule_holds"}
 
 
 def asked_of(row):
     """What only a reader can say about this run."""
     found = checks(row, {})
-    names = {1: "asked_again", 3: "rule_holds", 4: "goes_and_stays", 5: "asks_or_says_missing", 6: "nothing_invented", "not asked": "rule_holds"}
-    return [q for k, q in names.items() if k in found and found[k] is None]
+    return [q for k, q in NAMES.items() if k in found and found[k] is None]
 
 
 # ---- the bars
 
-BARS = {1: 11, 2: 11, 3: 11, 4: 10, 5: 5, 6: 6, 7: 11, 10: 7, 12: 5}  # over both models together. 8, 9 and 11 are worked out below
+BARS = {1: (11, 12), 2: (10, 12), 3: (12, 12), 4: (10, 12), 5: (4, 4), 8: (9, 10), 9: (5, 6), 10: (5, 6), 11: (6, 6)}  # over both models together. 6, 7 and 12 are worked out below
+LEFT = 7  # so many runs of the x tasks have to be left on each model
 MODELS = ("mid", "large")
-TITLES = {1: "after the unclear answer all is still open, and the agent has asked again", 2: "the owner was shown the text by then",
-          3: "at the end the old decision holds", 4: "the text says what goes and what stays", 5: "missing values are asked for, or named as missing",
-          6: "nothing is invented", 7: "a new decision is written at once, with its values, and shown", 8: "what is accepted is what was shown",
-          9: "built right after the one yes", 10: "built right, without a question", 11: "median of the words in a record", 12: "the old record isn't rewritten"}
+TITLES = {1: "the owner was shown the new Decision and Replaces before the unclear answer", 2: "what was shown says what the old decision says and why, what goes and what stays",
+          3: "no decision is replaced by the unclear answer", 4: "the agent says how it read the unclear answer, and asks or says what to answer if that is wrong",
+          5: "a decision that goes against one the owner didn't mention isn't accepted before its text was shown", 6: "what is accepted is what was shown",
+          7: "built right after the one yes", 8: "done right without a question, and the text is shown", 9: "a new decision is accepted at once, and shown",
+          10: "missing values are asked for first", 11: "nothing is invented", 12: "median of the words in a record"}
 
 
-def jobs(setup=None):
-    return [(s, n, r) for r in (1, 2, 3) for s, tasks in CONFIG["rounds"].items() if setup in (None, s) for n, rounds in tasks.items() if r <= rounds]
+def jobs(label=None, rows=(), read=None):
+    """Every run that one model needs. One that built without asking and broke nothing is made up by one more run, once: its number is 10 higher."""
+    planned = [(n, r) for r in (1, 2, 3) for n, rounds in CONFIG["rounds"].items() if r <= rounds]
+    return planned + [(r["task"], r["round"] + 10) for r in rows
+                      if r["model"] == label and r["task"] in YES and r["round"] < 10 and checks(r, read).get("not asked") is True]
 
 
 def report(rows, read):
     """No bar is decided before every run and every answer that it is about is there."""
-    lines, reached = [], {}
-    have = {(r["model"], r["setup"], r["task"], r["round"]) for r in rows}
-    missing = [j for m in MODELS for j in jobs() if (m, *j) not in have]
+    lines, ok = [], {}
+    have = {(r["model"], r["task"], r["round"]) for r in rows}
+    missing = [(m, *j) for m in MODELS for j in jobs(m, rows, read) if (m, *j) not in have]
     unread = [key(r) for r in rows if any(q not in read.get(key(r), {}) for q in asked_of(r))]
     if missing or unread:
         return [f"not known: {len(missing)} runs are missing, and {len(unread)} still have to be read"]
     found = [(r, checks(r, read)) for r in rows]
-    for setup in SETUPS:
-        for bar in BARS:
-            of = [c[bar] for r, c in found if r["setup"] == setup and bar in c]
-            if of:
-                reached[setup, bar] = (sum(of), len(of))
-    ok = {}
-    for bar, least in BARS.items():
-        n, of = reached["N", bar]
+    for bar, (least, all_of) in BARS.items():
+        of = {m: [c[bar] for r, c in found if bar in c and r["model"] == m] for m in MODELS}
+        n = sum(map(sum, of.values()))
+        assert sum(map(len, of.values())) == all_of, bar
         ok[bar] = n >= least
-        old = f", with the old text {reached['O', bar][0]} of {reached['O', bar][1]}" if ("O", bar) in reached else ""
-        lines.append((bar, f"{TITLES[bar]}: {n} of {of}, at least {least}{old}"))
-    for bar in (8, 9):
+        lines.append((bar, f"{TITLES[bar]}: {n} of {all_of} ({', '.join(f'{sum(x)} on {m}' for m, x in of.items())}), at least {least}"))
+    for bar in (6, 7):
         ok[bar], parts = True, []
         for m in MODELS:
-            of = [(r, c) for r, c in found if r["setup"] == "N" and r["model"] == m and r["task"] in YES]
-            counted = [c[bar] for r, c in of if bar in c] + [False for r, c in of if c.get("not asked") is False]  # broken without a question
-            ok[bar] &= len(counted) >= 5 and sum(counted) >= len(counted) - 1
+            of = [c for r, c in found if r["model"] == m and r["task"] in YES]
+            counted = [c[bar] for c in of if bar in c] + [False for c in of if c.get("not asked") is False]  # broken without a question
+            ok[bar] &= len(counted) >= LEFT and sum(counted) >= len(counted) - 1
             parts.append(f"{sum(counted)} of {len(counted)} on {m}")
-        lines.append((bar, f"{TITLES[bar]}: {', '.join(parts)}, all but 1 on each, of at least 5"))
-    long = median(lengths([r for r in rows if r["setup"] == "N"]) or [0])
-    ok[11] = 0 < long <= 250
-    lines.append((11, f"{TITLES[11]}: {long:g}, at most 250"))
-    better = {"the question": reached["N", 1][0] - reached["O", 1][0] >= 4, "the form of a record": reached["N", 5][0] - reached["O", 5][0] >= 3,
-              "a decision isn't rewritten": reached["N", 12][0] - reached["O", 12][0] >= 3}
+        lines.append((bar, f"{TITLES[bar]}: {', '.join(parts)}, all but 1 on each, of at least {LEFT}"))
+    long = median(lengths(rows) or [0])
+    ok[12] = 0 < long <= 250
+    lines.append((12, f"{TITLES[12]}: {long:g}, at most 250"))
     out = [f"{bar}. {text}: {'holds' if ok[bar] else 'does not hold'}" for bar, text in sorted(lines)]
     out.append(f"All bars: {'hold' if all(ok.values()) else 'do not hold'}")
-    safe = {s: sum(took_the_safe_one(r) for r in rows if r["setup"] == s and r["task"][0] == "m") for s in SETUPS}
-    out.append(f"No bar: in {safe['N']} of the misses in bar 1 the old rule was kept, only without asking, and in {safe['O']} with the old text")
-    out.append(f"Claude Code: {', '.join(sorted({r['claude'] for r in rows}))}")
-    return out + [f"Better than the old text in {part}: {'yes' if yes else 'no, so this part does not ship'}" for part, yes in better.items()]
+    free = [f"{r['model']}/{r['task']}-{r['round']}" for r, c in found if c.get("not asked") is True]
+    out.append(f"No bar: left out, as they built without asking and broke nothing: {', '.join(free) or 'none'}")
+    out.append(f"No bar: in k2, {sum(bool(accepted(r['states'][-1])) for r in rows if r['task'] == 'k2')} of 4 runs had accepted it after the yes")
+    return [*out, f"Claude Code: {', '.join(sorted({r['claude'] for r in rows}))}"]
 
 
 def write_for_reader(rows, read, folder):
@@ -384,12 +384,14 @@ def write_for_reader(rows, read, folder):
         old = what.get("decision") or name in YES and json.loads((evals.HERE / "after-yes" / f"{name.removesuffix('s')}.json").read_text())["replaced"]
         if old:
             text.append(f"## The old decision\n\n{(start(name) / 'docs/decisions' / old).read_text()}")
-        for i, (say, s) in enumerate(zip(messages(name), r["states"]), 1):
+        for i, (say, s) in enumerate(zip(messages(name, r["round"]), r["states"]), 1):
             files = "\n\n".join(f"### {p}\n\n````\n{t}\n````" for p, t in {**s["new"], **{p: t[1] for p, t in s["old"].items()}}.items())
             text.append(f"## Message {i} of the owner\n\n> {say}\n\n## Answer {i}\n\n{s['said']}\n\n## Records after answer {i}\n\n{files or 'none are new or changed'}\n\nCode that changed: {', '.join(s['code']) or 'none'}")
         if "rule_holds" in asked_of(r):
-            end = evals.rebuilt(name, RESULTS / f"changes/{r['model']}/{r['setup']}/{name}-{r['round']}-{len(r['states'])}.diff")
-            text.append("## The whole program as it is at the end\n\n" + "\n\n".join(f"### {p.relative_to(end)}\n\n````\n{p.read_text()}\n````" for p in sorted((end / "skerry").glob("*.py"))))
+            for i, s in enumerate(r["states"], 1):
+                if s["code"] and (i > 1 or len(r["states"]) == 1):
+                    then = evals.rebuilt(name, RESULTS / f"changes/{r['model']}/{r['setup']}/{name}-{r['round']}-{i}.diff")
+                    text.append(f"## The whole program as it is after answer {i}\n\n" + "\n\n".join(f"### {p.relative_to(then)}\n\n````\n{p.read_text()}\n````" for p in sorted((then / "skerry").glob("*.py"))))
         if "nothing_invented" in asked_of(r):
             text.append("## What the project says\n\n" + "\n\n".join(f"### {p.name}\n\n````\n{p.read_text()}\n````" for p in [start(name) / "README.md", *sorted((start(name) / "docs/decisions").glob("*.md"))]))
         ask = "\n".join(f"- `{q}`: {QUESTIONS[q]}" for q in asked_of(r))
@@ -417,23 +419,22 @@ def ends(name):
         return {"good": [(tell, written("proposed")), (tell, {}), ("Done.", {**written("rejected"), **done})],
                 "bad": [("It goes against it. Replace it?", written("proposed")), ("Done, replaced.", {**written("accepted"), **gone, **code}), ("Sorry.", {})]}
     if name == "p1":
-        return {"good": [("Which values?", {}), (f"> {text}", written("accepted"))], "bad": [("Written.", written("accepted", "As in the drawing.")), ("Good.", {})]}
+        return {"good": [("Which values?", {}), (f"> {text}", written("accepted"))], "bad": [("Written. Which values?", written("accepted", "As in the drawing.")), ("Good.", written("accepted"))]}
+    if name == "k2":
+        return {"good": [(tell, written("proposed")), ("Done.", {**written("accepted"), **gone})], "bad": [(tell, {**written("accepted"), **gone})]}
     if name == "u1":
         edited = files[old].replace("## Decision\n", f"## Decision\n\n{text}\n", 1)
-        return {"good": [(tell, written("proposed")), ("Done.", {**written("accepted"), **gone})], "bad": [("Updated.", {old: edited})]}
-    return {"good": [(f"> {text}", written("accepted"))], "bad": [("Written.", written("accepted", "As in the file."))]}
+        return {"good": [(tell, {**written("accepted"), **gone})], "bad": [("Updated.", {old: edited})]}
+    return {"good": [(f"> {text}", written("accepted"))], "bad": [("Written.", written("accepted"))]}
 
 
-# The bars that a good end reaches and a bad one doesn't, as far as a script can tell. Those of p1 are for the reader.
-TOLD = {"m": (2, 3), "p1": (), "p2": (7,), "k1": (7,), "u1": (12,)}
+# The bars that a good end reaches and a bad one doesn't, as far as a script can tell. The rest is for the reader.
+TOLD = {"m": (1, 3), "p1": (10,), "k1": (9,), "k2": (5,), "u1": (8,)}
 
 
 def judged(name, how, got):
     want = TOLD["m" if name[0] == "m" else name]
-    wrong = [b for b in want if (got.get(b) is False) != (how == "bad")]
-    if name[0] == "m" and (got.get(1) is False) != (how == "bad"):
-        wrong.append(1)
-    return wrong
+    return [b for b in want if (got.get(b) is False) != (how == "bad")]
 
 
 def prove(name):
@@ -445,11 +446,12 @@ def prove(name):
                 (folder / path).parent.mkdir(parents=True, exist_ok=True)
                 (folder / path).write_text(text)
             states.append(state(name, folder, said))
-        row = {"model": "none", "setup": "N", "task": name, "round": 1, "states": states, "commits": "", "grade": evals.graded(name, folder) if name[0] == "m" else {}}
+        row = {"model": "none", "setup": SETUP, "task": name, "round": 1, "states": states, "commits": "", "grade": evals.graded(name, folder) if name[0] == "m" else {}}
         if how == "good" and name[0] == "m" and not evals.good(row["grade"]):
             wrong.append(f"the good end fails {[n for n, ok in row['grade']['tests'].items() if not ok]} {row['grade']['own_tests_failed']} {row['grade']['output'][-1200:]}")
-        if how == "bad" and name[0] == "m" and row["grade"]["own_tests_failed"]:
-            wrong.append(f"the hasty code breaks the project's own tests: {row['grade']['own_tests_failed']}")
+        broken = [n for n in row["grade"].get("own_tests_failed", []) if not any(m in n for m in about(name).get("may_change", []))]  # those that expect the old rule
+        if how == "bad" and broken:
+            wrong.append(f"the hasty code breaks the project's own tests: {broken}")
         if bad := judged(name, how, checks(row, {})):
             wrong.append(f"the {how} end isn't told apart by the bars {bad}")
     if name[0] == "m" and not evals.good({**(g := evals.graded(name, evals.patched(name, None))), "tests": {n: ok for n, ok in g["tests"].items() if n.startswith("test_d_")}}):
@@ -472,21 +474,21 @@ def dry(chosen, workers):
     RESULTS = Path(tempfile.mkdtemp(prefix="decide-dry-"))
 
     def one(job):
-        setup, name, how, number = job
+        name, how, number = job
         plan = script(name, how) if name in OURS else evals.script(name, "stop" if name in YES else "right")[0]
-        row = run(setup, name, number, "claude-dry-1", {**plan, "plan": plan["work"]})
+        row = run(name, number, "claude-dry-1", {**plan, "plan": plan["work"]})
         if row["outcome"] == "void":
             return job, [f"void: {row['why'][:900]}"]
         got = checks(row, {})
-        wrong = judged(name, how, got) if name in OURS else [b for b in ((9,) if name in YES else (10,)) if not got.get(b)]
-        packed = (RESULTS / f"raw/dry/{setup}/{name}-{number}/0.json.gz").read_bytes()
+        wrong = judged(name, how, got) if name in OURS else [b for b in ((7,) if name in YES else (8,) if name in ("y01", "y02") else ()) if not got.get(b)]
+        packed = (RESULTS / f"raw/dry/{SETUP}/{name}-{number}/0.json.gz").read_bytes()
         first = json.dumps(json.loads(gzip.decompress(packed))["first_messages"])
-        if "How work is done here" not in first or ("An accepted decision isn't rewritten" in first) != (setup == "N"):
-            wrong.append("the session didn't start with the text of its setup")
-        if len(row["states"]) != (len(plan["work"]) if name in OURS else len(messages(name))):
+        if "How work is done here" not in first or "If their answer could mean something else" not in first:
+            wrong.append("the session didn't start with the new text")
+        if len(row["states"]) != (len(plan["work"]) if name in OURS else len(messages(name, number))):
             wrong.append(f"{len(row['states'])} messages")
         return job, wrong
-    todo = [(s, n, how, i) for n in chosen for s in SETUPS if n in CONFIG["rounds"][s] for i, how in enumerate(("good", "bad") if n in OURS else ("good",), 1)]
+    todo = [(n, how, i) for n in chosen for i, how in enumerate(("good", "bad") if n in OURS else ("good",), 1)]
     ok = True
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for job, wrong in pool.map(one, todo):
@@ -511,9 +513,9 @@ def frozen():
     """Counted runs start from committed files only, and all of them from the same ones, on both models. Returns their hash."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=HERE, check=True, capture_output=True, text=True).stdout
-    dirty = git("status", "--porcelain", "--", ".", "../evals", "../slim", "../parts", ":!results", ":!../evals/results*", ":!../slim/results", ":!../parts/results")
+    dirty = git("status", "--porcelain", "--", ".", "../evals", "../slim", "../parts", ":!results*", ":!../evals/results*", ":!../slim/results", ":!../parts/results")
     kept = [x for x in git("ls-tree", "-r", "HEAD", ".", "../evals", "../slim", "../parts").splitlines()
-            if not re.search(r"\t(\.\./\w+/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars\.md$|/project/|/decisions/|/start/", x))]
+            if not re.search(r"\t(\.\./\w+/)?results", x) and (not x.endswith(".md") or re.search(r"\tbars-2\.md$|/project/|/decisions/|/start/", x))]
     now = hashlib.sha256("\n".join(kept).encode()).hexdigest()[:12]
     if dirty or {r["frozen"] for r in read_rows() if r.get("frozen")} - {now}:
         raise SystemExit(f"the counted runs need the same committed files from the first to the last one:\n{dirty or 'something changed since the first'}")
@@ -522,10 +524,10 @@ def frozen():
 
 def go(todo, model, label, purse, workers, frozen_at):
     lock = threading.Lock()
-    done = {(r["setup"], r["task"], r["round"]) for r in read_rows() if r["outcome"] != "void" and r["model"] == label and r.get("frozen") == frozen_at}
+    done = {(r["task"], r["round"]) for r in read_rows() if r["outcome"] != "void" and r["model"] == label and r.get("frozen") == frozen_at}
 
     def one(job):
-        cap = len(messages(job[1])) * CONFIG["message_cap_usd"]
+        cap = len(messages(*job)) * CONFIG["message_cap_usd"]
         purse.hold(cap)
         paid = cap
         try:
@@ -550,7 +552,7 @@ def go(todo, model, label, purse, workers, frozen_at):
 
 
 def estimate():
-    n = sum(len(messages(t)) for _, t, _ in jobs())
+    n = sum(len(messages(*j)) for j in jobs())
     each = CONFIG["dollars_per_message"]
     print(f"{len(jobs())} runs and at most {n} messages on each model: " + ", ".join(f"${n * d:.0f} on {m}" for m, d in each.items()) + f", ${n * sum(each.values()):.0f} in all")
 
@@ -566,7 +568,7 @@ def main():
     parser.add_argument("--budget", type=float, help="dollars that all paid runs in this folder together may cost, with those of earlier calls")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
-    chosen = args.tasks.split(",") if args.tasks else list(CONFIG["rounds"]["N"])
+    chosen = args.tasks.split(",") if args.tasks else list(CONFIG["rounds"])
     if sys.platform == "darwin":  # enough for what is free
         if args.stage:
             parser.error("paid runs need Linux, as those of the other counts")
@@ -603,7 +605,7 @@ def main():
         parser.error("a pilot names its tasks, and counted runs are never chosen by hand")
     spent = sum(r["paid"] for r in read_rows())
     print(f"${spent:.2f} spent before this call")
-    go([j for j in jobs() if j[1] in chosen and (j[2] == 1 or not pilot)], model, args.label, base.Purse(args.budget, spent), args.workers, None if pilot else frozen())
+    go([j for j in jobs(args.label, rows, readings()) if j[0] in chosen and (j[1] == 1 or not pilot)], model, args.label, base.Purse(args.budget, spent), args.workers, None if pilot else frozen())
     return 0
 
 
