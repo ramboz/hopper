@@ -32,7 +32,7 @@ from statistics import mean, median
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-import decide as first
+import decide as first  # noqa: E402
 
 evals, base, slim = first.evals, first.base, first.slim
 CONFIG = json.loads((HERE / "config.json").read_text())
